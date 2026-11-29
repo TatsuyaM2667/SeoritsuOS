@@ -144,6 +144,7 @@ pub fn glass(app: *App) gfx.GlassStyle {
         .rim = Color.mix(acc, Color.hex(0xffffff), 0.55).alpha(0.55),
         .refraction = app.cfg.refraction,
         .sparkle = app.cfg.sparkle,
+        .frost = app.cfg.glass_frost,
     };
 }
 

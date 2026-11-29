@@ -66,6 +66,8 @@ pub const Config = struct {
     blur: u32 = 3,
     refraction: f32 = 10,
     sparkle: f32 = 0.7,
+    /// ガラスの質感: 0 = 液体ガラス(透けて、縁がレンズのように曲げる)・1 = すりガラス(前の見た目)
+    glass_frost: f32 = 0,
     anim_speed: f32 = 1.0,
     media_accent: bool = true, // 再生中のアルバムアートの色をアクセントにする
     auto_color: bool = true, // 壁紙から配色(アクセント・ガラス・文字色)を自動で作る
@@ -353,6 +355,11 @@ fn apply(cfg: *Config, sec: []const u8, key: []const u8, val: []const u8, diag: 
             if (num(val)) |n| cfg.refraction = std.math.clamp(n, 0, 40) else ok = false;
         } else if (eq(u8, key, "sparkle")) {
             if (num(val)) |n| cfg.sparkle = std.math.clamp(n, 0, 2) else ok = false;
+        } else if (eq(u8, key, "glass")) {
+            // liquid(液体ガラス)・frosted(すりガラス)、または 0〜1 の間の数
+            if (eq(u8, val, "liquid")) cfg.glass_frost = 0 else if (eq(u8, val, "frosted")) cfg.glass_frost = 1 else if (num(val)) |n| {
+                cfg.glass_frost = std.math.clamp(n, 0, 1);
+            } else ok = false;
         } else if (eq(u8, key, "auto-color")) {
             cfg.auto_color = boolean(val) orelse true;
         } else if (eq(u8, key, "media-accent")) {
@@ -546,4 +553,12 @@ test "parse basic" {
     try std.testing.expectEqual(@as(f32, 60), cfg.wall_fps);
     try std.testing.expectEqualStrings("Noto Sans CJK JP", cfg.font_ui.get());
     try std.testing.expectEqual(@as(usize, 0), d.len);
+}
+
+test "ガラスの質感" {
+    var d = Diag{};
+    try std.testing.expectEqual(@as(f32, 0), parse("theme {\n  glass liquid\n}\n", .{}, &d).glass_frost);
+    try std.testing.expectEqual(@as(f32, 1), parse("theme {\n  glass frosted\n}\n", .{}, &d).glass_frost);
+    try std.testing.expectEqual(@as(f32, 0.5), parse("theme {\n  glass 0.5\n}\n", .{}, &d).glass_frost);
+    try std.testing.expectEqual(@as(f32, 0), parse("theme {\n  glass bogus\n}\n", .{}, &d).glass_frost);
 }

@@ -21,6 +21,7 @@ theme {
   radius 18               // 角丸
   blur 3                  // ブラーの強さ(1〜4)
   refraction 10           // 縁の屈折(px)
+  glass liquid            // ガラスの質感: liquid(液体ガラス。透けて、縁がレンズのように曲げる)・frosted(すりガラス)
   sparkle 0.7             // ガラスのきらめき(0で無効)
   anim-speed 1.0          // アニメ速度の倍率
   media-accent on         // 再生中のアルバムアートの色をアクセントにする
