@@ -59,6 +59,7 @@ const ui_fs =
     \\uniform sampler2D u_atlas;
     \\uniform sampler2D u_blur;
     \\uniform sampler2D u_img;
+    \\uniform sampler2D u_clear;  // 少しだけぼかした背景(液体ガラスの透けて見える所)
     \\uniform vec2 u_origin;   // このサーフェスの出力上の位置(論理px)
     \\uniform vec2 u_output;   // 出力の論理サイズ
     \\uniform float u_scale;   // バッファスケール
@@ -90,32 +91,45 @@ const ui_fs =
     \\    float d = sdBox(v_p, v_half, r);
     \\    float a = 1.0 - smoothstep(-s, s * 1.6, d);
     \\    o = pm(v_c0) * a * a;
-    \\  } else if (kind == 2.0) {     // ガラス
+    \\  } else if (kind == 2.0) {     // ガラス(frost 0 = 液体ガラス: 透けて、縁がレンズのように曲げる / 1 = すりガラス)
     \\    float d = sdBox(v_p, v_half, r);
     \\    float mask = clamp(0.5 - d / px, 0.0, 1.0);
     \\    if (mask <= 0.0) discard;
     \\    vec2 e = vec2(0.75, 0.0);
     \\    vec2 n = normalize(vec2(sdBox(v_p + e.xy, v_half, r) - sdBox(v_p - e.xy, v_half, r),
     \\                            sdBox(v_p + e.yx, v_half, r) - sdBox(v_p - e.yx, v_half, r)) + 1e-5);
-    \\    float rim = min(16.0, min(v_half.x, v_half.y));
-    \\    float edge = 1.0 - smoothstep(0.0, rim, -d);           // 縁で1、中心で0
-    \\    float refr = v_p1.x;                                    // 屈折の強さ(px)
-    \\    vec2 off = -n * edge * edge * refr;
-    \\    vec2 sp = u_origin + v_frag + off;
+    \\    float frost = clamp(v_p1.w, 0.0, 1.0);
+    \\    // 縁の丸み(ベゼル)の帯。縁で t=1、帯の内側の境で 0。球の 1/4 の断面のように、縁ほど急に曲がる
+    \\    float bez = clamp(min(v_half.x, v_half.y) * 0.5, 4.0, 36.0);
+    \\    float t = clamp(1.0 + d / bez, 0.0, 1.0);
+    \\    float bend = 1.0 - sqrt(max(1.0 - t * t, 0.0));
+    \\    float refr = v_p1.x * mix(3.0, 1.0, frost);             // 屈折の強さ(px)
+    \\    vec2 off = -n * bend * refr;
+    \\    // 真ん中はわずかに拡大して見せる(厚いガラス越し)。v_frag - v_p が図形の中心
+    \\    vec2 sp = u_origin + (v_frag - v_p) + v_p * mix(0.965, 1.0, frost) + off;
     \\    // 壁紙 FBO は GL 流儀で下が v=0、UI 座標は上が y=0 なので反転する。
     \\    vec2 uv = vec2(sp.x / u_output.x, 1.0 - sp.y / u_output.y);
-    \\    // 縁でわずかに色収差を付けてガラスの厚みを出す
-    \\    vec2 ca = vec2(n.x, -n.y) * edge * 1.5 / u_output;
-    \\    vec3 bg = vec3(texture(u_blur, uv + ca).r, texture(u_blur, uv).g, texture(u_blur, uv - ca).b);
-    \\    vec3 col = mix(bg, v_c0.rgb, v_c0.a);                   // 色付け
-    \\    col += v_c1.rgb * v_c1.a * (1.0 - v_l01.y);              // 上からの柔らかい光
-    \\    col += v_c2.rgb * edge * edge * 0.10;                    // 内側の発光
-    \\    // 細い縁のハイライト。左上からの光源を想定し、向きで明るさを変える。
+    \\    // 分光: 曲がる所ほど R・G・B が少しずつずれて、縁に虹色がにじむ
+    \\    vec2 ca = vec2(n.x, -n.y) * (0.6 + bend * refr * mix(0.16, 0.05, frost)) / u_output;
+    \\    vec3 clear = vec3(texture(u_clear, uv + ca).r, texture(u_clear, uv).g, texture(u_clear, uv - ca).b);
+    \\    vec3 soft = vec3(texture(u_blur, uv + ca).r, texture(u_blur, uv).g, texture(u_blur, uv - ca).b);
+    \\    vec3 bg = mix(clear, soft, frost);
+    \\    // 透けた色を少し鮮やかに(液体ガラスは後ろがくすまない)
+    \\    float l = dot(bg, vec3(0.299, 0.587, 0.114));
+    \\    bg = mix(vec3(l), bg, 1.0 + 0.22 * (1.0 - frost));
+    \\    vec3 col = mix(bg, v_c0.rgb, v_c0.a * mix(0.55, 1.0, frost));   // 色付け(液体は薄め)
+    \\    col += v_c1.rgb * v_c1.a * (1.0 - v_l01.y) * mix(0.6, 1.0, frost); // 上からの柔らかい光
+    \\    // 縁の光: 光は左上から。光の向きの縁ほど強く、反対の縁も透けた光で弱く光る
+    \\    vec2 L = normalize(vec2(-0.55, -0.85));
+    \\    float ndl = dot(n, L);
+    \\    float spec = pow(max(ndl, 0.0), 3.0) + 0.45 * pow(max(-ndl, 0.0), 3.0);
+    \\    col += v_c2.rgb * spec * pow(t, 2.5) * mix(0.55, 0.10, frost) * v_c2.a;
+    \\    // 細い縁のハイライト(向きで明るさを変える)
     \\    float line = clamp(1.0 - abs(d + 0.75) / (1.1 * px + 0.35), 0.0, 1.0);
-    \\    float facing = 0.35 + 0.65 * max(0.0, dot(n, normalize(vec2(-0.55, -0.85))));
+    \\    float facing = 0.35 + 0.65 * max(0.0, ndl);
     \\    col = mix(col, v_c2.rgb, line * facing * v_c2.a);
     \\    // 微細なノイズ(バンディング防止と素材感)
-    \\    col += (hash(gl_FragCoord.xy) - 0.5) * 0.03;
+    \\    col += (hash(gl_FragCoord.xy) - 0.5) * mix(0.015, 0.03, frost);
     \\    // スパークル: 28px 格子ごとに1点、ごく一部だけが瞬く
     \\    if (v_p1.z > 0.0) {
     \\      vec2 cell = floor((v_frag + u_origin) / 28.0);
@@ -370,6 +384,7 @@ const frame_fs =
     \\in vec2 v_uv;
     \\uniform vec2 u_size; uniform float u_scale; uniform vec2 u_output; uniform vec2 u_origin;
     \\uniform sampler2D u_blur; uniform float u_time;
+    \\uniform sampler2D u_clear; uniform float u_frost;
     \\uniform vec4 u_hole; uniform float u_hole_r;
     \\uniform vec4 u_box[14]; uniform vec2 u_boxp[14]; uniform int u_n;
     \\uniform vec4 u_tint; uniform vec4 u_rim; uniform vec4 u_sheen; uniform float u_shadow; uniform float u_sparkle;
@@ -399,16 +414,31 @@ const frame_fs =
     \\  if (a <= 0.0) { o = vec4(0.0, 0.005, 0.02, 1.0) * sh; return; }
     \\  vec2 e = vec2(0.75, 0.0);
     \\  vec2 n = normalize(vec2(scene(p + e.xy) - scene(p - e.xy), scene(p + e.yx) - scene(p - e.yx)) + 1e-5);
+    \\  float frost = clamp(u_frost, 0.0, 1.0);
+    \\  // 縁の丸み(ベゼル)の帯で、球の 1/4 の断面のように縁ほど急に曲げる(液体ガラス)
+    \\  float t = clamp(1.0 + m / 30.0, 0.0, 1.0);
+    \\  float bend = 1.0 - sqrt(max(1.0 - t * t, 0.0));
     \\  float edge = 1.0 - smoothstep(0.0, 14.0, -m);
-    \\  vec2 sp = u_origin + p - n * edge * edge * 8.0;
+    \\  vec2 off = -n * mix(bend * 24.0, edge * edge * 8.0, frost);
+    \\  vec2 sp = u_origin + p + off;
     \\  vec2 uv = vec2(sp.x / u_output.x, 1.0 - sp.y / u_output.y);
-    \\  vec3 bg = texture(u_blur, uv).rgb;
-    \\  vec3 col = mix(bg, u_tint.rgb, u_tint.a);
+    \\  // 分光: 曲がる所ほど R・G・B がずれて、縁に虹色がにじむ
+    \\  vec2 ca = vec2(n.x, -n.y) * (0.6 + bend * mix(3.5, 0.5, frost)) / u_output;
+    \\  vec3 clear = vec3(texture(u_clear, uv + ca).r, texture(u_clear, uv).g, texture(u_clear, uv - ca).b);
+    \\  vec3 soft = texture(u_blur, uv).rgb;
+    \\  vec3 bg = mix(clear, soft, frost);
+    \\  float l = dot(bg, vec3(0.299, 0.587, 0.114));
+    \\  bg = mix(vec3(l), bg, 1.0 + 0.22 * (1.0 - frost));       // 透けた色を少し鮮やかに
+    \\  vec3 col = mix(bg, u_tint.rgb, u_tint.a * mix(0.55, 1.0, frost));
     \\  col += u_sheen.rgb * u_sheen.a * edge * edge;
+    \\  vec2 L = normalize(vec2(-0.5, -0.85));
+    \\  float ndl = dot(n, L);
+    \\  float spec = pow(max(ndl, 0.0), 3.0) + 0.45 * pow(max(-ndl, 0.0), 3.0);
+    \\  col += u_rim.rgb * spec * pow(t, 2.5) * mix(0.55, 0.0, frost) * u_rim.a;   // 縁の光(液体ガラス)
     \\  float line = clamp(1.0 - abs(m + 0.75) / (1.1 * px + 0.35), 0.0, 1.0);
-    \\  float facing = 0.4 + 0.6 * max(0.0, dot(n, normalize(vec2(-0.5, -0.85))));
+    \\  float facing = 0.4 + 0.6 * max(0.0, ndl);
     \\  col = mix(col, u_rim.rgb, line * facing * u_rim.a);
-    \\  col += (hash(gl_FragCoord.xy) - 0.5) * 0.025;
+    \\  col += (hash(gl_FragCoord.xy) - 0.5) * mix(0.015, 0.025, frost);
     \\  if (u_sparkle > 0.0) {
     \\    vec2 cell = floor((p + u_origin) / 30.0);
     \\    float h = hash(cell);
@@ -615,6 +645,7 @@ pub const Gpu = struct {
         c.glUniform1i(c.glGetUniformLocation(g.ui, "u_atlas"), 0);
         c.glUniform1i(c.glGetUniformLocation(g.ui, "u_blur"), 1);
         c.glUniform1i(c.glGetUniformLocation(g.ui, "u_img"), 2);
+        c.glUniform1i(c.glGetUniformLocation(g.ui, "u_clear"), 5);
         c.glUseProgram(g.wall);
         c.glUniform1i(c.glGetUniformLocation(g.wall, "u_img"), 3);
         c.glUniform1i(c.glGetUniformLocation(g.wall, "u_prev"), 4);
@@ -756,6 +787,8 @@ pub const Backdrop = struct {
     levels: [5]Target = .{ .{}, .{}, .{}, .{}, .{} },
     /// パネルがサンプルする最終ブラー
     blurred: c.GLuint = 0,
+    /// 1 段だけぼかしたもの(半分の解像度)。液体ガラスが透けて見せる背景(くっきりしすぎると文字が読みにくい)
+    clear: c.GLuint = 0,
     /// 最終ブラーのフレームバッファと大きさ(ログイン画面用に読み出す: sddmshare.zig)
     blurred_fbo: c.GLuint = 0,
     blurred_w: c_int = 0,
@@ -807,6 +840,7 @@ pub const Backdrop = struct {
             src = dst;
         }
         self.blurred = src.tex;
+        self.clear = self.levels[0].tex;
         self.blurred_fbo = src.fbo;
         self.blurred_w = src.w;
         self.blurred_h = src.h;
@@ -872,6 +906,8 @@ pub const GlassStyle = struct {
     rim: Color = .{ .r = 0.75, .g = 0.88, .b = 1.0, .a = 0.55 },
     refraction: f32 = 10,
     sparkle: f32 = 0.7,
+    /// 0 = 液体ガラス(透けて、縁がレンズのように曲げる)・1 = すりガラス
+    frost: f32 = 0,
 };
 
 const Xf = struct { tx: f32 = 0, ty: f32 = 0, s: f32 = 1, a: f32 = 1 };
@@ -891,6 +927,8 @@ pub const Canvas = struct {
     origin: [2]f32 = .{ 0, 0 },
     output: [2]f32 = .{ 1, 1 },
     blur_tex: c.GLuint = 0,
+    /// 軽くぼかした背景(液体ガラス用。無ければ blur_tex)
+    clear_tex: c.GLuint = 0,
     time: f32 = 0,
 
     pub fn init(alloc: std.mem.Allocator, gpu: *Gpu, fonts: *textmod.Fonts) Canvas {
@@ -903,6 +941,7 @@ pub const Canvas = struct {
         self.origin = origin;
         self.output = output;
         self.blur_tex = if (blur != 0) blur else self.gpu.black_tex;
+        self.clear_tex = self.blur_tex;
         self.time = time;
         self.xf = .{};
         self.depth = 0;
@@ -937,6 +976,8 @@ pub const Canvas = struct {
         c.glBindTexture(c.GL_TEXTURE_2D, self.blur_tex);
         c.glActiveTexture(c.GL_TEXTURE2);
         c.glBindTexture(c.GL_TEXTURE_2D, if (self.cur_img != 0) self.cur_img else g.white_tex);
+        c.glActiveTexture(c.GL_TEXTURE5);
+        c.glBindTexture(c.GL_TEXTURE_2D, self.clear_tex);
         c.glActiveTexture(c.GL_TEXTURE0);
         c.glBindVertexArray(g.vao);
         c.glBindBuffer(c.GL_ARRAY_BUFFER, g.inst_vbo);
@@ -1022,7 +1063,7 @@ pub const Canvas = struct {
     }
     pub fn glass(self: *Canvas, x: f32, y: f32, w: f32, h: f32, r: f32, st: GlassStyle) void {
         // ガラスのアルファは opacity をそのまま掛ける(p1.y)。色ではなく合成率で扱う。
-        self.push(x, y, w, h, st.tint, st.sheen, st.rim, .{ r, 2, 0, 0 }, .{ st.refraction * self.xf.s, self.xf.a, st.sparkle, 0 });
+        self.push(x, y, w, h, st.tint, st.sheen, st.rim, .{ r, 2, 0, 0 }, .{ st.refraction * self.xf.s, self.xf.a, st.sparkle, st.frost });
     }
     /// 液体のオーディオビジュアライザー: (cx, cy) の周りに、半径 r から最大 amp だけ膨らむ液体の輪。
     /// vals は 48 帯のスペクトル(0〜1)。rot は回転(0〜1 で 1 周)。それまでに積んだ図形は先に描く
@@ -1087,6 +1128,10 @@ pub const Canvas = struct {
         c.glUniform4f(c.glGetUniformLocation(P, "u_sheen"), sh.sheen.r, sh.sheen.g, sh.sheen.b, sh.sheen.a);
         c.glUniform1f(c.glGetUniformLocation(P, "u_shadow"), sh.shadow);
         c.glUniform1f(c.glGetUniformLocation(P, "u_sparkle"), sh.sparkle);
+        c.glUniform1f(c.glGetUniformLocation(P, "u_frost"), sh.frost);
+        c.glUniform1i(c.glGetUniformLocation(P, "u_clear"), 5);
+        c.glActiveTexture(c.GL_TEXTURE5);
+        c.glBindTexture(c.GL_TEXTURE_2D, self.clear_tex);
         c.glUniform1i(c.glGetUniformLocation(P, "u_blur"), 1);
         c.glActiveTexture(c.GL_TEXTURE1);
         c.glBindTexture(c.GL_TEXTURE_2D, self.blur_tex);
@@ -1304,6 +1349,8 @@ pub const FrameShape = struct {
     sheen: Color = .{},
     shadow: f32 = 0.35,
     sparkle: f32 = 0.6,
+    /// 0 = 液体ガラス・1 = すりガラス(theme の glass)
+    frost: f32 = 0,
 
     /// 仮想座標で組んだ形を表示倍率に合わせて拡大する
     pub fn scale(self: *FrameShape, s: f32) void {

@@ -204,6 +204,9 @@ pub const Surface = struct {
         }
         const cv = &app.canvas;
         cv.begin(@floatFromInt(self.width), @floatFromInt(self.height), @floatFromInt(self.scale), self.origin, out_size, blur, app.timeSec());
+        if (app.outputFor(self)) |o| if (o.backdrop.clear != 0) {
+            cv.clear_tex = o.backdrop.clear;
+        };
         const t_draw = std.time.nanoTimestamp();
         const animating = self.handler.draw(self.handler.ctx, self, cv, dt);
         const t_flush = std.time.nanoTimestamp();

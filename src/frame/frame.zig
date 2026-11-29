@@ -758,6 +758,7 @@ pub const Frame = struct {
         const g = theme.glass(app);
         sh.tint = theme.tint(app);
         sh.tint.a = app.cfg.frame_opacity;
+        sh.frost = app.cfg.glass_frost;
         sh.rim = g.rim;
         // 失敗したとき: 縁が赤く光る
         const err_lv = theme.errorLevel();
