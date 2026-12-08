@@ -438,10 +438,21 @@ fn handle(app: *App, line: []const u8, out: []u8) []const u8 {
         // 3D のキャラクター(PMX)を常駐させるワークスペース: character <モデルの .pmx> / off
         // (設定の character { model … } があればそちらが優先)
         const character = @import("../desktop/character.zig");
-        if (arg.len == 0) return "error: character <xxx.pmx> | off";
+        if (arg.len == 0) return "error: character <xxx.pmx> | off | task begin <何を> | task end <終了コード>";
+        // 秘書: 長く走る仕事の始まりと終わり(ターミナルの zsh が送る。ほかの道具からも使える)
+        if (eq(u8, arg, "task")) {
+            const sub = std.mem.trim(u8, rest[4..], " ");
+            if (std.mem.startsWith(u8, sub, "begin")) {
+                character.taskBegin(app, std.mem.trim(u8, sub[5..], " "));
+            } else if (std.mem.startsWith(u8, sub, "end")) {
+                const code = std.fmt.parseInt(i32, std.mem.trim(u8, sub[3..], " "), 10) catch 0;
+                character.taskEnd(app, code);
+            } else return "error: character task begin <何を> | task end <終了コード>";
+            return "ok";
+        }
         if (eq(u8, arg, "off")) {
             _ = character.choose(app, null);
-        } else if (!character.choose(app, arg)) return "error: そのファイルを開けません";
+        } else if (!character.choose(app, rest)) return "error: そのファイルを開けません";
     } else if (eq(u8, cmd, "screenshot")) {
         const k = @import("../desktop/shot.zig").Kind.parse(if (arg.len > 0) arg else "region") orelse return "error: screenshot region|full|clip";
         if (k == .record or k == .gif) return "error: screenshot region|full|clip(録画は record)";
