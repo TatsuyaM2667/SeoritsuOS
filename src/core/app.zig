@@ -35,6 +35,7 @@ const text = @import("../gfx/text.zig");
 const Toplevels = @import("../desktop/toplevels.zig").Toplevels;
 const Wallpaper = @import("../desktop/wallpaper.zig").Wallpaper;
 const WallPick = @import("../desktop/wallpick.zig").WallPick;
+const CharPick = @import("../desktop/charpick.zig").CharPick;
 const Touchpad = @import("../wm/touchpad.zig");
 const Wm = @import("../wm/wm.zig").Wm;
 
@@ -231,6 +232,7 @@ pub const App = struct {
     media: *Media = undefined,
     syswatch: *SysWatch = undefined,
     wallpick: *WallPick = undefined,
+    charpick: *CharPick = undefined,
     /// ダッシュボードのユーザーの写真
     avatar: *Avatar = undefined,
     /// 音の出力先・入力先
@@ -320,6 +322,7 @@ pub const App = struct {
         app.nowplaying = NowPlaying.create(app) catch null;
         app.airpods_popup = AirPodsPopup.create(app) catch null;
         app.wallpick = try WallPick.create(app);
+        app.charpick = try CharPick.create(app);
         app.avatar = try Avatar.create(app);
         app.syswatch = try SysWatch.create(app);
         app.audio = try Audio.create(app);
@@ -379,6 +382,7 @@ pub const App = struct {
                 if (self.airpods_popup) |pp| pp.reap();
                 @import("../hand/posegui.zig").reap();
                 self.wallpick.reap();
+                self.charpick.reap();
                 @import("../desktop/shot.zig").reap(self);
                 @import("../gfx/ripple.zig").reap(self);
                 @import("../wm/wobble.zig").reap(self);
@@ -972,6 +976,7 @@ fn onGlobalRemove(data: ?*anyopaque, _: ?*c.struct_wl_registry, name: u32) callc
         app.osd.outputRemoved(o);
         app.notifs.outputRemoved(o);
         app.wallpick.outputRemoved(o);
+        app.charpick.outputRemoved(o);
         app.lock.outputRemoved(o);
         if (app.musicw) |m| m.outputRemoved(o);
         if (app.charge) |ch| ch.outputRemoved(o);

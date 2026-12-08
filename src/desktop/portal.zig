@@ -29,6 +29,11 @@ var st = State{};
 
 /// 画像を選ぶ画面を開く。選ばれたら cb(app, 絶対パス) を呼ぶ
 pub fn openImage(app: *App, title: [:0]const u8, cb: Callback) void {
+    openFile(app, title, "画像", &.{ "image/png", "image/jpeg", "image/gif", "image/bmp", "image/svg+xml" }, "Pictures", cb);
+}
+
+/// ファイルを選ぶ画面を開く。filter_name・mimes で絞り込み、home の下の folder から始める。選ばれたら cb(app, 絶対パス)
+pub fn openFile(app: *App, title: [:0]const u8, filter_name: [*:0]const u8, mimes: []const [*:0]const u8, start_dir: []const u8, cb: Callback) void {
     // 前の画面がまだ開いている(1 分以内)なら重ねて開かない
     if (st.cb != null and loop.nowMs() -| st.since_ms < 60_000) return;
     const conn = app.notifs.connection() orelse {
@@ -84,13 +89,13 @@ pub fn openImage(app: *App, title: [:0]const u8, cb: Callback) void {
         _ = c.dbus_message_iter_open_container(&v, c.DBUS_TYPE_ARRAY, "(sa(us))", &arr);
         var stc: c.DBusMessageIter = undefined;
         _ = c.dbus_message_iter_open_container(&arr, c.DBUS_TYPE_STRUCT, null, &stc);
-        appendStr(&stc, "画像");
+        appendStr(&stc, filter_name);
         var pats: c.DBusMessageIter = undefined;
         _ = c.dbus_message_iter_open_container(&stc, c.DBUS_TYPE_ARRAY, "(us)", &pats);
-        for ([_][*:0]const u8{ "image/png", "image/jpeg", "image/gif", "image/bmp", "image/svg+xml" }) |mime| {
+        for (mimes) |mime| {
             var p: c.DBusMessageIter = undefined;
             _ = c.dbus_message_iter_open_container(&pats, c.DBUS_TYPE_STRUCT, null, &p);
-            var kind: u32 = 1;
+            var kind: u32 = if (mime[0] == '*') 0 else 1; // 0 = 「*.zip」のような名前の型、1 = MIME の種類
             _ = c.dbus_message_iter_append_basic(&p, c.DBUS_TYPE_UINT32, &kind);
             appendStr(&p, mime);
             _ = c.dbus_message_iter_close_container(&pats, &p);
@@ -103,7 +108,7 @@ pub fn openImage(app: *App, title: [:0]const u8, cb: Callback) void {
         // 最初に開く場所: ~/Pictures(無ければホーム)。バイト列(末尾の 0 を含む)で渡す
         var fb: [512]u8 = undefined;
         const home = std.posix.getenv("HOME") orelse "/";
-        const pics = std.fmt.bufPrintZ(&fb, "{s}/Pictures", .{home}) catch null;
+        const pics = std.fmt.bufPrintZ(&fb, "{s}/{s}", .{ home, start_dir }) catch null;
         if (pics) |p| {
             const folder: [:0]const u8 = if (c.access(p.ptr, c.R_OK) == 0) p else std.fmt.bufPrintZ(&fb, "{s}", .{home}) catch p;
             openEntry(&opts, &e, &v, "current_folder", "ay");

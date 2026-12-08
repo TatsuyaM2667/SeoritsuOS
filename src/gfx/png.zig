@@ -4,12 +4,21 @@ const ca = std.heap.c_allocator;
 
 /// RGBA → PNG(色は RGB 8bit。行ごとに None / Sub / Up / Paeth から差の小さいものを選ぶ)
 pub fn encode(w: anytype, rgba: []const u8, width: u32, height: u32) !void {
+    return encodeN(w, rgba, width, height, 3);
+}
+
+/// 透明度も残す(RGBA 8bit。キャラクターのサムネイルなど)
+pub fn encodeAlpha(w: anytype, rgba: []const u8, width: u32, height: u32) !void {
+    return encodeN(w, rgba, width, height, 4);
+}
+
+fn encodeN(w: anytype, rgba: []const u8, width: u32, height: u32, comptime n: usize) !void {
     try w.writeAll("\x89PNG\r\n\x1a\n");
     var ihdr: [13]u8 = undefined;
     std.mem.writeInt(u32, ihdr[0..4], width, .big);
     std.mem.writeInt(u32, ihdr[4..8], height, .big);
     ihdr[8] = 8; // bit depth
-    ihdr[9] = 2; // RGB
+    ihdr[9] = if (n == 4) 6 else 2; // RGBA / RGB
     ihdr[10] = 0;
     ihdr[11] = 0;
     ihdr[12] = 0;
@@ -20,7 +29,7 @@ pub fn encode(w: anytype, rgba: []const u8, width: u32, height: u32) !void {
     defer idat.deinit();
     {
         var z = try std.compress.zlib.compressor(idat.writer(), .{ .level = .fast });
-        const rw: usize = @as(usize, width) * 3;
+        const rw: usize = @as(usize, width) * n;
         const rows = try ca.alloc(u8, rw * 6); // 前の行・今の行・候補 4 つ(None は今の行そのもの)
         defer ca.free(rows);
         const prev = rows[0..rw];
@@ -30,17 +39,15 @@ pub fn encode(w: anytype, rgba: []const u8, width: u32, height: u32) !void {
         var y: usize = 0;
         while (y < height) : (y += 1) {
             const src = rgba[y * width * 4 ..][0 .. @as(usize, width) * 4];
-            for (0..width) |x| {
-                cur[x * 3 + 0] = src[x * 4 + 0];
-                cur[x * 3 + 1] = src[x * 4 + 1];
-                cur[x * 3 + 2] = src[x * 4 + 2];
-            }
+            for (0..width) |x| for (0..n) |k| {
+                cur[x * n + k] = src[x * 4 + k];
+            };
             var best: u8 = 0;
             var best_sum: u64 = score(cur);
             for (0..rw) |i| {
-                const a: u8 = if (i >= 3) cur[i - 3] else 0;
+                const a: u8 = if (i >= n) cur[i - n] else 0;
                 const b = prev[i];
-                const cc: u8 = if (i >= 3) prev[i - 3] else 0;
+                const cc: u8 = if (i >= n) prev[i - n] else 0;
                 cand[0][i] = cur[i] -% a;
                 cand[1][i] = cur[i] -% b;
                 cand[2][i] = cur[i] -% paeth(a, b, cc);
@@ -133,4 +140,12 @@ test "png: 小さな画像を書いて std の zlib で読み戻せる" {
         for (0..w) |x| try std.testing.expectEqualSlices(u8, px[(y * w + x) * 4 ..][0..3], cur[x * 3 ..][0..3]);
         prev = cur;
     }
+}
+
+test "encodeAlpha は RGBA(色の種類 6)で書く" {
+    var out = std.ArrayList(u8).init(std.testing.allocator);
+    defer out.deinit();
+    const px = [_]u8{ 255, 0, 0, 128 } ** 4;
+    try encodeAlpha(out.writer(), &px, 2, 2);
+    try std.testing.expectEqual(@as(u8, 6), out.items[25]);
 }
