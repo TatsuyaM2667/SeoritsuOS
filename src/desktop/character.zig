@@ -849,8 +849,10 @@ fn gesturePose(g: Gesture, base: Pose, d: f32) Pose {
             p.knee = .{ 1.2, 1.35 };
             p.ankle = .{ 0.2, 0.1 };
             inline for (.{ L, R }) |k| {
-                p.arm[k] = .{ 0.35, 0.45, 1.12 };
-                p.elbow[k] = .{ 0.75, -0.1 };
+                // 手はそれぞれ自分の太ももの上(内へ寄せすぎると手が交差する)
+                p.arm[k] = .{ 0.45, -0.25, 1.25 };
+                p.elbow[k] = .{ 0.0, 0 };
+                p.wrist[k] = .{ 0.1, 0 };
             }
             p.head = .{ -0.1, 0.1, 0.12 };
         },
@@ -1231,7 +1233,8 @@ fn tick() f32 {
 const Cam = struct { vp: Mat, eye: [3]f32, hw: f32, side: f32 };
 
 /// カメラ: scale 1 で全身が高さの 9 割。足はいつも下の方。side: 横の位置(-1 … 1)
-fn camera(pw: c_int, ph: c_int, scale: f32, side: f32) Cam {
+/// foot: 足元を置く高さ(NDC。-1 が画面の下端)
+fn camera(pw: c_int, ph: c_int, scale: f32, side: f32, foot_y: f32) Cam {
     const H = @max(st.hi[1] - st.lo[1], 0.1);
     const cy = st.lo[1] + H * 0.5;
     const fov: f32 = std.math.degreesToRadians(28);
@@ -1242,7 +1245,7 @@ fn camera(pw: c_int, ph: c_int, scale: f32, side: f32) Cam {
     const view = mul(scale3(-1, 1, 1), lookAt(eye, .{ 0, cy, 0 }, .{ 0, 1, 0 }));
     const persp = perspective(fov, aspect, dist * 0.1, dist * 4);
     const foot = xform(mul(persp, view), .{ 0, st.lo[1], 0 });
-    const lift = -0.93 - foot[1] / foot[3];
+    const lift = foot_y - foot[1] / foot[3];
     return .{ .vp = mul(mul(translate(side, lift, 0), persp), view), .eye = eye, .hw = dist * @tan(fov / 2) * aspect, .side = side };
 }
 
@@ -1292,6 +1295,13 @@ fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, mode
         y0 = @min(y0, q[1] / q[3]);
         y1 = @max(y1, q[1] / q[3]);
     }
+    // 今の姿勢の骨も入れる(歩く・浮く・しぐさで、休んだ姿勢の外枠からはみ出す分)
+    for (st.global) |g| {
+        const q = xform(mvp, .{ g[12], g[13], g[14] });
+        if (q[3] <= 0.001) continue;
+        x0 = @min(x0, q[0] / q[3]);
+        x1 = @max(x1, q[0] / q[3]);
+    }
     if (fxb) |b| for (0..8) |ci| {
         const q = xform(cam.vp, .{ b[ci & 1][0], b[(ci >> 1) & 1][1], b[(ci >> 2) & 1][2] });
         if (q[3] <= 0.001) continue;
@@ -1300,12 +1310,12 @@ fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, mode
         y0 = @min(y0, q[1] / q[3]);
         y1 = @max(y1, q[1] / q[3]);
     };
-    const mx = (x1 - x0) * 0.08;
-    const my = (y1 - y0) * 0.04;
+    // 縦は画面の上から下まで使う(足先・頭・揺れる髪が切れないように)。横は外枠 + 余白
+    const mx = (x1 - x0) * 0.15;
     x0 = std.math.clamp(x0 - mx, -1, 1);
     x1 = std.math.clamp(x1 + mx, -1, 1);
-    y0 = std.math.clamp(y0 - my, -1, 1);
-    y1 = std.math.clamp(y1 + my, -1, 1);
+    y0 = -1;
+    y1 = 1;
     if (x1 - x0 < 0.01 or y1 - y0 < 0.01) return;
     const fw: c_int = @intFromFloat(@ceil((x1 - x0) / 2 * @as(f32, @floatFromInt(pw))));
     const fh: c_int = @intFromFloat(@ceil((y1 - y0) / 2 * @as(f32, @floatFromInt(ph))));
@@ -1398,7 +1408,9 @@ pub fn draw(app: *App, out: *Output, pw: c_int, ph: c_int, ptr: ?[2]f32) bool {
         .center => 0,
         .right => 0.55,
     };
-    const cam = camera(pw, ph, app.cfg.char_scale, side);
+    // 足元は画面の下の枠より少し上に(枠に隠れないように)
+    const sc_px: f32 = @floatFromInt(@max(out.scale, 1));
+    const cam = camera(pw, ph, app.cfg.char_scale, side, -1 + 2 * (app.cfg.frame_thickness + 30) * sc_px / @as(f32, @floatFromInt(@max(ph, 1))));
     // 歩ける範囲は画面の端から少し内側まで(画面の x = x / hw + side)
     const xmin = (-0.75 - side) * cam.hw;
     const xmax = (0.75 - side) * cam.hw;
@@ -1866,7 +1878,7 @@ fn frontDraw(_: *anyopaque, s: *Surface, cv: *gfx.Canvas, _: f32) bool {
     const sc: i32 = @max(s.scale, 1);
     const pw: c_int = @intCast(@as(i32, @intCast(s.width)) * sc);
     const ph: c_int = @intCast(@as(i32, @intCast(s.height)) * sc);
-    const cam = if (isBig(m)) camera(pw, ph, 0.95, 0.1) else camera(pw, ph, 0.92, 0);
+    const cam = if (isBig(m)) camera(pw, ph, 0.95, 0.1, -0.93) else camera(pw, ph, 0.92, 0, -0.93);
     behave(dt, st.time, st.hi[1] - st.lo[1], 0, 0, null, false, m);
     // 出てくる・戻るときは、ふわっと
     var alpha = std.math.clamp(@as(f32, @floatFromInt(now -| st.front_t0)) / 350, 0, 1);
