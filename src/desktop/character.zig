@@ -284,6 +284,15 @@ const State = struct {
     gest_dur: f32 = 0,
     gest_at: f32 = 9,
     pose: Pose = .{},
+    // 性格・サムネイルを撮ったか・太ももの長さ(体の高さに対して。座るとき腰を下ろす量)
+    persona: Persona = .calm,
+    thumb_done: bool = false,
+    thigh: f32 = 0.24,
+    // 机と椅子
+    props: Props = .{},
+    prop_prog: c.GLuint = 0,
+    prop_vao: c.GLuint = 0,
+    prop_vbo: c.GLuint = 0,
     // 秘書
     task: Task = .{},
     /// 作業の姿勢の強さ(0 … 1)。うなずき(終わったとき)
@@ -516,6 +525,12 @@ fn upload() bool {
         st.lo[k] = @min(st.lo[k], p[k]);
         st.hi[k] = @max(st.hi[k], p[k]);
     };
+    // 太ももの長さ(座るとき、これだけ腰を下ろす)
+    if (st.bn.legs[0]) |lg| if (st.bn.knees[0]) |kn| {
+        const H = st.hi[1] - st.lo[1];
+        const d = m.bone_list[lg].pos[1] - m.bone_list[kn].pos[1];
+        if (H > 0 and d > 0) st.thigh = d / H;
+    };
     log.info("{s}: 頂点 {d}・材質 {d}・ボーン {d}・まばたき {s}", .{ m.name, nv, m.materials.len, m.bone_list.len, if (st.has_blink) "あり" else "なし" });
     st.ready = true;
     return true;
@@ -546,6 +561,12 @@ fn unload(app: *App) void {
         l.model.deinit();
         ca.destroy(l);
     }
+    if (st.prop_prog != 0) {
+        c.glDeleteProgram(st.prop_prog);
+        c.glDeleteVertexArrays(1, &st.prop_vao);
+        c.glDeleteBuffers(1, &st.prop_vbo);
+    }
+    st.props.verts.deinit(ca);
     for (&st.fbos) |*f| freeFbo(f);
     // アプリ・秘書の仕事・タイマーは残す(モデルを替えても続ける)
     const keep_app = st.app;
@@ -736,16 +757,24 @@ fn gesturePose(g: Gesture, base: Pose, d: f32) Pose {
     return p;
 }
 
-/// 秘書の姿勢: 右手でパネルを操作し、左手は軽く胸元に
+/// 秘書の姿勢: 椅子に腰かけ、机の上の光のキーボードを両手で打つ(ときどき手を止める)
 fn workPose(base: Pose, t: f32) Pose {
     var p = base;
-    p.arm[1] = .{ 1.0, 0.25, 0.5 };
-    p.elbow[1] = .{ 0.95, 0.1 };
-    p.wrist[1] = .{ -0.15 + @sin(t * 9) * 0.1, @sin(t * 5.3) * 0.15 };
-    p.arm[0] = .{ 0.4, 0.45, 1.05 };
-    p.elbow[0] = .{ 1.7, 0.3 };
-    p.upper = .{ -0.05, -0.1, 0 };
-    p.head = .{ -0.2, -0.15, 0.05 };
+    // 太ももを前へ水平に、すねはまっすぐ下へ。足が床に着くように、腰を太ももの長さ近く下ろす
+    p.hip = .{ 0, -st.thigh * 0.93, 0 };
+    p.lower = .{ 0, 0, 0 };
+    p.upper = .{ -0.06, 0, 0 };
+    const pause = @max(0, @sin(t * 0.37)) > 0.85; // ときどき手を止めて考える
+    inline for (0..2) |k| {
+        const ph: f32 = if (k == 0) 0 else 1.9;
+        p.leg[k] = .{ 1.5, if (k == 0) 0.05 else -0.05 };
+        p.knee[k] = 1.5;
+        p.ankle[k] = 0;
+        p.arm[k] = .{ 0.45, 0.35, 1.12 };
+        p.elbow[k] = .{ 1.0, -0.1 };
+        p.wrist[k] = .{ if (pause) 0.05 else -0.1 + @sin(t * 13 + ph) * 0.09, @sin(t * 3.1 + ph) * 0.06 };
+    }
+    p.head = .{ if (pause) 0.05 else -0.3, if (pause) 0.12 else 0, 0.03 };
     return p;
 }
 
@@ -757,12 +786,13 @@ fn basePose(t: f32) Pose {
     const breath = @sin(t * std.math.tau / 4.2);
     var p = Pose{};
     // 体: 歩くと肩と腰が逆にひねれ、少し前に傾く。立っていると体重を乗せた足の側へ腰が流れ、上体は逆へ
-    p.upper = .{ breath * 0.02 + w * 0.05, -@sin(ph) * w * 0.09, -st.shift * 0.03 * still };
+    const tt = tr();
+    p.upper = .{ breath * 0.02 + w * 0.05 + tt.chest, -@sin(ph) * w * 0.09, -st.shift * 0.03 * still };
     p.lower = .{ 0, @sin(ph) * w * 0.1, st.shift * 0.035 * still + @cos(ph) * w * 0.03 };
     for (0..2) |k| {
         const sg: f32 = if (k == 0) 1 else -1;
         // 腕は足と逆に振る。歩くと後ろへ振った方のひじが伸びる
-        p.arm[k] = .{ sg * @sin(ph) * w * 0.32, 0.22, 0.85 + breath * 0.012 };
+        p.arm[k] = .{ sg * @sin(ph) * w * 0.32 * tt.bounce, 0.22, 0.85 + breath * 0.012 };
         p.elbow[k] = .{ 0.15 + @max(0, sg * @sin(ph)) * 0.2 * w, -0.1 };
         p.leg[k] = .{ -sg * @sin(ph) * 0.42 * w, 0 };
         // ひざは振り出す途中で深く曲げ、立っているときは体重の乗っていない方を少し曲げる。足首は地面に沿うように
@@ -770,9 +800,8 @@ fn basePose(t: f32) Pose {
         p.knee[k] = (0.06 + swing * 0.8) * w + @max(0, -sg * st.shift) * 0.16 * still;
         p.ankle[k] = sg * @sin(ph) * 0.15 * w + @max(0, -sg * st.shift) * 0.08 * still;
     }
-    p.head = .{ 0, @sin(ph) * w * 0.05, @sin(t * std.math.tau / 9.0) * 0.02 * still };
-    const H = 1.0;
-    p.hip = .{ st.shift * H * 0.012 * still + @sin(ph) * H * 0.006 * w, @abs(@sin(ph)) * H * 0.012 * w, 0 };
+    p.head = .{ tt.head, @sin(ph) * w * 0.05, @sin(t * std.math.tau / 9.0) * 0.02 * still };
+    p.hip = .{ st.shift * 0.012 * still + @sin(ph) * 0.006 * w, @abs(@sin(ph)) * 0.012 * w * tt.bounce, 0 };
     return p;
 }
 
@@ -858,7 +887,7 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
     const r = st.rng.random();
     if (!st.placed) {
         st.placed = true;
-        st.idle_until = t + 3 + r.float(f32) * 4;
+        st.idle_until = t + tr().idle[0] * 0.5 + r.float(f32) * 4;
     }
     // 作業の姿勢(秘書のパネルが出ていて、仕事が続いている間)。終わったらうなずく
     approach(&st.work, if (desk and st.task.active) 1 else 0, 4, dt);
@@ -889,18 +918,18 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         // 歩き出しはだんだん速く、着く手前でゆっくりに
         const target_stride: f32 = if (turning) 0.25 else std.math.clamp(dist / (H * 0.3), 0.35, 1);
         approach(&st.stride, target_stride, 3, dt);
-        const speed: f32 = if (turning) 0 else H * 0.13 * st.stride;
+        const speed: f32 = if (turning) 0 else H * 0.13 * tr().walk * st.stride;
         st.walk_x += dir * @min(speed * dt, dist);
         // 歩いた距離で足を動かす(一歩 = 体の高さの 0.3 倍。足が滑って見えないように)。向きを変える間は回った分だけ
-        st.phase += speed * dt / (H * 0.3) * std.math.pi + @abs(st.facing - before) * 2.0;
+        st.phase += speed * dt / (H * tr().step) * std.math.pi + @abs(st.facing - before) * 2.0;
         if (dist < 0.002) {
             st.walking = false;
-            st.idle_until = t + 4 + r.float(f32) * 9;
+            st.idle_until = t + tr().idle[0] + r.float(f32) * tr().idle[1];
         }
     } else {
         approach(&st.stride, 0, 5, dt);
         // 止まったら正面へ(秘書のときはパネルの方へ少し)。カーソルが横の遠くにあるときは体ごと少しそちらへ
-        var face: f32 = if (desk) 0.3 else 0;
+        var face: f32 = 0;
         if (!desk) if (look) |l| if (@abs(l[0]) > 0.45) {
             face = std.math.clamp(l[0] * 0.6, -0.45, 0.45);
         };
@@ -918,10 +947,10 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
     if (t > st.glance_at) {
         st.glance = .{ (r.float(f32) - 0.5) * 1.0, (r.float(f32) - 0.4) * 0.25 };
         st.glance_until = t + 0.8 + r.float(f32) * 1.4;
-        st.glance_at = t + 4 + r.float(f32) * 7;
+        st.glance_at = t + (4 + r.float(f32) * 7) * tr().glance;
     }
     if (t > st.tilt_at) {
-        st.tilt_to = if (r.float(f32) < 0.35) (r.float(f32) - 0.5) * 0.24 else 0;
+        st.tilt_to = if (r.float(f32) < tr().tilt) (r.float(f32) - 0.5) * 0.24 else 0;
         st.tilt_at = t + 5 + r.float(f32) * 8;
     }
     approach(&st.tilt, st.tilt_to, 2, dt);
@@ -929,11 +958,10 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
     // 待機のしぐさ: 止まっている間に、ランダムな間で 1 つ(終わってから少しして、また歩き出す)
     if (st.gest != .none and t - st.gest_t > st.gest_dur) {
         st.gest = .none;
-        st.gest_at = t + 8 + r.float(f32) * 14;
+        st.gest_at = t + tr().gest_gap[0] + r.float(f32) * tr().gest_gap[1];
     }
     if (st.gest == .none and !desk and !st.walking and st.stride < 0.05 and st.task.done_ms == 0 and t > st.gest_at) {
-        const x = r.float(f32);
-        startGesture(if (x < 0.28) .butterfly else if (x < 0.48) .chest else if (x < 0.68) .clasp else if (x < 0.84) .reach else .sit, t);
+        startGesture(pickGesture(r.float(f32)), t);
     }
     if (st.gest != .none) st.idle_until = @max(st.idle_until, st.gest_t + st.gest_dur + 1.5);
 
@@ -987,6 +1015,9 @@ fn ensureReady(app: *App) bool {
         .none => {
             st.path_len = @min(path.len, st.path.len);
             @memcpy(st.path[0..st.path_len], path[0..st.path_len]);
+            st.persona = personaFor(path);
+            var tb: [512]u8 = undefined;
+            st.thumb_done = if (thumbPath(path, &tb)) |tp| (std.fs.cwd().access(tp, .{}) catch null) != null else true;
             const owned = ca.dupe(u8, path) catch return false;
             st.state.store(.loading, .release);
             st.thread = std.Thread.spawn(.{}, loadThread, .{owned}) catch {
@@ -1055,6 +1086,15 @@ fn lookAngles(vp: Mat, model: Mat, pw: c_int, ph: c_int, p: [2]f32) [2]f32 {
 fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, model: Mat, alpha: f32) void {
     const l = st.loaded orelse return;
     const m = &l.model;
+    // 姿勢を先に決める(座っているときは、その骨の位置から机と椅子を置く)
+    pose(m, st.time);
+    const desk_props = st.work > 0.01 and buildProps();
+    var blo = st.lo;
+    var bhi = st.hi;
+    if (desk_props) for (0..3) |k| {
+        blo[k] = @min(blo[k], st.props.lo[k]);
+        bhi[k] = @max(bhi[k], st.props.hi[k]);
+    };
     const mvp = mul(cam.vp, model);
     // 描く矩形(外枠の 8 隅を写した範囲 + 余白)
     var x0: f32 = 1;
@@ -1062,7 +1102,7 @@ fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, mode
     var x1: f32 = -1;
     var y1: f32 = -1;
     for (0..8) |ci| {
-        const cpt = [3]f32{ if (ci & 1 != 0) st.hi[0] else st.lo[0], if (ci & 2 != 0) st.hi[1] else st.lo[1], if (ci & 4 != 0) st.hi[2] else st.lo[2] };
+        const cpt = [3]f32{ if (ci & 1 != 0) bhi[0] else blo[0], if (ci & 2 != 0) bhi[1] else blo[1], if (ci & 4 != 0) bhi[2] else blo[2] };
         const q = xform(mvp, cpt);
         if (q[3] <= 0.001) continue;
         x0 = @min(x0, q[0] / q[3]);
@@ -1083,7 +1123,6 @@ fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, mode
     const vp = mul(sub, cam.vp);
     const f = fboFor(key, fw, fh) orelse return;
 
-    pose(m, st.time);
     const bw = blinkWeight(st.time);
 
     c.glBindFramebuffer(c.GL_FRAMEBUFFER, f.ms_fbo);
@@ -1095,6 +1134,7 @@ fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, mode
     c.glDepthFunc(c.GL_LEQUAL);
     c.glEnable(c.GL_BLEND);
     c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
+    if (desk_props) drawProps(0, vp, model, cam.eye);
     c.glUseProgram(st.prog);
     const P = st.prog;
     c.glUniformMatrix4fv(c.glGetUniformLocation(P, "u_vp"), 1, c.GL_FALSE, &vp);
@@ -1137,6 +1177,7 @@ fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, mode
         }
     }
     c.glDisable(c.GL_CULL_FACE);
+    if (desk_props) drawProps(1, vp, model, cam.eye);
     c.glDisable(c.GL_DEPTH_TEST);
     c.glBindVertexArray(0);
 
@@ -1174,6 +1215,8 @@ pub fn draw(app: *App, out: *Output, pw: c_int, ph: c_int, ptr: ?[2]f32) bool {
     const look: ?[2]f32 = if (ptr) |p| (if (app.cfg.char_look) lookAngles(cam.vp, model, pw, ph, .{ p[0] * sc, p[1] * sc }) else null) else null;
     behave(dt, st.time, st.hi[1] - st.lo[1], xmin, xmax, look, app.cfg.char_walk, false);
     render(app, out, pw, ph, cam, mul(translate(st.walk_x, 0, 0), rot(0, st.facing, 0)), 1);
+    // キャラクターを選ぶ画面のサムネイル: 正面を向いて静かに立っているときに 1 回だけ
+    if (!st.thumb_done and st.time > 3 and st.stride < 0.01 and st.gest == .none and @abs(st.facing) < 0.5 and st.work < 0.01) captureThumb(out);
     return true;
 }
 
@@ -1246,7 +1289,7 @@ fn openDesk(app: *App) void {
     if (st.desk != null) return;
     const out = app.focused_output orelse (if (app.outputs.items.len > 0) app.outputs.items[0] else return);
     const sz = out.logicalSize();
-    const w: u32 = @max(360, sz[0] * 26 / 100);
+    const w: u32 = @max(420, sz[0] * 32 / 100);
     const h: u32 = @max(420, sz[1] * 62 / 100);
     const s = Surface.createLayer(app, .{ .ctx = &st, .draw = deskDraw }, .{
         .layer = c.ZWLR_LAYER_SHELL_V1_LAYER_TOP,
@@ -1305,16 +1348,16 @@ fn deskDraw(_: *anyopaque, s: *Surface, cv: *gfx.Canvas, _: f32) bool {
 fn panel(app: *App, s: *Surface, cv: *gfx.Canvas, cam: Cam, alpha: f32) void {
     const W: f32 = @floatFromInt(s.width);
     const Hs: f32 = @floatFromInt(s.height);
-    // 胸の高さ(上半身のボーン)を画面に写す
+    // 頭の上(座っている今の姿勢の頭の骨)に浮かべる
     const H = st.hi[1] - st.lo[1];
-    const chest = if (st.bn.upper) |u| st.loaded.?.model.bone_list[u].pos else [3]f32{ 0, st.lo[1] + H * 0.6, 0 };
-    const q = xform(mul(cam.vp, rot(0, st.facing, 0)), .{ chest[0], chest[1] + H * 0.02, chest[2] - H * 0.12 });
+    const head = bonePos(st.bn.head) orelse [3]f32{ 0, st.lo[1] + H * 0.85, 0 };
+    const q = xform(mul(cam.vp, rot(0, st.facing, 0)), .{ head[0], head[1] + H * 0.1, head[2] });
     const cx = (q[0] / q[3] * 0.5 + 0.5) * W;
     const cy = (0.5 - q[1] / q[3] * 0.5) * Hs;
     const pw2 = W * 0.7;
     const ph2: f32 = 62;
-    const x = std.math.clamp(cx - pw2 * 0.55, 6, W - pw2 - 6);
-    const y = cy + 18;
+    const x = std.math.clamp(cx - pw2 * 0.5, 6, W - pw2 - 6);
+    const y = std.math.clamp(cy - ph2, 8, Hs - ph2 - 8);
     const done = st.task.done_ms != 0;
     const acc = if (!done) theme.accent(app) else if (st.task.ok) anim.Color.hex(0x5ee6a0) else anim.Color.hex(0xff6b6b);
     cv.save();
@@ -1366,4 +1409,311 @@ pub fn gesture(name: []const u8) bool {
     startGesture(g, st.time);
     for (if (st.app) |a| a.outputs.items else &.{}) |o| if (o.wall) |w| w.characterChanged();
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// 性格: キャラクターごとに動きを変える(歩く速さ・歩幅・立ち止まる長さ・しぐさの好みと間・姿勢・首の動き)
+// ---------------------------------------------------------------------------
+
+pub const Persona = enum(u8) { calm, lively, cool, elegant };
+pub const persona_label = [_][]const u8{ "おっとり", "元気", "クール", "上品" };
+
+const Traits = struct {
+    /// 歩く速さ(倍率)と一歩の長さ(体の高さに対して)
+    walk: f32,
+    step: f32,
+    /// 立ち止まる長さ(最短, ばらつき。秒)
+    idle: [2]f32,
+    /// しぐさの間(最短, ばらつき。秒)と、しぐさの好み(butterfly, chest, clasp, reach, sit)
+    gest_gap: [2]f32,
+    weights: [5]f32,
+    /// 胸を張る(+)・猫背(-)、ふだんの顔の向き(+ で上)
+    chest: f32,
+    head: f32,
+    /// 首をかしげる割合、見回す間の倍率、歩くときの弾み
+    tilt: f32,
+    glance: f32,
+    bounce: f32,
+};
+
+const traits = [_]Traits{
+    // おっとり: ゆっくり歩き、長く立ち止まる。指先を見つめる・宙に腰かけるのが好き。よく首をかしげる
+    .{ .walk = 0.72, .step = 0.27, .idle = .{ 7, 10 }, .gest_gap = .{ 6, 9 }, .weights = .{ 3, 2, 1, 0.4, 2.6 }, .chest = -0.025, .head = -0.05, .tilt = 0.6, .glance = 1.4, .bounce = 0.8 },
+    // 元気: 速く大きな歩幅で、すぐ次へ。手を高く上げるのが好き。よく見回し、弾んで歩く
+    .{ .walk = 1.45, .step = 0.34, .idle = .{ 2, 4 }, .gest_gap = .{ 5, 7 }, .weights = .{ 1, 0.5, 0.6, 3, 1.4 }, .chest = 0.03, .head = 0.04, .tilt = 0.35, .glance = 0.55, .bounce = 1.6 },
+    // クール: 胸を張ってまっすぐ。しぐさは少なく、両手を前で重ねるくらい。首はかしげない
+    .{ .walk = 1.0, .step = 0.32, .idle = .{ 5, 9 }, .gest_gap = .{ 15, 15 }, .weights = .{ 0.4, 1, 3, 0.4, 0.2 }, .chest = 0.05, .head = 0, .tilt = 0.08, .glance = 1.7, .bounce = 0.55 },
+    // 上品: 小さな歩幅でしとやかに。両手を重ねる・指先を見つめる・胸に手
+    .{ .walk = 0.85, .step = 0.25, .idle = .{ 4, 8 }, .gest_gap = .{ 8, 11 }, .weights = .{ 2.5, 2, 2.5, 0.8, 0.8 }, .chest = 0.035, .head = -0.03, .tilt = 0.4, .glance = 1.0, .bounce = 0.7 },
+};
+
+fn tr() *const Traits {
+    return &traits[@intFromEnum(st.persona)];
+}
+
+fn pickGesture(x: f32) Gesture {
+    const w = tr().weights;
+    var sum: f32 = 0;
+    for (w) |v| sum += v;
+    var acc: f32 = 0;
+    const all = [_]Gesture{ .butterfly, .chest, .clasp, .reach, .sit };
+    for (all, w) |g, v| {
+        acc += v / sum;
+        if (x < acc) return g;
+    }
+    return .clasp;
+}
+
+/// 性格の覚え書き: ~/.local/state/ame-shell/character-persona に「性格<TAB>モデルの道」の行で
+fn personaFile(buf: []u8) ?[]const u8 {
+    return lib.paths.stateFile(buf, "character-persona");
+}
+
+/// そのモデルの性格。決めていなければ、名前から決まった 1 つ(キャラクターごとに違う動きになるように)
+pub fn personaFor(model: []const u8) Persona {
+    var pb: [512]u8 = undefined;
+    if (personaFile(&pb)) |p| if (std.fs.cwd().readFileAlloc(ca, p, 1 << 20)) |data| {
+        defer ca.free(data);
+        var it = std.mem.splitScalar(u8, data, '\n');
+        while (it.next()) |line| {
+            const tab = std.mem.indexOfScalar(u8, line, '\t') orelse continue;
+            if (!std.mem.eql(u8, line[tab + 1 ..], model)) continue;
+            if (std.meta.stringToEnum(Persona, line[0..tab])) |v| return v;
+        }
+    } else |_| {};
+    return @enumFromInt(std.hash.Wyhash.hash(7, std.fs.path.basename(model)) % traits.len);
+}
+
+pub fn setPersona(model: []const u8, v: Persona) void {
+    var pb: [512]u8 = undefined;
+    const p = personaFile(&pb) orelse return;
+    var out = std.ArrayList(u8).init(ca);
+    defer out.deinit();
+    if (std.fs.cwd().readFileAlloc(ca, p, 1 << 20)) |data| {
+        defer ca.free(data);
+        var it = std.mem.splitScalar(u8, data, '\n');
+        while (it.next()) |line| {
+            const tab = std.mem.indexOfScalar(u8, line, '\t') orelse continue;
+            if (std.mem.eql(u8, line[tab + 1 ..], model)) continue;
+            out.appendSlice(line) catch return;
+            out.append('\n') catch return;
+        }
+    } else |_| {}
+    out.writer().print("{s}\t{s}\n", .{ @tagName(v), model }) catch return;
+    if (std.fs.path.dirname(p)) |d| std.fs.cwd().makePath(d) catch {};
+    const f = std.fs.cwd().createFile(p, .{ .mode = 0o600 }) catch return;
+    defer f.close();
+    f.writeAll(out.items) catch {};
+    if (std.mem.eql(u8, st.path[0..st.path_len], model)) st.persona = v;
+}
+
+/// いま出ているモデルの道(無ければ空)
+pub fn currentModel() []const u8 {
+    if (st.state.load(.acquire) == .none) return "";
+    return st.path[0..st.path_len];
+}
+
+// ---------------------------------------------------------------------------
+// サムネイル(キャラクターを選ぶ画面に並べる): 壁紙の上で正面を向いて立っているときに 1 回だけ撮る
+// ---------------------------------------------------------------------------
+
+pub fn thumbPath(model: []const u8, buf: []u8) ?[:0]const u8 {
+    const home = std.posix.getenv("HOME") orelse return null;
+    const h = std.hash.Wyhash.hash(0, model);
+    if (std.posix.getenv("XDG_CACHE_HOME")) |x| if (x.len > 0)
+        return std.fmt.bufPrintZ(buf, "{s}/ame-shell/characters/{x:0>16}.png", .{ x, h }) catch null;
+    return std.fmt.bufPrintZ(buf, "{s}/.cache/ame-shell/characters/{x:0>16}.png", .{ home, h }) catch null;
+}
+
+fn captureThumb(key: *const anyopaque) void {
+    st.thumb_done = true;
+    var f: ?*Fbo = null;
+    for (&st.fbos) |*x| if (x.key == key) {
+        f = x;
+    };
+    const fb = f orelse return;
+    var tb: [512]u8 = undefined;
+    const path = thumbPath(st.path[0..st.path_len], &tb) orelse return;
+    const w: usize = @intCast(fb.w);
+    const h: usize = @intCast(fb.h);
+    const px = ca.alloc(u8, w * h * 4) catch return;
+    defer ca.free(px);
+    c.glBindFramebuffer(c.GL_READ_FRAMEBUFFER, fb.fbo);
+    c.glReadPixels(0, 0, fb.w, fb.h, c.GL_RGBA, c.GL_UNSIGNED_BYTE, px.ptr);
+    c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
+    // 上下を返し、乗算済みのアルファを戻す
+    const img = ca.alloc(u8, w * h * 4) catch return;
+    defer ca.free(img);
+    for (0..h) |y| {
+        const src = px[(h - 1 - y) * w * 4 ..][0 .. w * 4];
+        const dst = img[y * w * 4 ..][0 .. w * 4];
+        var i: usize = 0;
+        while (i < w * 4) : (i += 4) {
+            const a = src[i + 3];
+            for (0..3) |k| dst[i + k] = if (a == 0) 0 else @intCast(@min(255, @as(u32, src[i + k]) * 255 / a));
+            dst[i + 3] = a;
+        }
+    }
+    var out = std.ArrayList(u8).init(ca);
+    defer out.deinit();
+    @import("../gfx/png.zig").encodeAlpha(out.writer(), img, @intCast(w), @intCast(h)) catch return;
+    if (std.fs.path.dirname(path)) |d| std.fs.cwd().makePath(d) catch {};
+    const file = std.fs.cwd().createFile(path, .{}) catch return;
+    defer file.close();
+    file.writeAll(out.items) catch {};
+    log.info("サムネイルを作りました: {s}", .{path});
+}
+
+// ---------------------------------------------------------------------------
+// 机と椅子(秘書として座って作業するときだけ出す)。体の大きさ・座った姿勢の骨の位置から置く場所を決める
+// ---------------------------------------------------------------------------
+
+const prop_vs =
+    \\#version 300 es
+    \\layout(location = 0) in vec3 a_pos;
+    \\layout(location = 1) in vec3 a_nrm;
+    \\uniform mat4 u_vp; uniform mat4 u_model;
+    \\out vec3 v_n; out vec3 v_p;
+    \\void main(){ vec4 wp = u_model * vec4(a_pos, 1.0); v_n = mat3(u_model) * a_nrm; v_p = wp.xyz; gl_Position = u_vp * wp; }
+;
+const prop_fs =
+    \\#version 300 es
+    \\precision highp float;
+    \\in vec3 v_n; in vec3 v_p;
+    \\uniform vec4 u_col; uniform float u_emit; uniform vec3 u_light; uniform vec3 u_eye;
+    \\out vec4 o;
+    \\void main(){
+    \\  vec3 n = normalize(v_n);
+    \\  vec3 V = normalize(u_eye - v_p);
+    \\  float l = max(dot(n, normalize(u_light)), 0.0);
+    \\  float rim = pow(1.0 - abs(dot(n, V)), 2.0);
+    \\  vec3 col = u_col.rgb * (0.55 + 0.45 * l) + u_col.rgb * rim * 0.35 + u_col.rgb * u_emit;
+    \\  float a = clamp(u_col.a + rim * 0.3 * (1.0 - u_col.a), 0.0, 1.0);
+    \\  o = vec4(col * a, a);
+    \\}
+;
+
+/// 箱の 3 つの組(椅子・机のガラス・光る縁)。頂点は (位置, 法線)
+const Props = struct {
+    verts: std.ArrayListUnmanaged(f32) = .{},
+    ranges: [3][2]c.GLint = .{ .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 } },
+    lo: [3]f32 = .{ 0, 0, 0 },
+    hi: [3]f32 = .{ 0, 0, 0 },
+};
+
+fn addBox(p: *Props, a: [3]f32, b: [3]f32) void {
+    const faces = [_]struct { n: [3]f32, q: [4][3]f32 }{
+        .{ .n = .{ 1, 0, 0 }, .q = .{ .{ b[0], a[1], a[2] }, .{ b[0], b[1], a[2] }, .{ b[0], b[1], b[2] }, .{ b[0], a[1], b[2] } } },
+        .{ .n = .{ -1, 0, 0 }, .q = .{ .{ a[0], a[1], a[2] }, .{ a[0], a[1], b[2] }, .{ a[0], b[1], b[2] }, .{ a[0], b[1], a[2] } } },
+        .{ .n = .{ 0, 1, 0 }, .q = .{ .{ a[0], b[1], a[2] }, .{ a[0], b[1], b[2] }, .{ b[0], b[1], b[2] }, .{ b[0], b[1], a[2] } } },
+        .{ .n = .{ 0, -1, 0 }, .q = .{ .{ a[0], a[1], a[2] }, .{ b[0], a[1], a[2] }, .{ b[0], a[1], b[2] }, .{ a[0], a[1], b[2] } } },
+        .{ .n = .{ 0, 0, 1 }, .q = .{ .{ a[0], a[1], b[2] }, .{ b[0], a[1], b[2] }, .{ b[0], b[1], b[2] }, .{ a[0], b[1], b[2] } } },
+        .{ .n = .{ 0, 0, -1 }, .q = .{ .{ a[0], a[1], a[2] }, .{ a[0], b[1], a[2] }, .{ b[0], b[1], a[2] }, .{ b[0], a[1], a[2] } } },
+    };
+    for (faces) |fc| for ([_]usize{ 0, 1, 2, 0, 2, 3 }) |k| {
+        p.verts.appendSlice(ca, &fc.q[k]) catch return;
+        p.verts.appendSlice(ca, &fc.n) catch return;
+    };
+    for (0..3) |k| {
+        p.lo[k] = @min(p.lo[k], a[k]);
+        p.hi[k] = @max(p.hi[k], b[k]);
+    }
+}
+
+fn bonePos(b: ?usize) ?[3]f32 {
+    const i = b orelse return null;
+    const g = st.global[i];
+    return .{ g[12], g[13], g[14] };
+}
+
+fn avg2(a: [2]?usize) ?[3]f32 {
+    const p0 = bonePos(a[0]) orelse return null;
+    const p1 = bonePos(a[1]) orelse return null;
+    return .{ (p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2, (p0[2] + p1[2]) / 2 };
+}
+
+/// 座った姿勢(pose の後)の骨の位置から、椅子と机を組み立てる
+fn buildProps() bool {
+    const H = st.hi[1] - st.lo[1];
+    const hip = avg2(st.bn.legs) orelse return false;
+    const knee = avg2(st.bn.knees) orelse return false;
+    const wrist = avg2(st.bn.wrists) orelse return false;
+    const floor = st.lo[1];
+    var p = &st.props;
+    p.verts.clearRetainingCapacity();
+    p.lo = .{ 1e9, 1e9, 1e9 };
+    p.hi = .{ -1e9, -1e9, -1e9 };
+    // 椅子: 腰の下の座面・背もたれ・脚・台座
+    const seat = hip[1] - H * 0.035;
+    const zb = hip[2] + H * 0.09;
+    const zf = knee[2] + H * 0.05;
+    const zc = (zb + zf) / 2;
+    addBox(p, .{ -H * 0.12, seat - H * 0.025, zf }, .{ H * 0.12, seat, zb });
+    addBox(p, .{ -H * 0.11, seat, zb }, .{ H * 0.11, seat + H * 0.27, zb + H * 0.022 });
+    addBox(p, .{ -H * 0.012, floor + H * 0.015, zc - H * 0.012 }, .{ H * 0.012, seat - H * 0.025, zc + H * 0.012 });
+    addBox(p, .{ -H * 0.12, floor, zc - H * 0.12 }, .{ H * 0.12, floor + H * 0.015, zc + H * 0.12 });
+    const n0: c.GLint = @intCast(p.verts.items.len / 6);
+    // 机: 手首の少し下にガラスの天板と、両脇の板
+    const top = wrist[1] - H * 0.022;
+    const tf = wrist[2] - H * 0.14;
+    const tb = @min(wrist[2] + H * 0.06, hip[2] - H * 0.02);
+    addBox(p, .{ -H * 0.34, top - H * 0.012, tf }, .{ H * 0.34, top, tb });
+    addBox(p, .{ -H * 0.335, floor, tf + H * 0.02 }, .{ -H * 0.315, top - H * 0.012, tb - H * 0.01 });
+    addBox(p, .{ H * 0.315, floor, tf + H * 0.02 }, .{ H * 0.335, top - H * 0.012, tb - H * 0.01 });
+    const n1: c.GLint = @intCast(p.verts.items.len / 6);
+    // 光る縁(天板の手前)と、天板の上の光のキーボード
+    addBox(p, .{ -H * 0.34, top - H * 0.012, tf - H * 0.003 }, .{ H * 0.34, top - H * 0.004, tf });
+    addBox(p, .{ -H * 0.1, top, wrist[2] - H * 0.06 }, .{ H * 0.1, top + H * 0.002, wrist[2] + H * 0.02 });
+    const n2: c.GLint = @intCast(p.verts.items.len / 6);
+    p.ranges = .{ .{ 0, n0 }, .{ n0, n1 - n0 }, .{ n1, n2 - n1 } };
+    return true;
+}
+
+/// 0: 椅子(体より先に)、1: 机と光(体の後に。ガラスなので奥行きは書かない)
+fn drawProps(which: u2, vp: Mat, model: Mat, eye: [3]f32) void {
+    const a = std.math.clamp(st.work, 0, 1);
+    if (a < 0.01 or st.props.verts.items.len == 0) return;
+    if (st.prop_prog == 0) {
+        st.prop_prog = gfx.program(prop_vs, prop_fs) catch return;
+        c.glGenVertexArrays(1, &st.prop_vao);
+        c.glGenBuffers(1, &st.prop_vbo);
+        c.glBindVertexArray(st.prop_vao);
+        c.glBindBuffer(c.GL_ARRAY_BUFFER, st.prop_vbo);
+        c.glEnableVertexAttribArray(0);
+        c.glVertexAttribPointer(0, 3, c.GL_FLOAT, c.GL_FALSE, 24, null);
+        c.glEnableVertexAttribArray(1);
+        c.glVertexAttribPointer(1, 3, c.GL_FLOAT, c.GL_FALSE, 24, @ptrFromInt(12));
+        c.glBindVertexArray(0);
+    }
+    const P = st.prop_prog;
+    c.glUseProgram(P);
+    c.glBindVertexArray(st.prop_vao);
+    if (which == 0) {
+        c.glBindBuffer(c.GL_ARRAY_BUFFER, st.prop_vbo);
+        c.glBufferData(c.GL_ARRAY_BUFFER, @intCast(st.props.verts.items.len * 4), st.props.verts.items.ptr, c.GL_STREAM_DRAW);
+    }
+    c.glUniformMatrix4fv(c.glGetUniformLocation(P, "u_vp"), 1, c.GL_FALSE, &vp);
+    c.glUniformMatrix4fv(c.glGetUniformLocation(P, "u_model"), 1, c.GL_FALSE, &model);
+    c.glUniform3f(c.glGetUniformLocation(P, "u_light"), -0.35, 0.75, -0.6);
+    c.glUniform3f(c.glGetUniformLocation(P, "u_eye"), eye[0], eye[1], eye[2]);
+    const u_col = c.glGetUniformLocation(P, "u_col");
+    const u_emit = c.glGetUniformLocation(P, "u_emit");
+    const acc = if (st.app) |app| theme.accent(app) else anim.Color.hex(0x8ab4ff);
+    const r = st.props.ranges;
+    if (which == 0) {
+        c.glUniform4f(u_col, 0.17, 0.19, 0.26, a);
+        c.glUniform1f(u_emit, 0);
+        c.glDrawArrays(c.GL_TRIANGLES, r[0][0], r[0][1]);
+    } else {
+        c.glDepthMask(c.GL_FALSE);
+        c.glUniform4f(u_col, 0.62 + acc.r * 0.25, 0.72 + acc.g * 0.2, 0.9, 0.34 * a);
+        c.glUniform1f(u_emit, 0.1);
+        c.glDrawArrays(c.GL_TRIANGLES, r[1][0], r[1][1]);
+        c.glUniform4f(u_col, acc.r, acc.g, acc.b, 0.75 * a);
+        c.glUniform1f(u_emit, 1.2);
+        c.glDrawArrays(c.GL_TRIANGLES, r[2][0], r[2][1]);
+        c.glDepthMask(c.GL_TRUE);
+    }
+    c.glBindVertexArray(0);
+    c.glUseProgram(st.prog);
 }
