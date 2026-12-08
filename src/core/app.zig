@@ -70,8 +70,7 @@ pub const Output = struct {
     /// タグ(ワークスペース)・窓のあるタグが変わった: バーに知らせ、ame-ctl watch に流す
     pub fn tagsChanged(self: *Output) void {
         if (self.bar) |b| b.tagsChanged();
-        // キャラクターのワークスペースに入った・出た(移るときは粒子になって移る)
-        @import("../desktop/character.zig").tagsChanged(self.app, self);
+        // キャラクターのワークスペースに入った・出た
         if (self.wall) |w| w.characterChanged();
         if (self.frame) |f| f.bar.tagsChanged(f);
         watch_events.emit(.{ .event = "workspace", .output = self.name.get(), .workspace = watch_events.workspaceOf(self.focused_tags), .tags = self.focused_tags, .occupied = self.view_tags });

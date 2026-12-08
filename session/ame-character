@@ -1,0 +1,140 @@
+#!/bin/sh
+# ame-character: SeoritsuOS のキャラクター(MikuMikuDance の PMX モデル)を入れる・切り替える。POSIX sh。
+#
+#   ame-character add <xxx.zip | フォルダ | xxx.pmx> [名前]   入れて、そのキャラクターにする
+#   ame-character list                                     入っているキャラクター(* が今のもの)
+#   ame-character use <名前 | 番号>                         切り替える
+#   ame-character next                                     次のキャラクターへ
+#   ame-character remove <名前>                             外す(zip から入れたものは消す。フォルダは元のまま)
+#   ame-character off                                      出さない
+#
+# 置き場: ${XDG_DATA_HOME:-~/.local/share}/ame-shell/characters/<名前>
+#   zip はそこへ展開する(日本のモデルに多い Shift_JIS のファイル名も読む。bsdtar が無ければ unzip)。
+#   フォルダ・.pmx は、そのフォルダへのリンクを置く(コピーしない)。
+# 1 つのキャラクターに .pmx がいくつかあるときは、いちばん浅い所の、いちばん大きいものを使う。
+set -u
+DIR="${XDG_DATA_HOME:-$HOME/.local/share}/ame-shell/characters"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/ame-shell/character"
+
+die() { printf 'ame-character: %s\n' "$*" >&2; exit 1; }
+
+# そのキャラクターの .pmx(浅い順・大きい順の最初)
+TAB=$(printf '\t')
+pmx_of() {
+    find -L "$1" -iname '*.pmx' -type f 2>/dev/null | while IFS= read -r f; do
+        d=$(printf '%s' "$f" | LC_ALL=C tr -cd '/' | wc -c | tr -d ' ')
+        printf '%s\t%s\t%s\n' "$d" "$(wc -c < "$f" | tr -d ' ')" "$f"
+    done | sort -t "$TAB" -k1,1n -k2,2nr | head -n 1 | cut -f3-
+}
+
+names() { [ -d "$DIR" ] && ls -1 "$DIR" 2>/dev/null; }
+
+current() { [ -f "$STATE" ] && cat "$STATE"; }
+
+use_path() {
+    p=$1
+    if command -v ame-ctl >/dev/null 2>&1 && ame-ctl character "$p" >/dev/null 2>&1; then :; else
+        # ame-shell が動いていない: 次に起動したときに使う
+        mkdir -p "$(dirname "$STATE")"
+        (umask 077 && printf '%s' "$p" > "$STATE")
+    fi
+}
+
+cmd=${1:-list}
+[ $# -gt 0 ] && shift
+case "$cmd" in
+add)
+    src=${1:-}
+    [ -n "$src" ] || die "使い方: ame-character add <xxx.zip | フォルダ | xxx.pmx> [名前]"
+    [ -e "$src" ] || die "$src がありません"
+    src=$(cd "$(dirname "$src")" && printf '%s/%s' "$(pwd)" "$(basename "$src")")
+    base=$(basename "$src")
+    name=${2:-${base%.*}}
+    case "$name" in */*|.|..|"") die "名前に使えない文字があります: $name" ;; esac
+    dest="$DIR/$name"
+    [ -e "$dest" ] && die "$name はもう入っています(ame-character remove $name で外せます)"
+    mkdir -p "$DIR"
+    case "$src" in
+    *.zip|*.ZIP)
+        mkdir "$dest" || exit 1
+        # 展開は置き場の中だけ(bsdtar は ../ や / で始まる名前を書かない)
+        if command -v bsdtar >/dev/null 2>&1; then
+            bsdtar --options hdrcharset=CP932 -xf "$src" -C "$dest" 2>/dev/null || bsdtar -xf "$src" -C "$dest" ||
+                { rm -rf "${dest:?}"; die "$base を展開できません"; }
+        elif command -v unzip >/dev/null 2>&1; then
+            unzip -q -O CP932 "$src" -d "$dest" 2>/dev/null || unzip -q "$src" -d "$dest" ||
+                { rm -rf "${dest:?}"; die "$base を展開できません"; }
+        else
+            rmdir "$dest"; die "zip を展開するには bsdtar(libarchive)か unzip が要ります"
+        fi ;;
+    *.pmx|*.PMX) ln -s "$(dirname "$src")" "$dest" ;;
+    *) [ -d "$src" ] || die "zip・フォルダ・.pmx のどれかを渡してください"; ln -s "$src" "$dest" ;;
+    esac
+    p=$(pmx_of "$dest")
+    if [ -z "$p" ]; then
+        [ -L "$dest" ] && rm -f "$dest" || rm -rf "${dest:?}"
+        die "$base の中に .pmx がありません"
+    fi
+    use_path "$p"
+    echo "入れました: $name($p)"
+    ;;
+list)
+    cur=$(current)
+    i=0
+    names | while IFS= read -r n; do
+        i=$((i + 1))
+        p=$(pmx_of "$DIR/$n")
+        mark=" "
+        [ -n "$cur" ] && [ "$p" = "$cur" ] && mark="*"
+        printf '%s %d %s\n' "$mark" "$i" "$n"
+    done
+    [ -n "$(names)" ] || echo "(キャラクターがありません。ame-character add <xxx.zip> で入れます)"
+    ;;
+use)
+    want=${1:-}
+    [ -n "$want" ] || die "使い方: ame-character use <名前 | 番号>"
+    n=""
+    case "$want" in
+    *[!0-9]*) [ -e "$DIR/$want" ] && n=$want ;;
+    *) n=$(names | sed -n "${want}p") ;;
+    esac
+    [ -n "$n" ] || die "$want がありません(ame-character list)"
+    p=$(pmx_of "$DIR/$n")
+    [ -n "$p" ] || die "$n の .pmx が見つかりません"
+    use_path "$p"
+    echo "$n にしました"
+    ;;
+next)
+    cur=$(current)
+    tmp=$(names)
+    [ -n "$tmp" ] || die "キャラクターがありません(ame-character add <xxx.zip>)"
+    # 今のものの次(最後なら最初)
+    pick=$(printf '%s\n' "$tmp" | {
+        take=0
+        while IFS= read -r n; do
+            [ "$take" = 1 ] && { echo "$n"; break; }
+            [ "$(pmx_of "$DIR/$n")" = "$cur" ] && take=1
+        done
+    })
+    [ -n "$pick" ] || pick=$(printf '%s\n' "$tmp" | head -n 1)
+    p=$(pmx_of "$DIR/$pick")
+    use_path "$p"
+    echo "$pick にしました"
+    ;;
+remove)
+    n=${1:-}
+    [ -n "$n" ] && [ -e "$DIR/$n" ] || die "$n がありません(ame-character list)"
+    case "$n" in */*|.|..) die "名前に使えない文字があります" ;; esac
+    p=$(pmx_of "$DIR/$n")
+    if [ -L "$DIR/$n" ]; then rm -f "$DIR/$n"; else rm -rf "${DIR:?}/$n"; fi
+    [ -n "$p" ] && [ "$(current)" = "$p" ] && { command -v ame-ctl >/dev/null 2>&1 && ame-ctl character off >/dev/null 2>&1; rm -f "$STATE"; }
+    echo "外しました: $n"
+    ;;
+off)
+    command -v ame-ctl >/dev/null 2>&1 && ame-ctl character off >/dev/null 2>&1
+    rm -f "$STATE"
+    echo "キャラクターを出さないようにしました"
+    ;;
+-h|--help|help) sed -n '2,14p' "$0" ;;
+*) die "不明な命令: $cmd(ame-character help)" ;;
+esac

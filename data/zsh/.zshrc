@@ -78,6 +78,31 @@ zmodload zsh/datetime 2>/dev/null
 add-zsh-hook preexec _ame_preexec
 add-zsh-hook precmd _ame_precmd
 
+# 秘書(SeoritsuOS のキャラクター): 長く走るコマンドの間、窓の手前で作業してくれて、終わったら知らせてくれる。
+# 始まりと終わりを ame-ctl で送るだけ(1.5 秒より短いコマンドでは、キャラクターは出てこない)。
+# 画面を使う道具(エディタ・ページャ・ssh など)は「作業」ではないので送らない。AME_SECRETARY=0 でやめる
+typeset -g _ame_task_on=0
+_ame_secretary_begin() {
+    [[ "${AME_SECRETARY:-1}" == 0 || -z "$WAYLAND_DISPLAY" ]] && return
+    local w=${${(z)1}[1]}
+    case "${w:t}" in
+        vi|vim|nvim|nano|emacs|less|more|man|ssh|mosh|htop|btop|top|seoritsu|kuraokami|tmux|screen|zellij|fzf|ranger|lf|yazi|watch|tail|journalctl|ame-ctl|python|python3|node|irb|ghci|sqlite3|psql) return ;;
+    esac
+    _ame_task_on=1
+    ame-ctl character task begin "${1[1,80]}" >/dev/null 2>&1 &!
+}
+_ame_secretary_end() {
+    local s=$?
+    (( _ame_task_on )) || return
+    _ame_task_on=0
+    ame-ctl character task end $s >/dev/null 2>&1 &!
+}
+if (( $+commands[ame-ctl] )); then
+    add-zsh-hook preexec _ame_secretary_begin
+    # 終了コード($?)をそのまま受け取れるのは、最初に呼ばれる precmd だけなので先頭に置く
+    precmd_functions=(_ame_secretary_end $precmd_functions)
+fi
+
 PROMPT=$'\n%F{#4b5675}╭─%f %F{#c8a2ff}%n@%m%f %F{#4b5675}in%f %F{#7ab8ff}%B %(4~|…/%3~|%~)%b%f${vcs_info_msg_0_}\n%F{#4b5675}╰─%f%(?.%F{#7ab8ff}.%F{#ff7a8a})❯%f '
 RPROMPT='${_ame_took}%(?..%F{#ff7a8a}✘ %?%f  )%F{#4b5675}%*%f'
 # 2 行目の右のプロンプトを、入力が終わったら消す(コピーしたときに混ざらないように)

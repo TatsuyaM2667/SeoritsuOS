@@ -122,9 +122,9 @@ music-widget {
   corner bottom-right     // top-left / top-right / bottom-left / bottom-right
 }
 
-// 3D のキャラクター(MikuMikuDance の PMX モデル)。壁紙の上に立って、歩き回る(呼吸・ゆれ・まばたき・カーソルの方を見る)。
-// ワークスペースを移ると、粒子になってほどけ、新しいワークスペースで集まって現れる。
-// モデルは ame-ctl character <xxx.pmx> で選ぶか、ここに書く(ame-ctl character off でやめる)
+// 3D のキャラクター(MikuMikuDance の PMX モデル)。壁紙の上に立って、人のように歩き回る(呼吸・まばたき・見回す・カーソルの方を見る)。
+// ターミナルで長く走るコマンドがあると、画面の右下に出てきて秘書として作業し、終わったら知らせてくれる(AME_SECRETARY=0 でやめる)。
+// モデルは ame-character add <xxx.zip> で入れて ame-character use / next で切り替えるか、ここに書く(ame-character off でやめる)
 character {
   // model "~/Models/xxx/xxx.pmx"
   workspace all           // all = どのワークスペースにもついてくる。1〜9 = そのワークスペースだけ。0 で使わない
