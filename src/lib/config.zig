@@ -161,10 +161,21 @@ pub const Config = struct {
     notify_usb: bool = true,
     // lock
     lock_enabled: bool = true,
+    // character(3D のキャラクターを常駐させるワークスペース。character.zig)
+    /// PMX のモデル(空なら ame-ctl character で選んだもの)
+    char_model: Str = .{},
+    /// キャラクターのいるワークスペース(1〜9。0 で使わない)
+    char_workspace: u8 = 9,
+    char_side: CharSide = .right,
+    /// 大きさの倍率(1 で全身が画面の高さの 9 割)
+    char_scale: f32 = 1.0,
+    /// カーソルの方を見る
+    char_look: bool = true,
 };
 
 /// 固定長文字列(設定は再読込で丸ごと差し替えるので、ヒープを使わない方が扱いやすい)。
 pub const HandMode = enum { full, windows, poses };
+pub const CharSide = enum { left, center, right };
 
 pub const Str = struct {
     buf: [256]u8 = [_]u8{0} ** 256,
@@ -508,6 +519,16 @@ fn apply(cfg: *Config, sec: []const u8, key: []const u8, val: []const u8, diag: 
             cfg.lyrics_netease = boolean(val) orelse true;
         } else if (eq(u8, key, "kugou")) {
             cfg.lyrics_kugou = boolean(val) orelse true;
+        } else ok = false;
+    } else if (eq(u8, sec, "character")) {
+        if (eq(u8, key, "model")) cfg.char_model.set(val) else if (eq(u8, key, "workspace")) {
+            if (num(val)) |n| cfg.char_workspace = @intFromFloat(std.math.clamp(n, 0, 9)) else ok = false;
+        } else if (eq(u8, key, "side")) {
+            cfg.char_side = if (eq(u8, val, "left")) .left else if (eq(u8, val, "center")) .center else .right;
+        } else if (eq(u8, key, "scale")) {
+            if (num(val)) |n| cfg.char_scale = std.math.clamp(n, 0.3, 3) else ok = false;
+        } else if (eq(u8, key, "look")) {
+            cfg.char_look = boolean(val) orelse true;
         } else ok = false;
     } else if (eq(u8, sec, "lock")) {
         if (eq(u8, key, "enabled")) cfg.lock_enabled = boolean(val) orelse true else ok = false;

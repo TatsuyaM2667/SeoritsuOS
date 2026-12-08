@@ -398,6 +398,18 @@ pub const Wm = struct {
         return true;
     }
 
+    /// カーソルの位置(その出力の中の論理座標)。カーソルが別の出力にある・まだ知らないときは null
+    pub fn pointerOn(self: *Wm, ao: *const appmod.Output) ?[2]f32 {
+        const s = self.seat() orelse return null;
+        if (s.ptr_x == 0 and s.ptr_y == 0) return null;
+        for (self.outputs.items) |o| {
+            if (o.ame != ao) continue;
+            if (s.ptr_x < o.x or s.ptr_y < o.y or s.ptr_x >= o.x + o.w or s.ptr_y >= o.y + o.h) return null;
+            return .{ @floatFromInt(s.ptr_x - o.x), @floatFromInt(s.ptr_y - o.y) };
+        }
+        return null;
+    }
+
     pub fn focusedWindow(self: *Wm) ?*Window {
         const s = self.seat() orelse return null;
         return s.focused;

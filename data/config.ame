@@ -121,3 +121,13 @@ music-widget {
   enabled on
   corner bottom-right     // top-left / top-right / bottom-left / bottom-right
 }
+
+// 3D のキャラクター(MikuMikuDance の PMX モデル)が常駐するワークスペース。そのワークスペースを開くと、壁紙の上に立っている
+// (呼吸・ゆれ・まばたき・カーソルの方を見る)。モデルは ame-ctl character <xxx.pmx> で選ぶか、ここに書く(off でやめる)
+character {
+  // model "~/Models/xxx/xxx.pmx"
+  workspace 9             // キャラクターのいるワークスペース(1〜9。0 で使わない)
+  side right              // left / center / right
+  scale 1.0               // 大きさ(1 で全身が画面の高さの 9 割)
+  look on                 // カーソルの方を見る
+}

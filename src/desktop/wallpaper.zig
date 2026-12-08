@@ -14,6 +14,7 @@ const Spring = anim.Spring;
 const gfx = @import("../gfx/gfx.zig");
 const pixels = @import("ame_lib").pixels;
 const theme = @import("../gfx/theme.zig");
+const character = @import("character.zig");
 const appmod = @import("../core/app.zig");
 const App = appmod.App;
 const Output = appmod.Output;
@@ -50,6 +51,9 @@ pub const Wallpaper = struct {
     scene_time: f32 = 0,
     last_ms: u64 = 0,
     first_frames: u8 = 0,
+    /// 前に壁紙のシーンを描いた大きさ(キャラクターだけが動くときは、同じ大きさなら壁紙を描き直さない)
+    last_pw: c_int = 0,
+    last_ph: c_int = 0,
     /// ログイン画面(SDDM)用に、ぼかした壁紙を書き出す(起動時と壁紙を変えたとき。sddmshare.zig)
     sddm_pending: bool = true,
     /// 切り替え演出(0=波紋 1=円 2=斜めワイプ 3=短冊)と円の中心(uv、下が 0)
@@ -119,9 +123,25 @@ pub const Wallpaper = struct {
         if (self.out.bar) |b| b.surf.schedule();
     }
 
-    fn animated(self: *Wallpaper) bool {
+    fn wallAnimated(self: *Wallpaper) bool {
         // 動画は mpv から「新しいコマ」の通知が来たときだけ描くので、タイマーは使わない
         return self.app.cfg.wall_animate and self.mode != .image and self.mode != .video and !self.covered;
+    }
+
+    fn animated(self: *Wallpaper) bool {
+        return self.wallAnimated() or self.charVisible();
+    }
+
+    /// この出力でキャラクター(character.zig)を描くか。全画面の窓で覆われている間は描かない
+    fn charVisible(self: *Wallpaper) bool {
+        return !self.covered and character.visibleOn(self.app, self.out);
+    }
+
+    /// ワークスペースが変わった・モデルを選び直した: キャラクターを描き始める・やめる
+    pub fn characterChanged(self: *Wallpaper) void {
+        if (!self.charVisible()) character.release(self.out);
+        self.updateTimer();
+        self.surf.schedule();
     }
 
     fn fps(self: *Wallpaper) f32 {
@@ -434,7 +454,13 @@ pub const Wallpaper = struct {
         }.f;
         const pw: c_int = @intFromFloat(@as(f32, @floatFromInt(s.width * @as(u32, @intCast(s.scale)))) * scale);
         const ph: c_int = @intFromFloat(@as(f32, @floatFromInt(s.height * @as(u32, @intCast(s.scale)))) * scale);
-        self.out.backdrop.render(&app.gpu, pw, ph, .{
+        const char_on = to_screen and self.charVisible();
+        // キャラクターだけが動いている(壁紙は止まっている)ときは、前に描いた壁紙とブラーをそのまま使う
+        const wall_still = char_on and !self.wallAnimated() and !transitioning and self.player == null and self.prev_player == null and
+            self.first_frames >= 2 and pw == self.last_pw and ph == self.last_ph;
+        self.last_pw = pw;
+        self.last_ph = ph;
+        if (!wall_still) self.out.backdrop.render(&app.gpu, pw, ph, .{
             .time = self.scene_time,
             .mode = shader_mode(self.mode),
             .prev_mode = shader_mode(self.prev_mode),
@@ -452,6 +478,11 @@ pub const Wallpaper = struct {
             .cc = Color.hex(cfg.aurora_c),
         }, cfg.blur);
         if (to_screen) self.out.backdrop.blitTo(&app.gpu, @intCast(s.width * @as(u32, @intCast(s.scale))), @intCast(s.height * @as(u32, @intCast(s.scale))));
+        // キャラクターのワークスペース: 壁紙の上にキャラクターを描く(窓はその上に並ぶ)
+        if (char_on) {
+            const ptr = if (app.wm) |w| w.pointerOn(self.out) else null;
+            _ = character.draw(app, self.out, @intCast(s.width * @as(u32, @intCast(s.scale))), @intCast(s.height * @as(u32, @intCast(s.scale))), ptr);
+        } else if (to_screen) character.release(self.out);
 
         if (!transitioning and (self.prev_img.tex != 0 or self.prev_player != null)) self.dropPrev();
         // ガラス面は壁紙が変わった直後だけ描き直す(ライブ壁紙の毎フレームでは描き直さない:
