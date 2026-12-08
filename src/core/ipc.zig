@@ -440,6 +440,9 @@ fn handle(app: *App, line: []const u8, out: []u8) []const u8 {
         const character = @import("../desktop/character.zig");
         if (arg.len == 0) return "error: character <xxx.pmx> | off | task begin <何を> | task end <終了コード>";
         // 秘書: 長く走る仕事の始まりと終わり(ターミナルの zsh が送る。ほかの道具からも使える)
+        if (eq(u8, arg, "gesture")) {
+            return if (character.gesture(std.mem.trim(u8, rest[7..], " "))) "ok" else "error: character gesture butterfly|chest|clasp|reach|sit";
+        }
         if (eq(u8, arg, "task")) {
             const sub = std.mem.trim(u8, rest[4..], " ");
             if (std.mem.startsWith(u8, sub, "begin")) {
