@@ -325,6 +325,8 @@ const State = struct {
     persona: Persona = .calm,
     thumb_done: bool = false,
     thigh: f32 = 0.24,
+    /// 立っているときのひざの高さ(H に対して。椅子の座面の高さ)
+    knee_h: f32 = 0.27,
     // 机と椅子
     props: Props = .{},
     prop_prog: c.GLuint = 0,
@@ -379,6 +381,8 @@ const State = struct {
     fx: std.ArrayListUnmanaged(f32) = .{},
     fx_vao: c.GLuint = 0,
     fx_vbo: c.GLuint = 0,
+    /// 椅子の濃さ(作業・腰かけるしぐさ)
+    chair: f32 = 0,
     fx_ranges: [2][2]c.GLint = .{ .{ 0, 0 }, .{ 0, 0 } },
     fbos: [4]Fbo = [_]Fbo{.{}} ** 4,
 };
@@ -609,6 +613,7 @@ fn upload() bool {
         const H = st.hi[1] - st.lo[1];
         const d = m.bone_list[lg].pos[1] - m.bone_list[kn].pos[1];
         if (H > 0 and d > 0) st.thigh = d / H;
+        if (H > 0) st.knee_h = (m.bone_list[kn].pos[1] - st.lo[1]) / H;
     };
     log.info("{s}: 頂点 {d}・材質 {d}・ボーン {d}・まばたき {s}", .{ m.name, nv, m.materials.len, m.bone_list.len, if (st.has_blink) "あり" else "なし" });
     st.ready = true;
@@ -766,7 +771,7 @@ fn mix(a: Pose, b: Pose, t: f32) Pose {
     return @bitCast(r);
 }
 
-/// しぐさ(参考: 待機のモーション。蝶を指先にとまらせて見る・胸に手・後ろ手・手を高く上げる・宙に腰かける)
+/// しぐさ(参考: 待機のモーション。蝶を指先にとまらせて見る・胸に手・後ろ手・手を高く上げる・椅子に腰かける)
 const Gesture = enum { none, butterfly, chest, clasp, reach, sit, bow };
 
 fn ease(x: f32) f32 {
@@ -835,17 +840,17 @@ fn gesturePose(g: Gesture, base: Pose, d: f32) Pose {
             p.head = .{ -0.25 * k, 0, 0 };
         },
         .sit => {
-            // ふわりと浮いて、宙に腰かける(ゆっくり上下しながら)
-            p.hip = .{ 0, 0.12 + @sin(d * 1.1) * 0.012, 0 };
-            p.lower = .{ 0.25, 0, 0 };
-            p.upper = .{ -0.2, 0.05, 0 };
-            p.leg[L] = .{ 1.15, 0.08 };
-            p.leg[R] = .{ 1.25, -0.02 };
-            p.knee = .{ 1.5, 1.35 };
-            p.ankle = .{ 0.35, 0.3 };
+            // そのときだけ現れる椅子に腰かけ、足を少し前へ投げ出して、手はひざの上(ゆっくり呼吸しながら)
+            p.hip = .{ 0, -st.thigh * 0.9 + @sin(d * 1.1) * 0.002, 0 };
+            p.lower = .{ 0, 0, 0 };
+            p.upper = .{ 0.04, 0.05, 0 };
+            p.leg[L] = .{ 1.45, 0.06 };
+            p.leg[R] = .{ 1.5, -0.04 };
+            p.knee = .{ 1.2, 1.35 };
+            p.ankle = .{ 0.2, 0.1 };
             inline for (.{ L, R }) |k| {
-                p.arm[k] = .{ 0.55, 0.4, 1.0 };
-                p.elbow[k] = .{ 0.7, 0.2 };
+                p.arm[k] = .{ 0.35, 0.45, 1.12 };
+                p.elbow[k] = .{ 0.75, -0.1 };
             }
             p.head = .{ -0.1, 0.1, 0.12 };
         },
@@ -1262,7 +1267,9 @@ fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, mode
     pose(m, st.time);
     const t_start = std.time.nanoTimestamp();
     defer fx_cost = fx_cost * 0.95 + @as(f32, @floatFromInt(std.time.nanoTimestamp() - t_start)) / 1e6 * 0.05;
-    const desk_props = st.work > 0.01 and buildProps();
+    // 椅子は座っている間(作業・腰かけるしぐさ)、机は作業の間だけ
+    st.chair = @max(st.work, if (st.gest == .sit) std.math.pow(f32, gestureWeight(st.time), 3) else 0); // 腰が下りきる頃に濃くなる
+    const desk_props = st.chair > 0.01 and buildProps();
     const fxb = buildFx(app, key, model, cam.eye);
     var blo = st.lo;
     var bhi = st.hi;
@@ -2041,7 +2048,7 @@ const Traits = struct {
 };
 
 const traits = [_]Traits{
-    // おっとり: ゆっくり歩き、長く立ち止まる。指先を見つめる・宙に腰かけるのが好き。よく首をかしげる
+    // おっとり: ゆっくり歩き、長く立ち止まる。指先を見つめる・椅子に腰かけるのが好き。よく首をかしげる
     .{ .walk = 0.72, .step = 0.27, .idle = .{ 7, 10 }, .gest_gap = .{ 6, 9 }, .weights = .{ 3, 2, 1, 0.4, 2.6 }, .chest = -0.025, .head = -0.05, .tilt = 0.6, .glance = 1.4, .bounce = 0.8 },
     // 元気: 速く大きな歩幅で、すぐ次へ。手を高く上げるのが好き。よく見回し、弾んで歩く
     .{ .walk = 1.45, .step = 0.34, .idle = .{ 2, 4 }, .gest_gap = .{ 5, 7 }, .weights = .{ 1, 0.5, 0.6, 3, 1.4 }, .chest = 0.03, .head = 0.04, .tilt = 0.35, .glance = 0.55, .bounce = 1.6 },
@@ -2251,7 +2258,8 @@ fn buildProps() bool {
     p.lo = .{ 1e9, 1e9, 1e9 };
     p.hi = .{ -1e9, -1e9, -1e9 };
     // 椅子: 腰の下の座面・背もたれ・脚・台座
-    const seat = hip[1] - H * 0.035;
+    // 座り終えたときの高さより上には上げない(腰を下ろしている途中で、座面が太ももを横切らないように)
+    const seat = @min(hip[1] - H * 0.035, floor + H * st.knee_h);
     const zb = hip[2] + H * 0.09;
     const zf = knee[2] + H * 0.05;
     const zc = (zb + zf) / 2;
@@ -2260,6 +2268,10 @@ fn buildProps() bool {
     addBox(p, .{ -H * 0.012, floor + H * 0.015, zc - H * 0.012 }, .{ H * 0.012, seat - H * 0.025, zc + H * 0.012 });
     addBox(p, .{ -H * 0.12, floor, zc - H * 0.12 }, .{ H * 0.12, floor + H * 0.015, zc + H * 0.12 });
     const n0: c.GLint = @intCast(p.verts.items.len / 6);
+    if (st.work < 0.01) {
+        p.ranges = .{ .{ 0, n0 }, .{ n0, 0 }, .{ n0, 0 } };
+        return true;
+    }
     // 机: 手首の少し下にガラスの天板と、両脇の板
     const top = wrist[1] - H * 0.022;
     const tf = wrist[2] - H * 0.14;
@@ -2278,7 +2290,7 @@ fn buildProps() bool {
 
 /// 0: 椅子(体より先に)、1: 机と光(体の後に。ガラスなので奥行きは書かない)
 fn drawProps(which: u2, vp: Mat, model: Mat, eye: [3]f32) void {
-    const a = std.math.clamp(st.work, 0, 1);
+    const a = std.math.clamp(if (which == 0) st.chair else st.work, 0, 1);
     if (a < 0.01 or st.props.verts.items.len == 0) return;
     if (st.prop_prog == 0 and !gfxInit()) return;
     const P = st.prop_prog;
