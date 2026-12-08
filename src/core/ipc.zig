@@ -434,6 +434,14 @@ fn handle(app: *App, line: []const u8, out: []u8) []const u8 {
         } else if (eq(u8, arg, "region") or eq(u8, arg, "gif")) {
             if (f.sidev.recording) side.stopRecording(f) else shot.take(app, if (eq(u8, arg, "gif")) .gif else .record, 0);
         } else return "error: record toggle|region|gif|stop";
+    } else if (eq(u8, cmd, "character")) {
+        // 3D のキャラクター(PMX)を常駐させるワークスペース: character <モデルの .pmx> / off
+        // (設定の character { model … } があればそちらが優先)
+        const character = @import("../desktop/character.zig");
+        if (arg.len == 0) return "error: character <xxx.pmx> | off";
+        if (eq(u8, arg, "off")) {
+            _ = character.choose(app, null);
+        } else if (!character.choose(app, arg)) return "error: そのファイルを開けません";
     } else if (eq(u8, cmd, "screenshot")) {
         const k = @import("../desktop/shot.zig").Kind.parse(if (arg.len > 0) arg else "region") orelse return "error: screenshot region|full|clip";
         if (k == .record or k == .gif) return "error: screenshot region|full|clip(録画は record)";

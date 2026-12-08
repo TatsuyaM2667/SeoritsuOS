@@ -70,6 +70,8 @@ pub const Output = struct {
     /// タグ(ワークスペース)・窓のあるタグが変わった: バーに知らせ、ame-ctl watch に流す
     pub fn tagsChanged(self: *Output) void {
         if (self.bar) |b| b.tagsChanged();
+        // キャラクターのワークスペースに入った・出た
+        if (self.wall) |w| w.characterChanged();
         if (self.frame) |f| f.bar.tagsChanged(f);
         watch_events.emit(.{ .event = "workspace", .output = self.name.get(), .workspace = watch_events.workspaceOf(self.focused_tags), .tags = self.focused_tags, .occupied = self.view_tags });
     }
@@ -980,6 +982,7 @@ fn onGlobalRemove(data: ?*anyopaque, _: ?*c.struct_wl_registry, name: u32) callc
         @import("../gfx/ripple.zig").outputRemoved(app, o);
         @import("../wm/wobble.zig").outputRemoved(o);
         @import("../wm/openfx.zig").outputRemoved(o);
+        @import("../desktop/character.zig").outputRemoved(o);
         @import("../hand/hand.zig").outputRemoved(o);
         if (app.wm) |w| w.outputRemoved(o);
         c.wl_output_release(o.wl);
