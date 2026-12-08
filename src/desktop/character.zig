@@ -17,6 +17,7 @@ const Output = appmod.Output;
 const lib = @import("ame_lib");
 const pmx = lib.pmx;
 const loop = @import("../platform/loop.zig");
+const cfgmod = lib.config;
 
 const log = std.log.scoped(.character);
 const ca = std.heap.c_allocator;
@@ -216,7 +217,25 @@ const State = struct {
     /// 腕・ひじ(T ポーズのモデルの腕を下ろす)
     b_arms: [2]?usize = .{ null, null },
     b_elbows: [2]?usize = .{ null, null },
+    /// 足・ひざ(歩く)
+    b_legs: [2]?usize = .{ null, null },
+    b_knees: [2]?usize = .{ null, null },
     has_blink: bool = false,
+    // 歩き回る: 立ち止まる → 画面の中の別の場所へ向きを変えて歩く → 正面を向く
+    walk_x: f32 = 0,
+    target_x: f32 = 0,
+    walking: bool = false,
+    /// 体の向き(Y 回り。0 = 正面)と、歩きの強さ(0〜1。立ち止まると 0 へ)・歩きの周期
+    facing: f32 = 0,
+    stride: f32 = 0,
+    phase: f32 = 0,
+    idle_until: f32 = 4,
+    placed: bool = false,
+    rng: std.Random.DefaultPrng = std.Random.DefaultPrng.init(0x5eed),
+    // ワークスペースを移るとき: 粒子になってほどけ(out)、新しい場所で集まって現れる(in)
+    trans: enum { none, out, in } = .in,
+    dissolve: f32 = 1,
+    last_tags: u32 = 0,
     lo: [3]f32 = .{ 0, 0, 0 },
     hi: [3]f32 = .{ 1, 1, 1 },
     yaw: f32 = 0,
@@ -250,10 +269,32 @@ fn expandHome(p: []const u8, buf: []u8) ?[]const u8 {
 /// この出力でキャラクターを描くか(そのワークスペースを開いている)
 pub fn visibleOn(app: *App, out: *const Output) bool {
     const ws = app.cfg.char_workspace;
-    if (ws == 0 or ws > 9) return false;
-    if (out.focused_tags & (@as(u32, 1) << @intCast(ws - 1)) == 0) return false;
+    if (ws == 0) return false;
+    if (ws == cfgmod.CHAR_ALL) {
+        // どのワークスペースにもついてくる: フォーカスのある出力にだけ(画面が 2 つでも 1 人)
+        const fo = app.focused_output orelse (if (app.outputs.items.len > 0) app.outputs.items[0] else return false);
+        if (fo != out) return false;
+    } else if (ws > 9 or out.focused_tags & (@as(u32, 1) << @intCast(ws - 1)) == 0) return false;
     var b: [512]u8 = undefined;
     return modelPath(app, &b) != null and st.state.load(.acquire) != .failed;
+}
+
+/// 出力のワークスペースが変わった(app.zig の tagsChanged): 粒子になってほどけ、新しい場所で集まって現れる。
+/// 窓のあるワークスペースが変わっただけ(見ているワークスペースは同じ)では何もしない
+pub fn tagsChanged(app: *App, out: *const Output) void {
+    if (out.focused_tags == st.last_tags) return;
+    const first = st.last_tags == 0;
+    st.last_tags = out.focused_tags;
+    if (first or !st.ready) return;
+    if (!visibleOn(app, out)) return;
+    if (app.cfg.char_workspace == cfgmod.CHAR_ALL) {
+        // 見えたまま移る: いまの場所でほどける → 別の場所で集まる
+        if (st.trans == .none) st.trans = .out;
+    } else {
+        // そのワークスペースに入った: 集まって現れる
+        st.trans = .in;
+        st.dissolve = 1;
+    }
 }
 
 /// ame-ctl character <道> / off: 選んだモデルを覚えて、読み直す
@@ -288,10 +329,15 @@ const vs_src =
     \\layout(location = 5) in vec3 a_blink;
     \\layout(location = 6) in float a_edge;
     \\uniform highp sampler2D u_bones;
-    \\uniform mat4 u_vp;
+    \\uniform mat4 u_vp; uniform mat4 u_model;
     \\uniform float u_outline;
     \\uniform float u_blink;
-    \\out vec3 v_n; out vec2 v_uv; out vec3 v_pos;
+    \\uniform float u_points;    // 1 = 粒子として描く
+    \\uniform float u_dissolve;  // 0 = 体のまま … 1 = すべて粒子になって散った
+    \\uniform float u_spread;    // 粒子の飛ぶ距離(モデルの単位)
+    \\uniform float u_psize;     // 粒子の大きさ(画素)
+    \\out vec3 v_n; out vec2 v_uv; out vec3 v_pos; out float v_fade;
+    \\float h1(float n){ return fract(sin(n * 12.9898) * 43758.5453); }
     \\mat4 bone(float f){
     \\  int i = int(f) * 4;
     \\  return mat4(texelFetch(u_bones, ivec2(i & 255, i >> 8), 0), texelFetch(u_bones, ivec2((i + 1) & 255, (i + 1) >> 8), 0),
@@ -299,10 +345,22 @@ const vs_src =
     \\}
     \\void main(){
     \\  vec3 p = a_pos + a_blink * u_blink;
-    \\  mat4 m = bone(a_bones.x) * a_w.x + bone(a_bones.y) * a_w.y + bone(a_bones.z) * a_w.z + bone(a_bones.w) * a_w.w;
+    \\  mat4 m = u_model * (bone(a_bones.x) * a_w.x + bone(a_bones.y) * a_w.y + bone(a_bones.z) * a_w.z + bone(a_bones.w) * a_w.w);
     \\  vec4 wp = m * vec4(p, 1.0);
     \\  vec3 n = normalize(mat3(m) * a_nrm);
     \\  if (u_outline > 0.0) wp.xyz += n * u_outline * a_edge;
+    \\  v_fade = 1.0;
+    \\  if (u_points > 0.5) {
+    \\    // 頂点の 3 割ほどが粒子になる。いつ離れるか・どちらへ飛ぶかは頂点の番号から決める(CPU は何もしない)
+    \\    float id = float(gl_VertexID);
+    \\    if (h1(id * 0.37 + 1.0) > 0.3) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; return; }
+    \\    float start = h1(id + 7.0) * 0.55;
+    \\    float k = clamp((u_dissolve - start) / 0.45, 0.0, 1.0);
+    \\    vec3 dir = normalize(vec3(h1(id + 3.0) - 0.5, h1(id + 5.0) * 0.6 + 0.2, h1(id + 9.0) - 0.5));
+    \\    wp.xyz += dir * u_spread * k * k + vec3(0.0, u_spread * 0.3 * k, 0.0);
+    \\    v_fade = k > 0.0 ? (1.0 - k * k) : 0.0;
+    \\    gl_PointSize = u_psize * (1.0 + k * 1.5);
+    \\  }
     \\  v_n = n; v_uv = a_uv; v_pos = wp.xyz;
     \\  gl_Position = u_vp * wp;
     \\}
@@ -311,14 +369,29 @@ const vs_src =
 const fs_src =
     \\#version 300 es
     \\precision highp float;
-    \\in vec3 v_n; in vec2 v_uv; in vec3 v_pos;
+    \\in vec3 v_n; in vec2 v_uv; in vec3 v_pos; in float v_fade;
     \\uniform sampler2D u_tex; uniform int u_has_tex;
     \\uniform vec4 u_diffuse; uniform vec3 u_ambient; uniform vec3 u_light; uniform vec3 u_eye;
     \\uniform float u_outline; uniform vec4 u_edge;
+    \\uniform float u_points; uniform float u_dissolve; uniform float u_cell;
     \\out vec4 o;
+    \\float h3(vec3 p){ return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453); }
     \\void main(){
-    \\  if (u_outline > 0.0) { o = vec4(u_edge.rgb * u_edge.a, u_edge.a); return; }
     \\  vec4 t = u_has_tex == 1 ? texture(u_tex, v_uv) : vec4(1.0);
+    \\  if (u_points > 0.5) {                            // 粒子: 丸く、テクスチャの色で光る
+    \\    vec2 pc = gl_PointCoord - 0.5;
+    \\    float r = dot(pc, pc);
+    \\    if (r > 0.25 || v_fade <= 0.0) discard;
+    \\    float a = v_fade * (1.0 - r * 4.0) * max(t.a, 0.5);
+    \\    vec3 col = mix(t.rgb, vec3(0.85, 0.95, 1.0), 0.35) * 1.25;
+    \\    o = vec4(col * a, a);
+    \\    return;
+    \\  }
+    \\  // 体が粒子にほどける: 小さな立方体ごとのノイズで削っていき、削れる境目をうっすら光らせる
+    \\  float nz = h3(floor(v_pos / u_cell));
+    \\  if (u_dissolve > 0.0 && nz < u_dissolve) discard;
+    \\  float glow = u_dissolve > 0.0 ? 1.0 - smoothstep(0.0, 0.08, nz - u_dissolve) : 0.0;
+    \\  if (u_outline > 0.0) { o = vec4(u_edge.rgb * u_edge.a, u_edge.a); return; }
     \\  float a = t.a * u_diffuse.a;
     \\  if (a < 0.01) discard;
     \\  vec3 n = normalize(v_n);
@@ -330,6 +403,7 @@ const fs_src =
     \\  vec3 col = base * toon;
     \\  float rim = pow(1.0 - max(dot(n, V), 0.0), 3.0);   // 縁の柔らかい光
     \\  col += vec3(0.85, 0.92, 1.0) * rim * 0.16;
+    \\  col += vec3(0.7, 0.9, 1.0) * glow * 0.8;
     \\  o = vec4(col * a, a);
     \\}
 ;
@@ -427,6 +501,8 @@ fn upload() bool {
     st.b_head = m.findBone("頭");
     st.b_arms = .{ m.findBone("左腕"), m.findBone("右腕") };
     st.b_elbows = .{ m.findBone("左ひじ"), m.findBone("右ひじ") };
+    st.b_legs = .{ m.findBone("左足"), m.findBone("右足") };
+    st.b_knees = .{ m.findBone("左ひざ"), m.findBone("右ひざ") };
     // 大きさ(見えない材質の頂点も含めた外枠。カメラの距離と、描く矩形を決める)
     st.lo = .{ 1e9, 1e9, 1e9 };
     st.hi = .{ -1e9, -1e9, -1e9 };
@@ -465,9 +541,12 @@ fn unload(app: *App) void {
         ca.destroy(l);
     }
     for (&st.fbos) |*f| freeFbo(f);
+    // アプリと「今のワークスペース」は残す(消すと、次にワークスペースを移ったときの粒子が出ない)
     const keep_app = st.app;
+    const keep_tags = st.last_tags;
     st = .{};
     st.app = keep_app;
+    st.last_tags = keep_tags;
 }
 
 fn freeFbo(f: *Fbo) void {
@@ -533,13 +612,20 @@ pub fn outputRemoved(out: *Output) void {
 
 fn localRot(i: usize, t: f32) Mat {
     const two_pi = std.math.tau;
-    if (st.b_upper == i) return rot(@sin(t * two_pi / 4.2) * 0.022, 0, @sin(t * two_pi / 7.5) * 0.018);
+    // 歩き(st.stride: 0 = 立ち止まっている … 1 = 歩いている)。左右の足は逆の位相
+    const w = st.stride;
+    const s = @sin(st.phase);
+    if (st.b_upper == i) return rot(@sin(t * two_pi / 4.2) * 0.022 + w * 0.06, @sin(st.phase) * w * 0.06, @sin(t * two_pi / 7.5) * 0.018 * (1 - w));
     if (st.b_upper2 == i) return rot(@sin(t * two_pi / 4.2 - 0.6) * 0.014, 0, 0);
     if (st.b_neck == i) return rot(st.pitch * 0.4, st.yaw * 0.4, 0);
     if (st.b_head == i) return rot(st.pitch * 0.6, st.yaw * 0.6, @sin(t * two_pi / 9.0) * 0.03);
-    // 腕を下ろす(T ポーズ・A ポーズのまま立たせない)。左右はボーンが体のどちら側にあるかで決める(Z 回りで +X 側は上がる)
-    for (st.b_arms) |b| if (b == i) return rot(0, armSide(i) * 0.22, -armSide(i) * (0.85 + @sin(t * two_pi / 4.2) * 0.015));
-    for (st.b_elbows) |b| if (b == i) return rot(0, armSide(i) * 0.15, -armSide(i) * 0.1);
+    // 腕を下ろす(T ポーズ・A ポーズのまま立たせない)。左右はボーンが体のどちら側にあるかで決める(Z 回りで +X 側は上がる)。
+    // 歩くときは足と逆に振る
+    for (st.b_arms) |b| if (b == i) return rot(armSide(i) * s * w * 0.35, armSide(i) * 0.22, -armSide(i) * (0.85 + @sin(t * two_pi / 4.2) * 0.015));
+    for (st.b_elbows) |b| if (b == i) return rot(-w * 0.15, armSide(i) * 0.15, -armSide(i) * 0.1);
+    // 足: X 回りで + は前へ。ひざは後ろへ曲げる(足を前へ振る途中で深く)
+    for (st.b_legs) |b| if (b == i) return rot(-armSide(i) * s * w * 0.42, 0, 0);
+    for (st.b_knees) |b| if (b == i) return rot(-(0.08 + @max(0, @sin(st.phase * armSide(i) + 2.0)) * 0.75) * w, 0, 0);
     return ident();
 }
 
@@ -553,7 +639,7 @@ fn boneGlobal(m: *const pmx.Model, i: usize, t: f32) Mat {
     if (st.done[i]) return st.global[i];
     const b = m.bone_list[i];
     var bob: f32 = 0;
-    if (st.b_center == i) bob = @sin(t * std.math.tau / 4.2) * 0.04;
+    if (st.b_center == i) bob = @sin(t * std.math.tau / 4.2) * 0.04 * (1 - st.stride) + @abs(@sin(st.phase)) * (st.hi[1] - st.lo[1]) * 0.012 * st.stride;
     const parent: ?usize = if (b.parent >= 0 and @as(usize, @intCast(b.parent)) < m.bone_list.len and @as(usize, @intCast(b.parent)) != i) @intCast(b.parent) else null;
     // 親を先に(順番が逆でも、輪になっていても止まるように、先に印を付ける)
     st.done[i] = true;
@@ -630,13 +716,15 @@ pub fn draw(app: *App, out: *Output, pw: c_int, ph: c_int, ptr: ?[2]f32) bool {
     const m = &l.model;
 
     // 時間とまばたき・視線
+    // 今のワークスペースを覚える(起動したときのワークスペースは tagsChanged が呼ばれないので、ここで)
+    if (st.last_tags == 0) st.last_tags = out.focused_tags;
     const now = loop.nowMs();
     const dt: f32 = if (st.last_ms == 0) 0 else @min(@as(f32, @floatFromInt(now - st.last_ms)) / 1000.0, 0.1);
     st.last_ms = now;
     st.time += dt;
     const t = st.time;
 
-    // カメラ: 全身が画面の高さの 9 割に収まる距離。横の位置は設定(既定は右)
+    // カメラ: 大きさ 1 で全身が画面の高さの 9 割。足はいつも画面の下の方に置く(小さくしても浮かない)
     const H = @max(st.hi[1] - st.lo[1], 0.1);
     const cy = st.lo[1] + H * 0.5;
     const fov: f32 = std.math.degreesToRadians(28);
@@ -650,43 +738,115 @@ pub fn draw(app: *App, out: *Output, pw: c_int, ph: c_int, ptr: ?[2]f32) bool {
         .center => 0,
         .right => 0.55,
     };
-    const proj = mul(translate(side, -0.02, 0), perspective(fov, aspect, dist * 0.1, dist * 4));
-    const vp_full = mul(proj, view);
+    const persp = perspective(fov, aspect, dist * 0.1, dist * 4);
+    const foot = xform(mul(persp, view), .{ 0, st.lo[1], 0 });
+    const lift = -0.93 - foot[1] / foot[3];
+    const vp_full = mul(mul(translate(side, lift, 0), persp), view);
+    // 画面の横幅の半分(モデルの単位)。歩ける範囲は画面の端から少し内側まで(画面の x = x / hw + side)
+    const hw = dist * @tan(fov / 2) * aspect;
+    const xmin = (-0.75 - side) * hw;
+    const xmax = (0.75 - side) * hw;
+    const r = st.rng.random();
+    if (!st.placed) {
+        st.placed = true;
+        st.walk_x = 0;
+        st.target_x = 0;
+        st.idle_until = t + 3 + r.float(f32) * 4;
+    }
 
-    // 視線: カーソルの方(頭の画面上の位置との差)。無ければゆっくり見回す
+    // ワークスペースを移る: ほどける(0.55 秒)→ 別の場所へ → 集まる(0.75 秒)
+    switch (st.trans) {
+        .out => {
+            st.dissolve = @min(1, st.dissolve + dt / 0.55);
+            if (st.dissolve >= 1) {
+                st.trans = .in;
+                st.walk_x = xmin + r.float(f32) * (xmax - xmin);
+                st.target_x = st.walk_x;
+                st.walking = false;
+                st.facing = 0;
+                st.stride = 0;
+                st.idle_until = t + 2 + r.float(f32) * 4;
+            }
+        },
+        .in => {
+            st.dissolve = @max(0, st.dissolve - dt / 0.75);
+            if (st.dissolve <= 0) st.trans = .none;
+        },
+        .none => {},
+    }
+
+    // 歩き回る(ほどけている間は止まる)
+    if (app.cfg.char_walk and st.trans == .none) {
+        if (!st.walking and t > st.idle_until) {
+            // 画面の横幅の 2 割以上離れた所へ
+            var tx = xmin + r.float(f32) * (xmax - xmin);
+            if (@abs(tx - st.walk_x) < (xmax - xmin) * 0.2) tx = if (st.walk_x > (xmin + xmax) / 2) xmin + (xmax - xmin) * 0.15 else xmax - (xmax - xmin) * 0.15;
+            st.target_x = tx;
+            st.walking = true;
+        }
+    }
+    if (st.walking) {
+        const dx = st.target_x - st.walk_x;
+        const dir: f32 = if (dx >= 0) 1 else -1;
+        // 歩く向きへ体を回してから歩き出す(Y 回りで + は -X を向く)
+        const want = -dir * 1.2;
+        st.facing += (want - st.facing) * (1 - @exp(-dt * 5));
+        const ready = @abs(want - st.facing) < 0.35;
+        st.stride += ((if (ready) @as(f32, 1) else 0) - st.stride) * (1 - @exp(-dt * 5));
+        const speed = H * 0.12 * st.stride;
+        st.walk_x += dir * @min(speed * dt, @abs(dx));
+        // 歩いた距離で足を動かす(足が滑って見えないように。一歩 = 体の高さの 0.32 倍)
+        st.phase += speed * dt / (H * 0.32) * std.math.pi;
+        if (@abs(st.target_x - st.walk_x) < 0.001) {
+            st.walking = false;
+            st.idle_until = t + 5 + r.float(f32) * 8;
+        }
+    } else {
+        st.facing += (0 - st.facing) * (1 - @exp(-dt * 3));
+        st.stride += (0 - st.stride) * (1 - @exp(-dt * 6));
+    }
+    const model = mul(translate(st.walk_x, 0, 0), rot(0, st.facing, 0));
+    const mvp_full = mul(vp_full, model);
+
+    // 視線: カーソルの方(頭の画面上の位置との差)。無ければゆっくり見回す。歩いている間は前を見る
     var tyaw: f32 = @sin(t * 0.21) * 0.12;
     var tpitch: f32 = @sin(t * 0.13) * 0.04;
-    if (ptr) |p| if (app.cfg.char_look) {
+    if (ptr) |p| if (app.cfg.char_look and st.stride < 0.3) {
         const head = if (st.b_head) |hb| m.bone_list[hb].pos else [3]f32{ 0, st.lo[1] + H * 0.9, 0 };
-        const hp = xform(vp_full, head);
+        const hp = xform(mvp_full, head);
         const hx = (hp[0] / hp[3] * 0.5 + 0.5) * @as(f32, @floatFromInt(pw));
         const hy = (0.5 - hp[1] / hp[3] * 0.5) * @as(f32, @floatFromInt(ph));
         const sc: f32 = @floatFromInt(@max(out.scale, 1));
-        const dx = (p[0] * sc - hx) / @as(f32, @floatFromInt(pw));
-        const dy = (p[1] * sc - hy) / @as(f32, @floatFromInt(ph));
-        tyaw = std.math.clamp(-dx * 1.4, -0.6, 0.6);
-        tpitch = std.math.clamp(dy * 0.9, -0.3, 0.35);
+        const ddx = (p[0] * sc - hx) / @as(f32, @floatFromInt(pw));
+        const ddy = (p[1] * sc - hy) / @as(f32, @floatFromInt(ph));
+        tyaw = std.math.clamp(-ddx * 1.4, -0.6, 0.6);
+        tpitch = std.math.clamp(ddy * 0.9, -0.3, 0.35);
     };
+    if (st.stride >= 0.3) {
+        tyaw = 0;
+        tpitch = 0.05;
+    }
     const k = 1 - @exp(-dt * 4);
     st.yaw += (tyaw - st.yaw) * k;
     st.pitch += (tpitch - st.pitch) * k;
 
-    // 描く矩形(外枠の 8 隅を写した範囲 + 余白)。この範囲だけのフレームバッファに描く
+    // 描く矩形(外枠の 8 隅を写した範囲 + 余白。粒子が飛ぶ間は広く)。この範囲だけのフレームバッファに描く
     var x0: f32 = 1;
     var y0: f32 = 1;
     var x1: f32 = -1;
     var y1: f32 = -1;
     for (0..8) |ci| {
         const cpt = [3]f32{ if (ci & 1 != 0) st.hi[0] else st.lo[0], if (ci & 2 != 0) st.hi[1] else st.lo[1], if (ci & 4 != 0) st.hi[2] else st.lo[2] };
-        const q = xform(vp_full, cpt);
+        const q = xform(mvp_full, cpt);
         if (q[3] <= 0.001) continue;
         x0 = @min(x0, q[0] / q[3]);
         x1 = @max(x1, q[0] / q[3]);
         y0 = @min(y0, q[1] / q[3]);
         y1 = @max(y1, q[1] / q[3]);
     }
-    const mx = (x1 - x0) * 0.08;
-    const my = (y1 - y0) * 0.04;
+    const spread: f32 = if (st.trans != .none) 0.45 else 0;
+    const mx = (x1 - x0) * (0.08 + spread);
+    const my = (y1 - y0) * (0.04 + spread * 0.5);
     x0 = std.math.clamp(x0 - mx, -1, 1);
     x1 = std.math.clamp(x1 + mx, -1, 1);
     y0 = std.math.clamp(y0 - my, -1, 1);
@@ -714,27 +874,40 @@ pub fn draw(app: *App, out: *Output, pw: c_int, ph: c_int, ptr: ?[2]f32) bool {
     c.glUseProgram(st.prog);
     const P = st.prog;
     c.glUniformMatrix4fv(c.glGetUniformLocation(P, "u_vp"), 1, c.GL_FALSE, &vp);
+    c.glUniformMatrix4fv(c.glGetUniformLocation(P, "u_model"), 1, c.GL_FALSE, &model);
     c.glUniform1f(c.glGetUniformLocation(P, "u_blink"), bw);
     c.glUniform3f(c.glGetUniformLocation(P, "u_light"), -0.35, 0.75, -0.6);
     c.glUniform3f(c.glGetUniformLocation(P, "u_eye"), eye[0], eye[1], eye[2]);
     c.glUniform1i(c.glGetUniformLocation(P, "u_bones"), 1);
     c.glUniform1i(c.glGetUniformLocation(P, "u_tex"), 0);
+    c.glUniform1f(c.glGetUniformLocation(P, "u_dissolve"), st.dissolve);
+    c.glUniform1f(c.glGetUniformLocation(P, "u_cell"), H / 90);
+    c.glUniform1f(c.glGetUniformLocation(P, "u_spread"), H * 0.45);
+    c.glUniform1f(c.glGetUniformLocation(P, "u_psize"), @max(1.5, @as(f32, @floatFromInt(fh)) / 420));
     c.glActiveTexture(c.GL_TEXTURE1);
     c.glBindTexture(c.GL_TEXTURE_2D, st.bone_tex);
     c.glActiveTexture(c.GL_TEXTURE0);
     c.glBindVertexArray(st.vao);
     const u_outline = c.glGetUniformLocation(P, "u_outline");
+    const u_points = c.glGetUniformLocation(P, "u_points");
     const u_has_tex = c.glGetUniformLocation(P, "u_has_tex");
     const u_diffuse = c.glGetUniformLocation(P, "u_diffuse");
     const u_ambient = c.glGetUniformLocation(P, "u_ambient");
     const u_edge = c.glGetUniformLocation(P, "u_edge");
-    for (0..2) |pass| {
-        // 1 回目: 本体(両面)。2 回目: 輪郭線(膨らませた裏面だけ。X を反転しているので表裏の向きも逆)
+    // 1 回目: 本体(両面)。2 回目: 輪郭線(膨らませた裏面だけ。X を反転しているので表裏の向きも逆)。
+    // 3 回目: ほどけている間だけ、粒子(深さは見ずに上に重ねる)
+    const passes: usize = if (st.dissolve > 0) 3 else 2;
+    for (0..passes) |pass| {
         if (pass == 1) {
             c.glEnable(c.GL_CULL_FACE);
             c.glFrontFace(c.GL_CCW);
             c.glCullFace(c.GL_BACK);
         }
+        if (pass == 2) {
+            c.glDisable(c.GL_CULL_FACE);
+            c.glDisable(c.GL_DEPTH_TEST);
+        }
+        c.glUniform1f(u_points, if (pass == 2) 1 else 0);
         var off: usize = 0;
         for (m.materials) |mt| {
             const cnt = mt.index_count;
@@ -748,7 +921,7 @@ pub fn draw(app: *App, out: *Output, pw: c_int, ph: c_int, ptr: ?[2]f32) bool {
             const tex: c.GLuint = if (mt.texture >= 0 and @as(usize, @intCast(mt.texture)) < st.textures.len) st.textures[@intCast(mt.texture)] else 0;
             c.glUniform1i(u_has_tex, if (tex != 0) 1 else 0);
             c.glBindTexture(c.GL_TEXTURE_2D, tex);
-            c.glDrawElements(c.GL_TRIANGLES, @intCast(cnt), c.GL_UNSIGNED_INT, @ptrFromInt(off * 4));
+            c.glDrawElements(if (pass == 2) c.GL_POINTS else c.GL_TRIANGLES, @intCast(cnt), c.GL_UNSIGNED_INT, @ptrFromInt(off * 4));
         }
     }
     c.glDisable(c.GL_CULL_FACE);
