@@ -278,6 +278,12 @@ const State = struct {
     /// 視線(首と頭が向く角度)
     yaw: f32 = 0,
     pitch: f32 = 0,
+    // しぐさ(gest_t: 始めた時刻, gest_at: 次のしぐさの時刻)と、混ぜた後の姿勢
+    gest: Gesture = .none,
+    gest_t: f32 = 0,
+    gest_dur: f32 = 0,
+    gest_at: f32 = 9,
+    pose: Pose = .{},
     // 秘書
     task: Task = .{},
     /// 作業の姿勢の強さ(0 … 1)。うなずき(終わったとき)
@@ -498,9 +504,10 @@ fn upload() bool {
         .arms = .{ m.findBone("左腕"), m.findBone("右腕") },
         .elbows = .{ m.findBone("左ひじ"), m.findBone("右ひじ") },
         .wrists = .{ m.findBone("左手首"), m.findBone("右手首") },
-        .legs = .{ m.findBone("左足"), m.findBone("右足") },
-        .knees = .{ m.findBone("左ひざ"), m.findBone("右ひざ") },
-        .ankles = .{ m.findBone("左足首"), m.findBone("右足首") },
+        // 足は「D」のボーン(足D など)があればそちら: 多くのモデルは体を D のボーンで動かし、足・ひざは IK 用で頂点を持たない
+        .legs = .{ m.findBone("左足D") orelse m.findBone("左足"), m.findBone("右足D") orelse m.findBone("右足") },
+        .knees = .{ m.findBone("左ひざD") orelse m.findBone("左ひざ"), m.findBone("右ひざD") orelse m.findBone("右ひざ") },
+        .ankles = .{ m.findBone("左足首D") orelse m.findBone("左足首"), m.findBone("右足首D") orelse m.findBone("右足首") },
     };
     // 大きさ(見えない材質の頂点も含めた外枠。カメラの距離と、描く矩形を決める)
     st.lo = .{ 1e9, 1e9, 1e9 };
@@ -622,47 +629,183 @@ fn approach(v: *f32, to: f32, rate: f32, dt: f32) void {
     v.* += (to - v.*) * (1 - @exp(-dt * rate));
 }
 
-fn localRot(i: usize, t: f32) Mat {
-    const tau = std.math.tau;
+/// 姿勢(角度はラジアン。左右の組は [左, 右])。基本の姿勢としぐさの姿勢を混ぜて使う
+const Pose = extern struct {
+    /// 腕: 前へ, 内へ(Y), 下へ(T ポーズから)
+    arm: [2][3]f32 = .{ .{ 0, 0.22, 0.85 }, .{ 0, 0.22, 0.85 } },
+    /// ひじ: 前へ曲げる, 上へたたむ
+    elbow: [2][2]f32 = .{ .{ 0.15, -0.1 }, .{ 0.15, -0.1 } },
+    /// 手首: 前へ, 上へ
+    wrist: [2][2]f32 = .{ .{ 0, 0 }, .{ 0, 0 } },
+    /// 上半身・下半身: 後ろへ反る, ひねり(Y), 横へ
+    upper: [3]f32 = .{ 0, 0, 0 },
+    lower: [3]f32 = .{ 0, 0, 0 },
+    /// 頭: 上を向く, 横を向く(+ で -X), かしげる
+    head: [3]f32 = .{ 0, 0, 0 },
+    /// 足: 前へ, 外へ。ひざ: 曲げる(+ で後ろへ)。足首: 前へ
+    leg: [2][2]f32 = .{ .{ 0, 0 }, .{ 0, 0 } },
+    knee: [2]f32 = .{ 0, 0 },
+    ankle: [2]f32 = .{ 0, 0 },
+    /// 腰(センター)のずれ。体の高さに対する割合
+    hip: [3]f32 = .{ 0, 0, 0 },
+};
+const POSE_N = @sizeOf(Pose) / 4;
+
+fn mix(a: Pose, b: Pose, t: f32) Pose {
+    const pa: [POSE_N]f32 = @bitCast(a);
+    const pb: [POSE_N]f32 = @bitCast(b);
+    var r: [POSE_N]f32 = undefined;
+    for (&r, pa, pb) |*x, u, v| x.* = u + (v - u) * t;
+    return @bitCast(r);
+}
+
+/// しぐさ(参考: 待機のモーション。蝶を指先にとまらせて見る・胸に手・後ろ手・手を高く上げる・宙に腰かける)
+const Gesture = enum { none, butterfly, chest, clasp, reach, sit };
+
+fn ease(x: f32) f32 {
+    const t = std.math.clamp(x, 0, 1);
+    return t * t * (3 - 2 * t);
+}
+
+/// いま混ぜているしぐさの強さ(0 … 1)
+fn gestureWeight(t: f32) f32 {
+    if (st.gest == .none) return 0;
+    const d = t - st.gest_t;
+    const fade: f32 = if (st.gest == .sit) 1.4 else 0.8;
+    return ease(d / fade) * ease((st.gest_dur - d) / fade);
+}
+
+/// しぐさの姿勢。d: 始まってからの秒
+fn gesturePose(g: Gesture, base: Pose, d: f32) Pose {
+    var p = base;
+    const R = 1; // 右
+    const L = 0;
+    switch (g) {
+        .none => {},
+        .butterfly => {
+            // 右手を胸の前・あごの高さへ上げて、指先を見る(ときどき手首を返す)
+            p.arm[R] = .{ 0.85, 0.35, 1.0 };
+            p.elbow[R] = .{ 2.0, 0.25 };
+            p.wrist[R] = .{ -0.35 + @sin(d * 1.3) * 0.12, 0.2 };
+            p.head = .{ -0.22, 0.22, 0.1 };
+            p.upper = .{ -0.03, 0.06, 0 };
+        },
+        .chest => {
+            // 右手をそっと胸に当て、少しうつむく
+            p.arm[R] = .{ 0.45, 0.55, 1.05 };
+            p.elbow[R] = .{ 2.15, 0.35 };
+            p.wrist[R] = .{ 0.15, 0 };
+            p.head = .{ -0.18, 0.05, -0.12 };
+        },
+        .clasp => {
+            // 両手を体の前で軽く重ね、すっと立って見回す
+            inline for (.{ L, R }) |k| {
+                p.arm[k] = .{ 0.3, 0.75, 1.05 };
+                p.elbow[k] = .{ 1.15, -0.1 };
+                p.wrist[k] = .{ 0.2, 0 };
+            }
+            p.upper = .{ 0.04, 0, 0 };
+            p.head = .{ 0.06, @sin(d * 0.7) * 0.35, 0.06 };
+        },
+        .reach => {
+            // 右手を空へ高く上げて、見上げる
+            p.arm[R] = .{ 0.35, 0.1, -1.25 };
+            p.elbow[R] = .{ 0.35, 0.1 };
+            p.wrist[R] = .{ -0.2, 0 };
+            p.arm[L] = .{ 0.25, 0.3, 0.95 };
+            p.elbow[L] = .{ 0.6, 0.15 };
+            p.head = .{ 0.42, 0.15, 0.06 };
+            p.upper = .{ 0.08, 0.05, 0 };
+        },
+        .sit => {
+            // ふわりと浮いて、宙に腰かける(ゆっくり上下しながら)
+            p.hip = .{ 0, 0.12 + @sin(d * 1.1) * 0.012, 0 };
+            p.lower = .{ 0.25, 0, 0 };
+            p.upper = .{ -0.2, 0.05, 0 };
+            p.leg[L] = .{ 1.15, 0.08 };
+            p.leg[R] = .{ 1.25, -0.02 };
+            p.knee = .{ 1.5, 1.35 };
+            p.ankle = .{ 0.35, 0.3 };
+            inline for (.{ L, R }) |k| {
+                p.arm[k] = .{ 0.55, 0.4, 1.0 };
+                p.elbow[k] = .{ 0.7, 0.2 };
+            }
+            p.head = .{ -0.1, 0.1, 0.12 };
+        },
+    }
+    return p;
+}
+
+/// 秘書の姿勢: 右手でパネルを操作し、左手は軽く胸元に
+fn workPose(base: Pose, t: f32) Pose {
+    var p = base;
+    p.arm[1] = .{ 1.0, 0.25, 0.5 };
+    p.elbow[1] = .{ 0.95, 0.1 };
+    p.wrist[1] = .{ -0.15 + @sin(t * 9) * 0.1, @sin(t * 5.3) * 0.15 };
+    p.arm[0] = .{ 0.4, 0.45, 1.05 };
+    p.elbow[0] = .{ 1.7, 0.3 };
+    p.upper = .{ -0.05, -0.1, 0 };
+    p.head = .{ -0.2, -0.15, 0.05 };
+    return p;
+}
+
+/// 歩く・立つの基本の姿勢
+fn basePose(t: f32) Pose {
     const w = st.stride;
-    const wk = st.work;
     const ph = st.phase;
-    const breath = @sin(t * tau / 4.2);
     const still = 1 - w;
-    const b = st.bn;
+    const breath = @sin(t * std.math.tau / 4.2);
+    var p = Pose{};
     // 体: 歩くと肩と腰が逆にひねれ、少し前に傾く。立っていると体重を乗せた足の側へ腰が流れ、上体は逆へ
-    if (b.upper == i) return rot(breath * 0.02 + w * 0.05 + wk * 0.07, -@sin(ph) * w * 0.09, -st.shift * 0.03 * still);
-    if (b.lower == i) return rot(0, @sin(ph) * w * 0.1, st.shift * 0.035 * still + @cos(ph) * w * 0.03);
-    if (b.upper2 == i) return rot(@sin(t * tau / 4.2 - 0.6) * 0.012, 0, 0);
-    if (b.neck == i) return rot(st.pitch * 0.4 + st.nod * 0.45, st.yaw * 0.4, 0);
-    if (b.head == i) return rot(st.pitch * 0.6 + st.nod * 0.6, st.yaw * 0.6 + @sin(ph) * w * 0.05, st.tilt + @sin(t * tau / 9.0) * 0.02 * still);
-    // 腕: 下ろして(T ポーズのまま立たせない)、歩くと足と逆に振る。作業中は前に出して、ひじを曲げてキーを打つ
-    for (b.arms) |x| if (x == i) {
-        const s = sideOf(i);
-        return rot(s * @sin(ph) * w * 0.32 + wk * 0.5, s * (0.22 - 0.1 * wk), -s * (0.85 - 0.25 * wk + breath * 0.012));
-    };
-    for (b.elbows) |x| if (x == i) {
-        const s = sideOf(i);
-        return rot(wk * 1.05 - (0.1 + @max(0, s * @sin(ph)) * 0.2) * w, s * 0.15, -s * 0.1);
-    };
-    for (b.wrists) |x| if (x == i) {
-        const s = sideOf(i);
-        return rot(wk * (@sin(t * 15 + s * 1.7) * 0.12 - 0.15), 0, 0);
-    };
-    // 足: + は前へ。ひざは振り出す途中で深く曲げ、立っているときは体重の乗っていない方を少し曲げる。足首は地面に沿うように
-    for (b.legs) |x| if (x == i) {
-        const s = sideOf(i);
-        return rot(-s * @sin(ph) * 0.42 * w, 0, -st.shift * 0.02 * still);
-    };
-    for (b.knees) |x| if (x == i) {
-        const s = sideOf(i);
-        const swing = std.math.pow(f32, @max(0, @sin(ph * s + 1.9)), 1.5);
-        return rot(-(0.06 + swing * 0.8) * w - @max(0, -s * st.shift) * 0.16 * still, 0, 0);
-    };
-    for (b.ankles) |x| if (x == i) {
-        const s = sideOf(i);
-        return rot(s * @sin(ph) * 0.15 * w + @max(0, -s * st.shift) * 0.08 * still, 0, 0);
-    };
+    p.upper = .{ breath * 0.02 + w * 0.05, -@sin(ph) * w * 0.09, -st.shift * 0.03 * still };
+    p.lower = .{ 0, @sin(ph) * w * 0.1, st.shift * 0.035 * still + @cos(ph) * w * 0.03 };
+    for (0..2) |k| {
+        const sg: f32 = if (k == 0) 1 else -1;
+        // 腕は足と逆に振る。歩くと後ろへ振った方のひじが伸びる
+        p.arm[k] = .{ sg * @sin(ph) * w * 0.32, 0.22, 0.85 + breath * 0.012 };
+        p.elbow[k] = .{ 0.15 + @max(0, sg * @sin(ph)) * 0.2 * w, -0.1 };
+        p.leg[k] = .{ -sg * @sin(ph) * 0.42 * w, 0 };
+        // ひざは振り出す途中で深く曲げ、立っているときは体重の乗っていない方を少し曲げる。足首は地面に沿うように
+        const swing = std.math.pow(f32, @max(0, @sin(ph * sg + 1.9)), 1.5);
+        p.knee[k] = (0.06 + swing * 0.8) * w + @max(0, -sg * st.shift) * 0.16 * still;
+        p.ankle[k] = sg * @sin(ph) * 0.15 * w + @max(0, -sg * st.shift) * 0.08 * still;
+    }
+    p.head = .{ 0, @sin(ph) * w * 0.05, @sin(t * std.math.tau / 9.0) * 0.02 * still };
+    const H = 1.0;
+    p.hip = .{ st.shift * H * 0.012 * still + @sin(ph) * H * 0.006 * w, @abs(@sin(ph)) * H * 0.012 * w, 0 };
+    return p;
+}
+
+fn localRot(i: usize, t: f32) Mat {
+    const p = &st.pose;
+    const b = st.bn;
+    if (b.upper == i) return rot(p.upper[0], p.upper[1], p.upper[2]);
+    if (b.lower == i) return rot(p.lower[0], p.lower[1], p.lower[2]);
+    if (b.upper2 == i) return rot(@sin(t * std.math.tau / 4.2 - 0.6) * 0.012, 0, 0);
+    // 首と頭で分けて回す(視線・うなずき・しぐさ)
+    if (b.neck == i) return rot((p.head[0] + st.pitch - st.nod) * 0.4, (p.head[1] + st.yaw) * 0.4, 0);
+    if (b.head == i) return rot((p.head[0] + st.pitch - st.nod) * 0.6, (p.head[1] + st.yaw) * 0.6, st.tilt + p.head[2]);
+    // 左右の組: 腕・ひじ・手首・足は、体の外へ開く向きが左右で逆なので、X の符号 s を掛ける
+    inline for (0..2) |k| {
+        if (b.arms[k] == i) {
+            const s = sideOf(i);
+            return rot(p.arm[k][0], s * p.arm[k][1], -s * p.arm[k][2]);
+        }
+        if (b.elbows[k] == i) {
+            const s = sideOf(i);
+            return rot(0, s * p.elbow[k][0], s * p.elbow[k][1]);
+        }
+        if (b.wrists[k] == i) {
+            const s = sideOf(i);
+            return rot(0, s * p.wrist[k][0], s * p.wrist[k][1]);
+        }
+        if (b.legs[k] == i) {
+            const s = sideOf(i);
+            return rot(p.leg[k][0], 0, s * p.leg[k][1] - st.shift * 0.02 * (1 - st.stride));
+        }
+        if (b.knees[k] == i) return rot(-p.knee[k], 0, 0);
+        if (b.ankles[k] == i) return rot(p.ankle[k], 0, 0);
+    }
     return ident();
 }
 
@@ -671,10 +814,9 @@ fn boneGlobal(m: *const pmx.Model, i: usize, t: f32) Mat {
     const b = m.bone_list[i];
     var off = [3]f32{ 0, 0, 0 };
     if (st.bn.center == i) {
-        // 歩くと一歩ごとに上下し、体重を乗せる足の上へ腰が動く。立っていると呼吸と体重の移し替え
+        // 歩くと一歩ごとに上下し、体重を乗せる足の上へ腰が動く。立っていると呼吸。しぐさで浮く
         const H = st.hi[1] - st.lo[1];
-        off[0] = st.shift * H * 0.012 * (1 - st.stride) + @sin(st.phase) * H * 0.006 * st.stride;
-        off[1] = @sin(t * std.math.tau / 4.2) * 0.03 * (1 - st.stride) + @abs(@sin(st.phase)) * H * 0.012 * st.stride;
+        off = .{ st.pose.hip[0] * H, st.pose.hip[1] * H + @sin(t * std.math.tau / 4.2) * 0.03 * (1 - st.stride), st.pose.hip[2] * H };
     }
     const parent: ?usize = if (b.parent >= 0 and @as(usize, @intCast(b.parent)) < m.bone_list.len and @as(usize, @intCast(b.parent)) != i) @intCast(b.parent) else null;
     // 親を先に(順番が逆でも、輪になっていても止まるように、先に印を付ける)
@@ -728,7 +870,7 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
 
     // ---- 歩く ----
     if (desk) st.walking = false;
-    if (!st.walking and can_walk and !desk and t > st.idle_until) {
+    if (!st.walking and can_walk and !desk and st.gest == .none and t > st.idle_until) {
         // 画面の横幅の 2 割以上離れた所へ
         var tx = xmin + r.float(f32) * (xmax - xmin);
         if (@abs(tx - st.walk_x) < (xmax - xmin) * 0.2) tx = if (st.walk_x > (xmin + xmax) / 2) xmin + (xmax - xmin) * 0.15 else xmax - (xmax - xmin) * 0.15;
@@ -784,23 +926,34 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
     }
     approach(&st.tilt, st.tilt_to, 2, dt);
 
+    // 待機のしぐさ: 止まっている間に、ランダムな間で 1 つ(終わってから少しして、また歩き出す)
+    if (st.gest != .none and t - st.gest_t > st.gest_dur) {
+        st.gest = .none;
+        st.gest_at = t + 8 + r.float(f32) * 14;
+    }
+    if (st.gest == .none and !desk and !st.walking and st.stride < 0.05 and st.task.done_ms == 0 and t > st.gest_at) {
+        const x = r.float(f32);
+        startGesture(if (x < 0.28) .butterfly else if (x < 0.48) .chest else if (x < 0.68) .clasp else if (x < 0.84) .reach else .sit, t);
+    }
+    if (st.gest != .none) st.idle_until = @max(st.idle_until, st.gest_t + st.gest_dur + 1.5);
+
     // ---- 視線 ----
     var ty: f32 = @sin(t * 0.21) * 0.1;
     var tp: f32 = @sin(t * 0.13) * 0.03;
     if (desk and st.task.active) {
-        // 作業中はパネルを見る。ときどきこちらを見る
-        ty = -0.15;
-        tp = 0.3;
+        // 作業中はパネルを見る(作業の姿勢が首を向ける)。ときどきこちらを見る
+        ty = 0;
+        tp = 0;
         if (t < st.glance_until) {
-            ty = 0;
-            tp = 0;
+            ty = 0.15;
+            tp = 0.2;
         }
     } else if (st.task.done_ms != 0) {
         ty = 0; // 終わったらこちらを向く
         tp = 0;
     } else if (st.stride > 0.3) {
         ty = 0;
-        tp = 0.06;
+        tp = -0.06;
     } else if (t < st.glance_until) {
         ty = st.glance[0];
         tp = st.glance[1];
@@ -808,8 +961,17 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         ty = l[0] - st.facing * 0.5; // 体が回った分は首が回らなくてよい
         tp = l[1];
     }
+    // しぐさの間は、しぐさの視線にまかせる
+    const gw = gestureWeight(t);
+    ty *= 1 - gw;
+    tp *= 1 - gw;
     approach(&st.yaw, std.math.clamp(ty, -0.65, 0.65), 3.5, dt);
     approach(&st.pitch, std.math.clamp(tp, -0.3, 0.4), 3.5, dt);
+
+    // ---- 姿勢: 基本(歩く・立つ)→ しぐさ → 秘書の作業 の順に混ぜる ----
+    var p = basePose(t);
+    if (st.gest != .none) p = mix(p, gesturePose(st.gest, p, t - st.gest_t), gw);
+    st.pose = mix(p, workPose(p, t), st.work);
 }
 
 // ---------------------------------------------------------------------------
@@ -885,7 +1047,8 @@ fn lookAngles(vp: Mat, model: Mat, pw: c_int, ph: c_int, p: [2]f32) [2]f32 {
     const hy = (0.5 - hp[1] / hp[3] * 0.5) * @as(f32, @floatFromInt(ph));
     const dx = (p[0] - hx) / @as(f32, @floatFromInt(pw));
     const dy = (p[1] - hy) / @as(f32, @floatFromInt(ph));
-    return .{ std.math.clamp(-dx * 1.4, -0.7, 0.7), std.math.clamp(dy * 0.9, -0.3, 0.35) };
+    // 頭の X 回りは + で上を向く(カーソルが下なら -)
+    return .{ std.math.clamp(-dx * 1.4, -0.7, 0.7), std.math.clamp(-dy * 0.9, -0.3, 0.35) };
 }
 
 /// モデルを (今の) フレームバッファ 0 に重ねて描く。キャラクターを囲む矩形だけの MSAA に描いてから重ねる
@@ -1100,6 +1263,7 @@ fn openDesk(app: *App) void {
     st.desk = s;
     st.desk_out = out;
     st.walking = false;
+    st.gest = .none;
     // 壁紙の上のキャラクターは描かない(同じ人が 2 人にならないように)
     if (out.wall) |wl| wl.characterChanged();
 }
@@ -1179,4 +1343,27 @@ fn panel(app: *App, s: *Surface, cv: *gfx.Canvas, cam: Cam, alpha: f32) void {
         cv.rect(x + 12 + (pw2 - 24) * p * 0.75, bar_y, (pw2 - 24) * 0.25, 2, 1, acc.alpha(0.9));
     } else cv.rect(x + 12, bar_y, pw2 - 24, 2, 1, acc.alpha(0.9));
     cv.restore();
+}
+
+fn startGesture(g: Gesture, t: f32) void {
+    st.gest = g;
+    st.gest_t = t;
+    st.gest_dur = switch (g) {
+        .none => 0,
+        .butterfly => 6.5,
+        .chest => 4.5,
+        .clasp => 7,
+        .reach => 4,
+        .sit => 11,
+    };
+}
+
+/// ame-ctl character gesture <butterfly|chest|clasp|reach|sit>: すぐにそのしぐさをする(試す・ほかの道具から使う)
+pub fn gesture(name: []const u8) bool {
+    const g = std.meta.stringToEnum(Gesture, name) orelse return false;
+    st.walking = false;
+    st.stride = 0;
+    startGesture(g, st.time);
+    for (if (st.app) |a| a.outputs.items else &.{}) |o| if (o.wall) |w| w.characterChanged();
+    return true;
 }
