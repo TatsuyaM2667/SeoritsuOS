@@ -133,6 +133,8 @@ pub const App = struct {
     lock_mgr: ?*c.struct_ext_session_lock_manager_v1 = null,
     cursor_mgr: ?*c.struct_wp_cursor_shape_manager_v1 = null,
     idle_mgr: ?*c.struct_zwp_idle_inhibit_manager_v1 = null,
+    /// 入力が続いているか(キャラクターが寄り添う・休憩をすすめるため)
+    idle_notifier: ?*c.struct_ext_idle_notifier_v1 = null,
     /// スクリーンショット(src/desktop/shot.zig): 画面の撮影とクリップボード
     shm: ?*c.struct_wl_shm = null,
     icc_mgr: ?*c.struct_ext_image_copy_capture_manager_v1 = null,
@@ -276,6 +278,7 @@ pub const App = struct {
             return error.MissingGlobals;
         }
         _ = c.wl_display_roundtrip(display); // 出力の情報(mode, scale, name)
+        @import("../desktop/character.zig").watchActivity(app);
 
         logRss("before-egl");
         app.gpu = try gfx.Gpu.init(display);
@@ -911,6 +914,8 @@ fn onGlobal(data: ?*anyopaque, reg: ?*c.struct_wl_registry, name: u32, interface
         app.lock_mgr = @ptrCast(bind(reg, name, &c.ext_session_lock_manager_v1_interface, ver, 1));
     } else if (iface(interface, &c.zwp_idle_inhibit_manager_v1_interface)) {
         app.idle_mgr = @ptrCast(bind(reg, name, &c.zwp_idle_inhibit_manager_v1_interface, ver, 1));
+    } else if (iface(interface, &c.ext_idle_notifier_v1_interface)) {
+        app.idle_notifier = @ptrCast(bind(reg, name, &c.ext_idle_notifier_v1_interface, ver, 1));
     } else if (iface(interface, &c.wp_cursor_shape_manager_v1_interface)) {
         app.cursor_mgr = @ptrCast(bind(reg, name, &c.wp_cursor_shape_manager_v1_interface, ver, 1));
     } else if (iface(interface, &c.wl_shm_interface)) {

@@ -87,6 +87,12 @@ _ame_secretary_begin() {
     local w=${${(z)1}[1]}
     case "${w:t}" in
         vi|vim|nvim|nano|emacs|less|more|man|ssh|mosh|htop|btop|top|seoritsu|kuraokami|tmux|screen|zellij|fzf|ranger|lf|yazi|watch|tail|journalctl|ame-ctl|python|python3|node|irb|ghci|sqlite3|psql) return ;;
+        # AI のエージェント: 開いている間は AI の作業(Claude Code はフックがあれば、考えている間だけ)
+        claude|codex|gemini|aider|opencode|goose|crush|amp|cursor-agent)
+            _ame_task_on=2
+            local n=${w:t}; [[ $n == claude ]] && n="Claude Code"
+            ame-ctl character ai begin "$n" >/dev/null 2>&1 &!
+            return ;;
     esac
     _ame_task_on=1
     ame-ctl character task begin "${1[1,80]}" >/dev/null 2>&1 &!
@@ -94,8 +100,12 @@ _ame_secretary_begin() {
 _ame_secretary_end() {
     local s=$?
     (( _ame_task_on )) || return
+    if (( _ame_task_on == 2 )); then
+        ame-ctl character ai end >/dev/null 2>&1 &!
+    else
+        ame-ctl character task end $s >/dev/null 2>&1 &!
+    fi
     _ame_task_on=0
-    ame-ctl character task end $s >/dev/null 2>&1 &!
 }
 if (( $+commands[ame-ctl] )); then
     add-zsh-hook preexec _ame_secretary_begin

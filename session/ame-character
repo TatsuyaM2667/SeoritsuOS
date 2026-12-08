@@ -7,6 +7,7 @@
 #   ame-character next                                     次のキャラクターへ
 #   ame-character remove <名前>                             外す(zip から入れたものは消す。フォルダは元のまま)
 #   ame-character off                                      出さない
+#   ame-character claude-hooks [install]                   Claude Code と連動するフックの設定を出す(install で ~/.claude/settings.json に足す)
 #
 # 置き場: ${XDG_DATA_HOME:-~/.local/share}/ame-shell/characters/<名前>
 #   zip はそこへ展開する(日本のモデルに多い Shift_JIS のファイル名も読む。bsdtar が無ければ unzip)。
@@ -135,6 +136,38 @@ off)
     rm -f "$STATE"
     echo "キャラクターを出さないようにしました"
     ;;
--h|--help|help) sed -n '2,14p' "$0" ;;
+claude-hooks)
+    # 考え始めた(プロンプトを送った)→ 作業・返事が終わった → 戻る・確認を求めている → こちらを見て知らせる
+    run() { printf 'ame-ctl character ai %s >/dev/null 2>&1 || true' "$1"; }
+    HOOKS=$(cat <<EOF
+{
+  "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "$(run think)" }] }],
+  "PreToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "$(run think)" }] }],
+  "Notification": [{ "hooks": [{ "type": "command", "command": "$(run ask)" }] }],
+  "Stop": [{ "hooks": [{ "type": "command", "command": "$(run done)" }] }],
+  "SessionEnd": [{ "hooks": [{ "type": "command", "command": "$(run end)" }] }]
+}
+EOF
+)
+    SETTINGS="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
+    if [ "${1:-}" != install ]; then
+        echo "# $SETTINGS の \"hooks\" に足してください(ame-character claude-hooks install で自動で足せます)"
+        printf '{ "hooks": %s }\n' "$HOOKS"
+        exit 0
+    fi
+    if [ ! -e "$SETTINGS" ]; then
+        mkdir -p "${SETTINGS%/*}" && printf '{ "hooks": %s }\n' "$HOOKS" > "$SETTINGS" || die "$SETTINGS に書けません"
+        echo "作りました: $SETTINGS"
+        exit 0
+    fi
+    grep -q 'ame-ctl character ai' "$SETTINGS" && { echo "もう入っています: $SETTINGS"; exit 0; }
+    command -v jq >/dev/null 2>&1 || die "jq が無いので足せません。ame-character claude-hooks の出力を $SETTINGS の \"hooks\" に手で足してください"
+    tmp="$SETTINGS.ame-tmp"
+    # 今あるフックは残し、同じ出来事のところに足す
+    jq --argjson h "$HOOKS" '.hooks = (reduce ($h | to_entries[]) as $e ((.hooks // {}); .[$e.key] = ((.[$e.key] // []) + $e.value)))' "$SETTINGS" > "$tmp" || { rm -f "$tmp"; die "$SETTINGS を読めません(JSON として正しいか確かめてください)"; }
+    cp "$SETTINGS" "$SETTINGS.bak-ame" && mv "$tmp" "$SETTINGS"
+    echo "足しました: $SETTINGS(元のものは $SETTINGS.bak-ame)"
+    ;;
+-h|--help|help) sed -n '2,15p' "$0" ;;
 *) die "不明な命令: $cmd(ame-character help)" ;;
 esac

@@ -438,14 +438,14 @@ fn handle(app: *App, line: []const u8, out: []u8) []const u8 {
         // 3D のキャラクター(PMX)を常駐させるワークスペース: character <モデルの .pmx> / off
         // (設定の character { model … } があればそちらが優先)
         const character = @import("../desktop/character.zig");
-        if (arg.len == 0) return "error: character <xxx.pmx> | off | task begin <何を> | task end <終了コード>";
+        if (arg.len == 0) return "error: character <xxx.pmx> | off | pick | task begin <何を> | task end <終了コード> | ai begin|think|ask|done|end | pomodoro start|stop";
         // 秘書: 長く走る仕事の始まりと終わり(ターミナルの zsh が送る。ほかの道具からも使える)
         if (eq(u8, arg, "pick")) {
             app.charpick.toggle();
             return "ok";
         }
         if (eq(u8, arg, "gesture")) {
-            return if (character.gesture(std.mem.trim(u8, rest[7..], " "))) "ok" else "error: character gesture butterfly|chest|clasp|reach|sit";
+            return if (character.gesture(std.mem.trim(u8, rest[7..], " "))) "ok" else "error: character gesture butterfly|chest|clasp|reach|sit|bow";
         }
         if (eq(u8, arg, "task")) {
             const sub = std.mem.trim(u8, rest[4..], " ");
@@ -455,6 +455,20 @@ fn handle(app: *App, line: []const u8, out: []u8) []const u8 {
                 const code = std.fmt.parseInt(i32, std.mem.trim(u8, sub[3..], " "), 10) catch 0;
                 character.taskEnd(app, code);
             } else return "error: character task begin <何を> | task end <終了コード>";
+            return "ok";
+        }
+        // AI(Claude Code など)の作業: ai begin [名前] | think | ask | done | end
+        if (eq(u8, arg, "ai")) {
+            const sub = std.mem.trim(u8, rest[2..], " ");
+            const sp = std.mem.indexOfScalar(u8, sub, ' ') orelse sub.len;
+            if (!app.cfg.char_ai) return "ok";
+            return if (character.aiEvent(app, sub[0..sp], std.mem.trim(u8, sub[sp..], " "))) "ok" else "error: character ai begin [名前] | think | ask | done | end";
+        }
+        // 一緒に作業(ポモドーロ): pomodoro start | stop | toggle
+        if (eq(u8, arg, "pomodoro")) {
+            const sub = std.mem.trim(u8, rest[8..], " ");
+            const on = if (eq(u8, sub, "start")) true else if (eq(u8, sub, "stop")) false else if (eq(u8, sub, "toggle") or sub.len == 0) !character.pomodoroOn() else return "error: character pomodoro start|stop|toggle";
+            character.pomodoro(app, on);
             return "ok";
         }
         if (eq(u8, arg, "off")) {

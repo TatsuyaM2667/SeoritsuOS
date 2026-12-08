@@ -18,6 +18,7 @@ const protocols = [_][]const u8{
     "protocol/cursor-shape-v1.xml",
     "protocol/tablet-unstable-v2.xml",
     "protocol/idle-inhibit-unstable-v1.xml",
+    "protocol/ext-idle-notify-v1.xml",
     "protocol/wlr-virtual-pointer-unstable-v1.xml",
     "protocol/virtual-keyboard-unstable-v1.xml",
     "protocol/river-window-management-v1.xml",

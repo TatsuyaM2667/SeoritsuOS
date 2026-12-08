@@ -83,7 +83,7 @@ pub const Wallpaper = struct {
         };
         const all = c.ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | c.ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
             c.ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | c.ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
-        self.surf = try Surface.createLayer(app, .{ .ctx = self, .draw = draw, .configured = configured }, .{
+        self.surf = try Surface.createLayer(app, .{ .ctx = self, .draw = draw, .configured = configured, .pointer = pointer }, .{
             .layer = c.ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND,
             .anchor = all,
             .exclusive = -1, // バーの排他領域を無視して全面を覆う
@@ -138,6 +138,12 @@ pub const Wallpaper = struct {
     }
 
     /// ワークスペースが変わった・モデルを選び直した: キャラクターを描き始める・やめる
+    /// 壁紙の上のキャラクターへのクリック・ホバー(会釈する・首をかしげる)
+    fn pointer(ctx: *anyopaque, _: *Surface, ev: surface.PointerEvent) void {
+        const self: *Wallpaper = @ptrCast(@alignCast(ctx));
+        character.pointerEvent(self.app, self.out, ev.kind, ev.x, ev.y);
+    }
+
     pub fn characterChanged(self: *Wallpaper) void {
         if (!self.charVisible()) character.release(self.out);
         self.updateTimer();

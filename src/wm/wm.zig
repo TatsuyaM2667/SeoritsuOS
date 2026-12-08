@@ -415,6 +415,15 @@ pub const Wm = struct {
         return s.focused;
     }
 
+    /// その出力の前面の窓の矩形(出力の中の論理座標)と app_id。別の出力の窓・全画面のときは null
+    pub fn focusedRectOn(self: *Wm, ao: *const appmod.Output) ?struct { rect: [4]f32, app_id: []const u8 } {
+        const w = self.focusedWindow() orelse return null;
+        if (w.fullscreen or w.tw <= 0) return null;
+        const o = w.out orelse return null;
+        if (o.ame != ao) return null;
+        return .{ .rect = .{ w.tx - @as(f32, @floatFromInt(o.x)), w.ty - @as(f32, @floatFromInt(o.y)), w.tw, w.th }, .app_id = w.app_id[0..w.app_id_len] };
+    }
+
     // ---------------------------------------------------------------------
     // manage sequence
     // ---------------------------------------------------------------------
@@ -556,11 +565,13 @@ pub const Wm = struct {
                         c.river_seat_v1_focus_window(ss.obj, f.obj);
                         ss.sent_focus = f;
                         ss.sent_clear = false;
+                        @import("../desktop/character.zig").focusChanged(self.app);
                     }
                 } else if (!ss.sent_clear) {
                     c.river_seat_v1_clear_focus(ss.obj);
                     ss.sent_clear = true;
                     ss.sent_focus = null;
+                    @import("../desktop/character.zig").focusChanged(self.app);
                 }
             }
             ss.force_focus = false;

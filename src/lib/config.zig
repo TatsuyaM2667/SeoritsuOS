@@ -173,6 +173,16 @@ pub const Config = struct {
     char_walk: bool = true,
     /// カーソルの方を見る
     char_look: bool = true,
+    /// 伴侶(光る小さな蝶)・足元の水紋・前面の窓に寄り添う・ねぎらいや休憩の一言・クリックやホバーへの反応・AI(Claude Code など)と連動
+    char_companion: bool = true,
+    char_ripple: bool = true,
+    char_follow: bool = true,
+    char_chatter: bool = true,
+    char_interact: bool = true,
+    char_ai: bool = true,
+    /// 一緒に作業(ポモドーロ)の作業・休憩の分
+    char_pomo_work: u16 = 25,
+    char_pomo_rest: u16 = 5,
 };
 
 /// 固定長文字列(設定は再読込で丸ごと差し替えるので、ヒープを使わない方が扱いやすい)。
@@ -537,6 +547,27 @@ fn apply(cfg: *Config, sec: []const u8, key: []const u8, val: []const u8, diag: 
             cfg.char_look = boolean(val) orelse true;
         } else if (eq(u8, key, "walk")) {
             cfg.char_walk = boolean(val) orelse true;
+        } else if (eq(u8, key, "companion")) {
+            cfg.char_companion = boolean(val) orelse true;
+        } else if (eq(u8, key, "ripple")) {
+            cfg.char_ripple = boolean(val) orelse true;
+        } else if (eq(u8, key, "follow")) {
+            cfg.char_follow = boolean(val) orelse true;
+        } else if (eq(u8, key, "chatter")) {
+            cfg.char_chatter = boolean(val) orelse true;
+        } else if (eq(u8, key, "interact")) {
+            cfg.char_interact = boolean(val) orelse true;
+        } else if (eq(u8, key, "ai")) {
+            cfg.char_ai = boolean(val) orelse true;
+        } else if (eq(u8, key, "pomodoro")) {
+            // pomodoro 25/5(作業の分/休憩の分)
+            var it = std.mem.tokenizeAny(u8, val, "/ ");
+            const w = num(it.next() orelse "") orelse 0;
+            const r = num(it.next() orelse "5") orelse 0;
+            if (w >= 1 and w <= 180 and r >= 1 and r <= 60) {
+                cfg.char_pomo_work = @intFromFloat(w);
+                cfg.char_pomo_rest = @intFromFloat(r);
+            } else ok = false;
         } else ok = false;
     } else if (eq(u8, sec, "lock")) {
         if (eq(u8, key, "enabled")) cfg.lock_enabled = boolean(val) orelse true else ok = false;
@@ -590,4 +621,14 @@ test "ガラスの質感" {
     try std.testing.expectEqual(@as(f32, 1), parse("theme {\n  glass frosted\n}\n", .{}, &d).glass_frost);
     try std.testing.expectEqual(@as(f32, 0.5), parse("theme {\n  glass 0.5\n}\n", .{}, &d).glass_frost);
     try std.testing.expectEqual(@as(f32, 0), parse("theme {\n  glass bogus\n}\n", .{}, &d).glass_frost);
+}
+
+test "キャラクターの機能の切り替えとポモドーロ" {
+    var d = Diag{};
+    const cfg = parse("character {\n  companion off\n  ripple off\n  follow off\n  pomodoro 50/10\n}\n", .{}, &d);
+    try std.testing.expect(!cfg.char_companion and !cfg.char_ripple and !cfg.char_follow and cfg.char_ai);
+    try std.testing.expectEqual(@as(u16, 50), cfg.char_pomo_work);
+    try std.testing.expectEqual(@as(u16, 10), cfg.char_pomo_rest);
+    try std.testing.expectEqual(@as(usize, 0), d.len);
+    try std.testing.expectEqual(@as(u16, 25), parse("character {\n  pomodoro 0/5\n}\n", .{}, &d).char_pomo_work);
 }
