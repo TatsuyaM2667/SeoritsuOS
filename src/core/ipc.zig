@@ -445,7 +445,7 @@ fn handle(app: *App, line: []const u8, out: []u8) []const u8 {
             return "ok";
         }
         if (eq(u8, arg, "gesture")) {
-            return if (character.gesture(std.mem.trim(u8, rest[7..], " "))) "ok" else "error: character gesture butterfly|chest|clasp|reach|sit|bow|gaze|cheek|float|peek|feel";
+            return if (character.gesture(std.mem.trim(u8, rest[7..], " "))) "ok" else "error: character gesture butterfly|chest|clasp|reach|sit|bow|gaze|cheek|float|peek|feel|strike";
         }
         if (eq(u8, arg, "task")) {
             const sub = std.mem.trim(u8, rest[4..], " ");

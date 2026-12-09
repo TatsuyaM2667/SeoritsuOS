@@ -649,8 +649,8 @@ pub const Launcher = struct {
                         _ = self.app.lock.lock();
                         sys.power(.suspend_);
                     },
-                    .reboot => sys.power(.reboot),
-                    .poweroff => sys.power(.poweroff),
+                    .reboot => if (!@import("character.zig").farewell(self.app, .reboot)) sys.power(.reboot), // キャラクターが攻撃のしぐさを見せてから
+                    .poweroff => if (!@import("character.zig").farewell(self.app, .poweroff)) sys.power(.poweroff),
                     // 端末で ame-update を実行(root のパスワードを聞かれることがあるので端末の中で)
                     .update => sys.spawnDetached("ame-terminal --title ame-update -e sh -c 'ame-update; echo; printf \"Enter で閉じます \"; read x'"),
                     .wallpaper, .character, .pomodoro, .clipboard => {},

@@ -414,7 +414,10 @@ pub const Notifs = struct {
         var n = Notif{ .id = 0, .urgency = urgency, .has_default_action = has_default };
         copyTo(&n.entry, &n.entry_len, ex.entry);
         // 緊急の通知(電池切れ間近など)は枠の縁を赤く光らせる
-        if (urgency == 2) theme.flashError(self.app);
+        if (urgency == 2) {
+            theme.flashError(self.app);
+            @import("character.zig").accident(self.app); // キャラクターが攻撃して打ち払う
+        }
         copyTo(&n.app_name, &n.app_len, app_name);
         copyTo(&n.summary, &n.sum_len, summary);
         copyTo(&n.body, &n.body_len, body);
