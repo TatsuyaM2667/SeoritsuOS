@@ -390,6 +390,29 @@ pub const Launcher = struct {
         }
     }
 
+    /// ダンスを追加: VMD をファイル選択の画面から選び、同じフォルダの曲といっしょに ~/.local/share/ame-shell/dances/<フォルダ名> へ写して踊る
+    fn addDance(app: *App) void {
+        @import("portal.zig").openFile(app, "ダンスを追加(VMD)", "モーション(VMD)", &.{ "*.vmd", "*.VMD" }, "Downloads", struct {
+            fn done(a: *App, path: []const u8) void {
+                _ = a;
+                const dir = std.fs.path.dirname(path) orelse return;
+                // 名前はフォルダの名前(ダウンロードのフォルダに直に置いたものは VMD の名前)
+                const base = std.fs.path.basename(dir);
+                const name = if (std.mem.eql(u8, base, "Downloads")) std.fs.path.stem(path) else base;
+                var vb: [1024]u8 = undefined;
+                var ab: [1024]u8 = undefined;
+                const audio = if (character.danceFiles(dir, &vb, &ab)) |df| df.audio orelse "" else "";
+                var pb: [1024]u8 = undefined;
+                var nb: [256]u8 = undefined;
+                var qb: [1024]u8 = undefined;
+                const p = std.fmt.bufPrintZ(&pb, "{s}", .{path}) catch return;
+                const n = std.fmt.bufPrintZ(&nb, "{s}", .{name}) catch return;
+                const q = std.fmt.bufPrintZ(&qb, "{s}", .{audio}) catch return;
+                sys.spawnDetachedArgs("d=\"$HOME/.local/share/ame-shell/dances/$2\"; mkdir -p \"$d\" && cp \"$1\" \"$d/\" && { [ -z \"$3\" ] || cp \"$3\" \"$d/\"; } && ame-ctl character motion \"$d\" >/dev/null || ame-ctl notify \"ダンスを追加できませんでした\"", &.{ p.ptr, n.ptr, q.ptr });
+            }
+        }.done);
+    }
+
     fn isDanceQuery(q: []const u8) bool {
         if (q.len == 0 or q[0] != '>') return false;
         const rest = std.mem.trimLeft(u8, q[1..], " ");
@@ -425,6 +448,8 @@ pub const Launcher = struct {
             const sp = std.mem.indexOfScalar(u8, q, ' ');
             const filt = if (sp) |i| std.mem.trim(u8, q[i..], " ") else "";
             if (character.dancing()) self.results.append(.{ .kind = .dance, .idx = @intCast(self.dances.items.len), .score = 1000 }) catch {};
+            // 最後に「＋ ダンスを追加」(idx = len + 1)
+            self.results.append(.{ .kind = .dance, .idx = @intCast(self.dances.items.len + 1), .score = -1000 }) catch {};
             for (self.dances.items, 0..) |d, i| {
                 const sc = if (filt.len == 0) 0 else anim.fuzzy(filt, std.fs.path.basename(d));
                 if (sc >= 0) self.results.append(.{ .kind = .dance, .idx = @intCast(i), .score = sc }) catch {};
@@ -703,6 +728,11 @@ pub const Launcher = struct {
             },
             .clip => self.app.cliphist.copy(r.idx),
             .dance => {
+                if (r.idx > self.dances.items.len) {
+                    self.close();
+                    addDance(self.app);
+                    return;
+                }
                 if (r.idx >= self.dances.items.len) {
                     _ = character.motion(self.app, null);
                 } else if (character.motion(self.app, self.dances.items[r.idx])) |err| {
@@ -848,6 +878,14 @@ pub const Launcher = struct {
             },
             .wallpaper => {},
             .dance => {
+                const add = res.idx > self.dances.items.len;
+                if (add) {
+                    cv.rect(ix, iy, 38, 38, 11, acc.alpha(0.25));
+                    _ = cv.text(ix + 19, iy + 27, 20, txt, "\u{F0415}", .{ .alignment = .center });
+                    _ = cv.text(ix + 54, ry + 26, 16, txt, "ダンスを追加", .{ .bold = true });
+                    _ = cv.text(ix + 54, ry + 46, 12.5, sub, "VMD を選ぶと、同じフォルダの曲といっしょに入れて踊る", .{ .max_w = w - 100 });
+                    return;
+                }
                 const stop = res.idx >= self.dances.items.len;
                 cv.rect(ix, iy, 38, 38, 11, acc.alpha(0.25));
                 _ = cv.text(ix + 19, iy + 27, 20, txt, if (stop) "\u{F04DB}" else "\u{F075A}", .{ .alignment = .center });
