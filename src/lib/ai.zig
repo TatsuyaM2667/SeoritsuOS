@@ -10,6 +10,9 @@
 // API キー: ~/.config/ame-shell/ai-keys(「<会社の id> <キー>」の行、0600)、無ければ環境変数(OPENAI_API_KEY など)。
 const std = @import("std");
 
+pub const configDir = @import("paths.zig").configDir;
+pub const stateDir = @import("paths.zig").stateDir;
+
 pub const Proto = enum { openai, anthropic };
 
 pub const Provider = struct {
@@ -60,9 +63,6 @@ pub fn providerIndex(id: []const u8) ?usize {
 // ---------------------------------------------------------------------------
 
 // 設定と状態の置き場所(paths.zig。ame-shell 全体で同じもの)
-pub const configDir = @import("paths.zig").configDir;
-pub const stateDir = @import("paths.zig").stateDir;
-
 pub fn readSmall(path: []const u8, buf: []u8) ?[]const u8 {
     const f = std.fs.cwd().openFile(path, .{}) catch return null;
     defer f.close();

@@ -4,11 +4,10 @@
 // ファイル: "AMEKR1" + 24 バイトの nonce + XChaCha20-Poly1305 で暗号化した JSON(+ 16 バイトの認証タグ)。
 // JSON: {"next_id":N,"items":[{"id","label","attrs":[[鍵,値],…],"secret"(base64),"content_type","created","modified"}]}
 const std = @import("std");
-
-const MAGIC = "AMEKR1";
 const Aead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
 pub const KEY_LEN = Aead.key_length;
 
+const MAGIC = "AMEKR1";
 pub const Attr = struct { key: []const u8, value: []const u8 };
 
 pub const Item = struct {

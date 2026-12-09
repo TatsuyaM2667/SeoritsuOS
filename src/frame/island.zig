@@ -9,14 +9,15 @@
 // 待機中に描き続けない: まばたき・よそ見・表示を戻す時刻は timerfd で「次に変わる時刻」にだけ起きる。
 // 目はカーソル(WM のカーソル位置)を見る。しばらく動かさなければ、また自分できょろきょろする。
 const std = @import("std");
+
+const App = @import("../core/app.zig").App;
+const surface = @import("../core/surface.zig");
 const anim = @import("../gfx/anim.zig");
 const Spring = anim.Spring;
 const Color = anim.Color;
 const gfx = @import("../gfx/gfx.zig");
 const theme = @import("../gfx/theme.zig");
-const surface = @import("../core/surface.zig");
 const loop = @import("../platform/loop.zig");
-const App = @import("../core/app.zig").App;
 const Frame = @import("frame.zig").Frame;
 
 const PEEK_MS = 4000;

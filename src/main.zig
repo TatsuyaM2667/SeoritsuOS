@@ -1,5 +1,6 @@
 // ame-shell エントリポイント。
 const std = @import("std");
+
 const c = @import("c.zig");
 const App = @import("core/app.zig").App;
 
