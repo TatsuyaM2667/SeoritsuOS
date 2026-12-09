@@ -449,6 +449,9 @@ const State = struct {
     // 失敗したとき少し俯く・遅れて出す通知
     slump_until_ms: u64 = 0,
     notify_at_ms: u64 = 0,
+    /// 電源を切る・再起動する時刻(攻撃のしぐさを見せてから)
+    power_at_ms: u64 = 0,
+    power_action: @import("../platform/sys.zig").PowerAction = .poweroff,
     notify_sum: [96]u8 = undefined,
     notify_sum_len: usize = 0,
     notify_body: [256]u8 = undefined,
@@ -922,7 +925,7 @@ fn mix(a: Pose, b: Pose, t: f32) Pose {
 }
 
 /// しぐさ(参考: 待機のモーション。蝶を指先にとまらせて見る・胸に手・後ろ手・手を高く上げる・椅子に腰かける)
-const Gesture = enum { none, butterfly, chest, clasp, reach, sit, bow, gaze, cheek, float, peek, feel };
+const Gesture = enum { none, butterfly, chest, clasp, reach, sit, bow, gaze, cheek, float, peek, feel, strike };
 
 fn ease(x: f32) f32 {
     const t = std.math.clamp(x, 0, 1);
@@ -979,6 +982,24 @@ fn gesturePose(g: Gesture, base: Pose, d: f32) Pose {
                 .head = .{ -0.35, 0, 0.12 },
             };
             p = mix(p, lie, r);
+        },
+        .strike => {
+            // 攻撃: 振りかぶって一歩踏み込み、右手を前へ突き出す(伴侶の蝶がその先へ飛んで弾ける)。少し残心して戻る
+            const wind = @sin(std.math.clamp(d / 0.7, 0, 1) * std.math.pi); // 振りかぶる
+            const hit = ease((d - 0.45) / 0.25) * (1 - ease((d - 1.9) / 0.8)); // 突き出して、残して、戻す
+            const recoil = @sin(std.math.clamp((d - 0.7) / 0.5, 0, 1) * std.math.pi) * hit;
+            p.upper[1] += 0.3 * wind - 0.28 * hit;
+            p.upper[0] -= 0.08 * hit - 0.04 * recoil;
+            p.arm[R] = mixArr(p.arm[R], [3]f32{ 0.3, 0.7, 0.55 }, wind * (1 - hit));
+            p.arm[R] = mixArr(p.arm[R], STRIKE_ARM, hit);
+            p.elbow[R] = mixArr(p.elbow[R], [2]f32{ 0.15, 0 }, hit);
+            p.wrist[R] = mixArr(p.wrist[R], [2]f32{ 0, -0.7 }, hit); // 手のひらを前へ
+            p.arm[L] = mixArr(p.arm[L], [3]f32{ -0.35, 0, 0.75 }, hit); // 左手は後ろへ流す
+            p.leg[R][0] += 0.3 * hit;
+            p.leg[L][0] -= 0.15 * hit;
+            p.knee[R] += 0.15 * hit;
+            p.hip[1] -= 0.01 * hit;
+            p.head = .{ -0.05 * hit, -0.1 * hit, 0 };
         },
         .feel => {
             // 参考: 星の海を前に、右手をそっと胸に当てて目を閉じ、やがて両手を前へ差し伸べて、ひらいた手で何かを感じ取る
@@ -1095,6 +1116,9 @@ fn gesturePose(g: Gesture, base: Pose, d: f32) Pose {
 }
 
 /// 浮いてもたれている強さ(回り終える頃から。終わりの 2 秒で降りる)
+const STRIKE_DUR: f32 = 3.0;
+const STRIKE_ARM = [3]f32{ 1.45, -0.1, 0.75 };
+
 const FEEL_DUR: f32 = 10;
 const FEEL_ARM = [3]f32{ 1.35, 0, 1.0 };
 const FEEL_ELBOW = [2]f32{ 0.3, 0.2 };
@@ -1498,6 +1522,8 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         if (st.gest == .gaze and t - st.gest_t < st.gest_dur - 1.2) face = st.gaze_dir * 2.3;
         if (piano_on or playing) face = st.piano_dir * 1.75;
         if (st.gest == .peek) face = 0; // 覗き込むときは、まっすぐこちらへ
+        // 攻撃は画面の真ん中(通知・エラーの出る側)へ体を向けて、そちらへ打つ(こちらへ向けて打たないように)
+        if (st.gest == .strike) face = if (st.walk_x < (xmin + xmax) / 2 - H * 0.03) -1.2 else 1.2;
         const before = st.facing;
         approach(&st.facing, face, if (tr().glide) 1.4 else 2.5, dt);
         if (!tr().glide) st.phase += @abs(st.facing - before) * 2.0;
@@ -1529,16 +1555,28 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         st.gest = .none;
         st.gest_at = t + (tr().gest_gap[0] + r.float(f32) * tr().gest_gap[1]) * slow;
     }
-    // 戻ってきたユーザーを覗き込む(歩いていたら止まって)
-    if (st.peek_pending and !desk and !want_piano and !playing) {
-        st.walking = false;
-        if (st.stride < 0.05 and st.glide < 0.05 and (st.gest == .none or st.gest == .peek)) {
+    // 覗き込む(しぐさで選ばれた・戻ってきたユーザーを迎える・ame-ctl から): 画面の真ん中へ歩いてから
+    if (st.peek_pending and !desk and !want_piano and !playing and (st.gest == .none or st.gest == .peek)) {
+        const mid = (xmin + xmax) / 2;
+        if (st.gest == .peek) {
             st.peek_pending = false;
-            if (st.gest == .none) startGesture(.peek, t);
+        } else if (@abs(st.walk_x - mid) > H * 0.03) {
+            if (!st.walking or st.target_x != mid) {
+                st.target_x = mid;
+                st.walking = true;
+                st.walk_from = st.walk_x;
+                st.walk_t0 = t;
+                st.walk_dur = @abs(mid - st.walk_x) / (H * 0.13 * tr().walk * speed_k) * 1.57;
+            }
+        } else if (st.stride < 0.05 and st.glide < 0.05) {
+            st.walking = false;
+            st.peek_pending = false;
+            startGesture(.peek, t);
         }
     }
     if (st.gest == .none and !desk and !want_piano and !playing and !st.walking and st.stride < 0.05 and st.glide < 0.05 and t > st.gest_at) {
-        startGesture(pickGesture(r.float(f32)), t);
+        const g = pickGesture(r.float(f32));
+        if (g == .peek) st.peek_pending = true else startGesture(g, t); // 覗き込むのは、真ん中へ歩いてから
     }
     if (st.gest != .none) st.idle_until = @max(st.idle_until, st.gest_t + st.gest_dur + 1.5);
 
@@ -1690,7 +1728,7 @@ fn peekZoom(cam: *Cam) void {
     var m = ident();
     m[0] = z;
     m[5] = z;
-    m[12] = fx - z * fx;
+    m[12] = -fx * near - z * fx + fx; // 横は画面の真ん中へ(手前へ寄ると、遠近で真ん中から外へずれるので)
     m[13] = ty - z * fy;
     cam.vp = mul(m, cam.vp);
 }
@@ -2011,6 +2049,7 @@ fn reschedule(app: *App) void {
     if (app.cfg.char_chatter and st.act.active and st.act.session_ms != 0) Add.at(&next, st.act.session_ms + SESSION_REST_MS, now);
     if (st.closing_ms != 0) Add.at(&next, st.closing_ms + FADE_MS, now);
     Add.at(&next, st.notify_at_ms, now);
+    Add.at(&next, st.power_at_ms, now);
     const t = ensureTimer(app) orelse return;
     if (next == std.math.maxInt(u64)) t.disarm() else t.arm(@max(1, next - now), 0);
 }
@@ -2019,7 +2058,11 @@ fn onTimer(ctx: *anyopaque, _: c_int, _: u32) void {
     const app: *App = @ptrCast(@alignCast(ctx));
     if (st.timer) |t| t.ack();
     const now = loop.nowMs();
-    // 遅れて出す通知(失敗のとき: 少し俯いてから)
+    if (st.power_at_ms != 0 and now >= st.power_at_ms) {
+        st.power_at_ms = 0;
+        @import("../platform/sys.zig").power(st.power_action);
+    }
+    // 遅れて出す通知(失敗のとき: 攻撃して打ち払ってから)
     if (st.notify_at_ms != 0 and now >= st.notify_at_ms) {
         st.notify_at_ms = 0;
         app.notifs.post(who(), st.notify_sum[0..st.notify_sum_len], st.notify_body[0..st.notify_body_len], 0);
@@ -2090,6 +2133,29 @@ fn hasWord(s: []const u8, words: []const []const u8) bool {
 }
 
 /// ame-ctl character task end <終了コード>
+/// エラー・アクシデント(コマンドの失敗・緊急の通知): 攻撃して打ち払う
+pub fn accident(app: *App) void {
+    if (!hasModel(app) or st.loaded == null) return;
+    if (st.gest == .strike and st.time - st.gest_t < STRIKE_DUR - 0.5) return; // 続けて来たら、今の一撃で
+    st.walking = false;
+    startGesture(.strike, st.time);
+    for (app.outputs.items) |o| if (o.wall) |w| w.characterChanged();
+    if (st.desk) |s| s.schedule();
+}
+
+/// 電源を切る・再起動する前に、攻撃のしぐさを見せる。見せられないときは false(呼んだ側がすぐ実行する)
+pub fn farewell(app: *App, a: @import("../platform/sys.zig").PowerAction) bool {
+    if (!hasModel(app) or st.loaded == null or st.power_at_ms != 0) return false;
+    st.walking = false;
+    startGesture(.strike, st.time);
+    for (app.outputs.items) |o| if (o.wall) |w| w.characterChanged();
+    if (st.desk) |s| s.schedule();
+    st.power_action = a;
+    st.power_at_ms = loop.nowMs() + @as(u64, @intFromFloat(STRIKE_DUR * 1000 - 600));
+    reschedule(app);
+    return true;
+}
+
 pub fn taskEnd(app: *App, code: i32) void {
     if (!st.task.active) return;
     const now = loop.nowMs();
@@ -2118,11 +2184,11 @@ pub fn taskEnd(app: *App, code: i32) void {
     if (st.task.ok) {
         app.notifs.post(who(), summary, body, 0);
     } else {
-        // 失敗: 少し俯いてから知らせる
-        st.slump_until_ms = now + 1500;
+        // 失敗: 攻撃して打ち払ってから知らせる
+        accident(app);
         st.notify_sum_len = copyLabel(&st.notify_sum, summary);
         st.notify_body_len = copyLabel(&st.notify_body, body);
-        st.notify_at_ms = now + 1200;
+        st.notify_at_ms = now + 1500;
     }
     sync(app);
 }
@@ -2477,12 +2543,18 @@ fn startGesture(g: Gesture, t: f32) void {
         .float => 14,
         .peek => PEEK_DUR,
         .feel => FEEL_DUR,
+        .strike => STRIKE_DUR,
     };
 }
 
 /// ame-ctl character gesture <butterfly|chest|clasp|reach|sit>: すぐにそのしぐさをする(試す・ほかの道具から使う)
 pub fn gesture(name: []const u8) bool {
     const g = std.meta.stringToEnum(Gesture, name) orelse return false;
+    if (g == .peek) {
+        st.peek_pending = true; // 真ん中へ歩いてから
+        for (if (st.app) |a| a.outputs.items else &.{}) |o| if (o.wall) |w| w.characterChanged();
+        return true;
+    }
     st.walking = false;
     st.stride = 0;
     startGesture(g, st.time);
@@ -2987,6 +3059,14 @@ fn companionTarget(model: Mat, H: f32, t: f32) [3]f32 {
     const head = bonePos(st.bn.head) orelse [3]f32{ 0, st.lo[1] + H * 0.85, 0 };
     const hw = xform(model, head);
     const h = [3]f32{ hw[0], hw[1], hw[2] };
+    // 攻撃: 突き出した右手の先から、手前へまっすぐ飛んで弾ける
+    if (st.gest == .strike and t - st.gest_t > 0.45 and t - st.gest_t < 1.9) {
+        if (bonePos(st.bn.wrists[1])) |w| if (bonePos(st.bn.elbows[1])) |e| {
+            const far = ease((t - st.gest_t - 0.45) / 0.5);
+            const tip = xform(model, .{ w[0] + (w[0] - e[0]) * (0.6 + 3 * far), w[1] + (w[1] - e[1]) * (0.6 + 3 * far), w[2] + (w[2] - e[2]) * (0.6 + 3 * far) });
+            return .{ tip[0], tip[1], tip[2] };
+        };
+    }
     if (now < st.poke_until_ms) {
         // こちらへ飛んできて、つつく
         return .{ h[0] - H * 0.14, h[1] - H * 0.02, h[2] - H * (0.3 + 0.06 * @abs(@sin(t * 7))) };
@@ -3068,7 +3148,7 @@ fn buildFx(app: *App, key: *const anyopaque, model: Mat, eye: [3]f32) ?[2][3]f32
             st.buddy_ready = true;
             fx_key = key;
         }
-        const k: f32 = if (loop.nowMs() < st.poke_until_ms) 30 else 7;
+        const k: f32 = if (loop.nowMs() < st.poke_until_ms or st.gest == .strike) 30 else 7;
         const damp: f32 = 2 * @sqrt(k) * 0.8;
         for (0..3) |i| {
             st.buddy_v[i] += ((target[i] - st.buddy[i]) * k - st.buddy_v[i] * damp) * dt;

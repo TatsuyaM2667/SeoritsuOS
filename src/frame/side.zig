@@ -312,8 +312,8 @@ fn runSession(f: *Frame, a: SessionAction) void {
             _ = app.lock.lock();
             sys.power(.suspend_);
         },
-        .reboot => sys.power(.reboot),
-        .poweroff => sys.power(.poweroff),
+        .reboot => if (!@import("../desktop/character.zig").farewell(app, .reboot)) sys.power(.reboot), // キャラクターが攻撃のしぐさを見せてから
+        .poweroff => if (!@import("../desktop/character.zig").farewell(app, .poweroff)) sys.power(.poweroff),
     }
 }
 
