@@ -471,6 +471,9 @@ const State = struct {
     power_at_ms: u64 = 0,
     /// 操作する窓が、キャラクターから見て画面の右(1)か左(-1)か
     stage_side: f32 = 1,
+    /// 横の窓の場所(開いた時に 1 回決める。しぐさで体の枠が動いても窓は動かさない)
+    stage_rect: [4]f32 = .{ 0, 0, 0, 0 },
+    stage_t0: f32 = -1,
     power_action: @import("../platform/sys.zig").PowerAction = .poweroff,
     notify_sum: [96]u8 = undefined,
     notify_sum_len: usize = 0,
@@ -1907,7 +1910,7 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
 
     // ---- 移動 ----
     if (desk) st.walking = false;
-    if (!st.walking and can_walk and !desk and !want_piano and !playing and st.gest == .none and t > st.idle_until) {
+    if (!st.walking and can_walk and !desk and !want_piano and !playing and st.gest == .none and t > st.idle_until and !stage.active(t)) { // 横の窓を開いている間は、その場にいる
         // 画面の横幅の 2 割以上離れた所へ
         var tx = xmin + r.float(f32) * (xmax - xmin);
         if (@abs(tx - st.walk_x) < (xmax - xmin) * 0.2) tx = if (st.walk_x > (xmin + xmax) / 2) xmin + (xmax - xmin) * 0.15 else xmax - (xmax - xmin) * 0.15;
@@ -1990,7 +1993,7 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
     approach(&st.tilt, st.tilt_to, 2, dt);
 
     // 窓が閉じたら、操作の手を下ろして終える
-    if (st.gest == .operate and !stage.active(t)) st.gest_dur = @min(st.gest_dur, t - st.gest_t + 0.6);
+    if (st.gest == .operate and !stage.busy(t)) st.gest_dur = @min(st.gest_dur, t - st.gest_t + 0.6);
     // 待機のしぐさ: 止まっている間に、ランダムな間で 1 つ(終わってから少しして、また動き出す)
     if (st.gest != .none and t - st.gest_t > st.gest_dur) {
         // 回ったぶんを -π … π に戻す(正面へ向き直るとき、何回転も巻き戻さないように)
@@ -2388,14 +2391,17 @@ pub fn draw(app: *App, out: *Output, pw: c_int, ph: c_int, ptr: ?[2]f32, cv: ?*g
         const cx = st.hit[0] + st.hit[2] / 2;
         const bh = st.hit[3];
         st.stage_side = if (cx < W / 2) 1 else -1;
-        const ww = std.math.clamp(W * 0.28, 300, 520);
-        const wh = std.math.clamp(bh * 0.5, 220, ww * 0.75);
-        const wx = std.math.clamp(if (st.stage_side > 0) cx + bh * 0.16 else cx - bh * 0.16 - ww, 8, W - ww - 8);
-        const wy = std.math.clamp(st.hit[1] + bh * 0.12, 8, Hs - wh - 8);
+        if (st.stage_t0 != stage.openedAt()) {
+            st.stage_t0 = stage.openedAt();
+            const ww = std.math.clamp(W * 0.28, 300, 520);
+            const wh = std.math.clamp(bh * 0.5, 220, ww * 0.75);
+            st.stage_rect = .{ std.math.clamp(if (st.stage_side > 0) cx + bh * 0.16 else cx - bh * 0.16 - ww, 8, W - ww - 8), std.math.clamp(st.hit[1] + bh * 0.12, 8, Hs - wh - 8), ww, wh };
+        }
+        const rc = st.stage_rect;
         const tip = handTip(model, 1, st.hi[1] - st.lo[1]);
         const q = xform(cam.vp, tip);
         const hand: ?[2]f32 = if (q[3] > 0.001) .{ (q[0] / q[3] * 0.5 + 0.5) * W, (0.5 - q[1] / q[3] * 0.5) * Hs } else null;
-        stage.draw(app, canvas, wx, wy, ww, wh, hand, st.time);
+        stage.draw(app, canvas, rc[0], rc[1], rc[2], rc[3], hand, st.time);
     };
     // 踊っている間は、足元に「止める」ボタン(押すと曲ごと止まる。pointerEvent)
     st.stop_btn = .{ 0, 0, 0, 0 };
@@ -2458,7 +2464,7 @@ fn isBig(m: FrontMode) bool {
 fn isCodingApp(app_id: []const u8) bool {
     var lb: [96]u8 = undefined;
     const id = std.ascii.lowerString(lb[0..@min(app_id.len, lb.len)], app_id[0..@min(app_id.len, lb.len)]);
-    for ([_][]const u8{ "term", "kitty", "foot", "alacritty", "ghostty", "wezterm", "zed", "code", "codium", "emacs", "neovide", "jetbrains", "sublime", "kate", "lapce", "helix" }) |k| {
+    for ([_][]const u8{ "term", "kuraokami", "kitty", "foot", "alacritty", "ghostty", "wezterm", "zed", "code", "codium", "emacs", "neovide", "jetbrains", "sublime", "kate", "lapce", "helix" }) |k| {
         if (std.mem.indexOf(u8, id, k) != null) return true;
     }
     return false;
@@ -2484,7 +2490,7 @@ fn followWanted(now: u64) bool {
 fn wantFront(app: *App) ?FrontMode {
     if (!hasModel(app)) return null;
     const now = loop.nowMs();
-    if (st.task.active and now -| st.task.start_ms >= SHOW_AFTER_MS and !stage.active(st.time)) return .task; // 横の窓で操作している間は、手前に出ない
+    if (st.task.active and now -| st.task.start_ms >= SHOW_AFTER_MS and !stage.busy(st.time)) return .task; // 横の窓で操作している間は、手前に出ない
     if (st.task.done_ms != 0 and now -| st.task.done_ms < STAY_AFTER_MS) return .task;
     if (app.cfg.char_ai) {
         if (st.ai.state == .think and now -| st.ai.since_ms >= SHOW_AFTER_MS) return .ai;
@@ -2799,6 +2805,11 @@ fn onResumed(data: ?*anyopaque, _: ?*c.struct_ext_idle_notification_v1) callconv
 
 /// 前面の窓が変わった(WM から)・入力が戻った: 端末やエディタなら、寄り添うまでの時間を数え始める
 pub fn focusChanged(app: *App) void {
+    // 横の窓は、端末・エディタ以外の窓へ移ったら閉じる(他の作業を始めた)
+    if (stage.active(st.time)) if (app.wm) |w| if (focusedOut(app)) |o| if (w.focusedRectOn(o)) |fr| if (!isCodingApp(fr.app_id)) {
+        stage.close(st.time);
+        for (app.outputs.items) |op| if (op.wall) |wl| wl.characterChanged();
+    };
     if (!app.cfg.char_follow) return;
     const coding = focusedCoding(app) != null;
     if (coding and st.act.coding_ms == 0) st.act.coding_ms = loop.nowMs();
