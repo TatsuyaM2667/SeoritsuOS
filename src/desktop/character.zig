@@ -390,6 +390,8 @@ const State = struct {
     piano: f32 = 0,
     piano_dir: f32 = 1,
     gaze_dir: f32 = 1,
+    /// 浮くしぐさを始めたときの体の向き
+    float_from: f32 = 0,
     // ピアノの形(~/.local/share/ame-shell/props/piano.stl があれば。無ければ箱で組む): 読んだか・頂点の数・外枠・置き方
     stl_tried: bool = false,
     stl_vao: c.GLuint = 0,
@@ -802,6 +804,8 @@ const Pose = extern struct {
     ankle: [2]f32 = .{ 0, 0 },
     /// 腰(センター)のずれ。体の高さに対する割合
     hip: [3]f32 = .{ 0, 0, 0 },
+    /// 体ごとの回転(センター): 後ろへもたれる, ひねり, 横へ
+    body: [3]f32 = .{ 0, 0, 0 },
 };
 const POSE_N = @sizeOf(Pose) / 4;
 
@@ -814,7 +818,7 @@ fn mix(a: Pose, b: Pose, t: f32) Pose {
 }
 
 /// しぐさ(参考: 待機のモーション。蝶を指先にとまらせて見る・胸に手・後ろ手・手を高く上げる・椅子に腰かける)
-const Gesture = enum { none, butterfly, chest, clasp, reach, sit, bow, gaze, cheek };
+const Gesture = enum { none, butterfly, chest, clasp, reach, sit, bow, gaze, cheek, float };
 
 fn ease(x: f32) f32 {
     const t = std.math.clamp(x, 0, 1);
@@ -837,12 +841,40 @@ fn gesturePose(g: Gesture, base: Pose, d: f32) Pose {
     switch (g) {
         .none => {},
         .butterfly => {
-            // 右手を胸の前・あごの高さへ上げて、指先を見る(ときどき手首を返す)
-            p.arm[R] = .{ 0.85, 0.35, 1.0 };
-            p.elbow[R] = .{ 2.0, 0.25 };
-            p.wrist[R] = .{ -0.35 + @sin(d * 1.3) * 0.12, 0.2 };
-            p.head = .{ -0.22, 0.22, 0.1 };
-            p.upper = .{ -0.03, 0.06, 0 };
+            // 参考: キャラクター画面の待機。左手を、ひじを脇に寄せたまま前腕を立てて肩の横へ上げ、上へ向けた手のひらに蝶をとめて首をかしげて見つめる。
+            // 3 秒ほどで蝶が飛び立つと目で追い、その手をそっと胸に当てて、こちらを見る
+            const off = ease((d - 3.0) / 0.5); // 飛び立つ
+            const chest = ease((d - 3.4) / 0.8); // 手を胸へ
+            const up = [_]f32{ 0.3, 0, 1.25 };
+            const at = [_]f32{ 0.5, 0.1, 1.15 };
+            inline for (0..3) |k| p.arm[L][k] = up[k] + (at[k] - up[k]) * chest;
+            p.elbow[L] = .{ 2.0 - 0.25 * chest, 1.0 - 0.3 * chest };
+            p.wrist[L] = .{ (-0.4 + @sin(d * 1.3) * 0.06) * (1 - chest) + 0.15 * chest, 0.2 * (1 - chest) };
+            p.head = .{ -0.12 + 0.3 * off * (1 - chest) - 0.06 * chest, -0.25 * (1 - chest), -0.13 * (1 - chest) + 0.06 * chest };
+            p.upper = .{ -0.02, -0.05 * (1 - chest), 0 };
+        },
+        .float => {
+            // 参考: 待機のモーション。右回りに 3/4 回って横を向き(体の向きは behave が回す)、ふわりと浮いて後ろへもたれ、
+            // ひざを立てて両手を胸の前で組み、目を伏せて漂う
+            const turn = @sin(std.math.clamp(d / 1.9, 0, 1) * std.math.pi); // 回る間、腕が少し体から離れる
+            const r = floatRecline(d);
+            inline for (.{ L, R }) |k| {
+                p.arm[k][0] += 0.15 * turn;
+                p.arm[k][2] -= 0.3 * turn;
+            }
+            const lie = Pose{
+                .body = .{ 0.95, 0, 0 },
+                .hip = .{ 0, 0.1 + @sin(d * 1.1) * 0.008, 0 },
+                .upper = .{ -0.12, 0, 0 },
+                .leg = .{ .{ 1.35, 0.02 }, .{ 1.0, -0.02 } },
+                .knee = .{ 2.0, 1.25 },
+                .ankle = .{ -0.5, -0.4 },
+                .arm = .{ .{ 0.75, 0.6, 0.9 }, .{ 0.75, 0.6, 0.9 } },
+                .elbow = .{ .{ 2.25, 0.2 }, .{ 2.25, 0.2 } },
+                .wrist = .{ .{ -0.2, 0 }, .{ -0.2, 0 } },
+                .head = .{ -0.35, 0, 0.12 },
+            };
+            p = mix(p, lie, r);
         },
         .chest => {
             // 右手をそっと胸に当て、少しうつむく
@@ -917,6 +949,16 @@ fn gesturePose(g: Gesture, base: Pose, d: f32) Pose {
     return p;
 }
 
+/// 浮いてもたれている強さ(回り終える頃から。終わりの 2 秒で降りる)
+fn floatRecline(d: f32) f32 {
+    return ease((d - 1.5) / 1.3) * ease((st.gest_dur - d) / 2.2);
+}
+
+/// 浮くしぐさの体の向き: 右回りに 3/4 回る(-1.5π)
+fn floatSpin(d: f32) f32 {
+    return -1.5 * std.math.pi * ease((d - 0.1) / 1.8);
+}
+
 /// 振り返っている強さ(遠くを眺めるしぐさの後半)
 fn gazeBack(d: f32) f32 {
     return ease((d - 4.5) / 1.3) * ease((st.gest_dur - 1.4 - d) / 1.0);
@@ -934,8 +976,8 @@ fn pianoPose(base: Pose, t: f32) Pose {
         p.knee[k] = 1.45;
         p.ankle[k] = 0;
         const sweep = @sin(t * 0.55 + ph) * 0.1 + @sin(t * 1.7 + ph * 2) * 0.04;
-        p.arm[k] = .{ 0.5, 0.3 + sweep, 1.08 };
-        p.elbow[k] = .{ 0.95, -0.1 };
+        p.arm[k] = .{ 0.35, 0.3 + sweep, 0.98 }; // 鍵盤は胸に近い高さ: 前腕をほぼ水平に
+        p.elbow[k] = .{ 1.5, -0.1 };
         p.wrist[k] = .{ -0.12 + @abs(@sin(t * 7 + ph)) * 0.1, 0 };
     }
     p.ankle[1] = 0.12 * @max(0, @sin(t * 0.8)); // 右足でペダル
@@ -1014,6 +1056,7 @@ fn basePose(t: f32) Pose {
 fn localRot(i: usize, t: f32) Mat {
     const p = &st.pose;
     const b = st.bn;
+    if (b.center == i) return rot(p.body[0], p.body[1], p.body[2]);
     if (b.upper == i) return rot(p.upper[0], p.upper[1], p.upper[2]);
     if (b.lower == i) return rot(p.lower[0], p.lower[1], p.lower[2]);
     if (b.upper2 == i) return rot(@sin(t * std.math.tau / 4.2 - 0.6) * 0.012, 0, 0);
@@ -1139,11 +1182,13 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
     const want_piano = !desk and pianoWanted();
     if (want_piano) st.walking = false; // 浮いて滑る移動は数十秒かかるので、その場で止まる
     const piano_on = want_piano and st.gest == .none;
-    if (piano_on and st.piano < 0.01) st.piano_dir = if (st.walk_x < (xmin + xmax) / 2) -1 else 1;
+    // 本体は近い方の画面の端へ伸ばす(全体は映らなくてよい)
+    if (piano_on and st.piano < 0.01) st.piano_dir = if (st.walk_x < (xmin + xmax) / 2) 1 else -1;
     approach(&st.piano, if (piano_on) 1 else 0, 1.6, dt);
     const playing = st.piano > 0.05;
-    // 弾いている間はほとんど目を閉じ、ときどき開けて手元を見る
-    approach(&st.eyes, if (piano_on and @sin(t * 0.21) < 0.55) 0.85 * st.piano else 0, 3, dt);
+    // 弾いている間はほとんど目を閉じ(ときどき開けて手元を見る)、浮いてもたれている間は目を伏せる
+    const float_eyes = if (st.gest == .float) floatRecline(t - st.gest_t) * 0.7 else 0;
+    approach(&st.eyes, @max(float_eyes, if (piano_on and @sin(t * 0.21) < 0.55) 0.85 * st.piano else 0), 3, dt);
 
     // ---- 移動 ----
     if (desk) st.walking = false;
@@ -1204,6 +1249,8 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         approach(&st.facing, face, if (tr().glide) 1.4 else 2.5, dt);
         if (!tr().glide) st.phase += @abs(st.facing - before) * 2.0;
     }
+    // 浮くしぐさ: 体ごと右回りに回る
+    if (st.gest == .float) st.facing = st.float_from + floatSpin(t - st.gest_t);
 
     // ---- 立っているときのしぐさ(ランダムな間で)----
     if (t > st.shift_at) {
@@ -1224,6 +1271,8 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
 
     // 待機のしぐさ: 止まっている間に、ランダムな間で 1 つ(終わってから少しして、また動き出す)
     if (st.gest != .none and t - st.gest_t > st.gest_dur) {
+        // 回ったぶんを -π … π に戻す(正面へ向き直るとき、何回転も巻き戻さないように)
+        st.facing = std.math.atan2(@sin(st.facing), @cos(st.facing));
         st.gest = .none;
         st.gest_at = t + (tr().gest_gap[0] + r.float(f32) * tr().gest_gap[1]) * slow;
     }
@@ -1289,6 +1338,7 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
     // 微笑む: 振り返ったとき・会釈・つつかれたとき・作業がうまく終わったとき
     var smile: f32 = 0;
     if (st.gest == .gaze) smile = gazeBack(t - st.gest_t);
+    if (st.gest == .butterfly) smile = 0.4 * ease((t - st.gest_t - 3.4) / 0.8); // 手を胸に当ててこちらを見るとき
     if (st.gest == .bow or now < st.poke_until_ms) smile = 0.6;
     if (done_ms != 0 and now -| done_ms < 3000 and now >= st.slump_until_ms) smile = 0.5;
     approach(&st.smile, smile, 4, dt);
@@ -2127,9 +2177,10 @@ fn startGesture(g: Gesture, t: f32) void {
     st.gest = g;
     st.gest_t = t;
     if (g == .gaze) st.gaze_dir = if (st.rng.random().boolean()) 1 else -1;
+    if (g == .float) st.float_from = st.facing;
     st.gest_dur = switch (g) {
         .none => 0,
-        .butterfly => 6.5,
+        .butterfly => 7,
         .chest => 4.5,
         .clasp => 7,
         .reach => 4,
@@ -2137,6 +2188,7 @@ fn startGesture(g: Gesture, t: f32) void {
         .bow => 2.2,
         .gaze => 10,
         .cheek => 5.5,
+        .float => 14,
     };
 }
 
@@ -2163,9 +2215,9 @@ const Traits = struct {
     step: f32,
     /// 立ち止まる長さ(最短, ばらつき。秒)
     idle: [2]f32,
-    /// しぐさの間(最短, ばらつき。秒)と、しぐさの好み(butterfly, chest, clasp, reach, sit, gaze, cheek)
+    /// しぐさの間(最短, ばらつき。秒)と、しぐさの好み(butterfly, chest, clasp, reach, sit, gaze, cheek, float)
     gest_gap: [2]f32,
-    weights: [7]f32,
+    weights: [8]f32,
     /// 胸を張る(+)・猫背(-)、ふだんの顔の向き(+ で上)
     chest: f32,
     head: f32,
@@ -2179,15 +2231,15 @@ const Traits = struct {
 
 const traits = [_]Traits{
     // おっとり: ゆっくり歩き、長く立ち止まる。指先を見つめる・椅子に腰かけるのが好き。よく首をかしげる
-    .{ .walk = 0.72, .step = 0.27, .idle = .{ 7, 10 }, .gest_gap = .{ 6, 9 }, .weights = .{ 3, 2, 1, 0.4, 2.6, 1, 1.2 }, .chest = -0.025, .head = -0.05, .tilt = 0.6, .glance = 1.4, .bounce = 0.8 },
+    .{ .walk = 0.72, .step = 0.27, .idle = .{ 7, 10 }, .gest_gap = .{ 6, 9 }, .weights = .{ 3, 2, 1, 0.4, 2.6, 1, 1.2, 1 }, .chest = -0.025, .head = -0.05, .tilt = 0.6, .glance = 1.4, .bounce = 0.8 },
     // 元気: 速く大きな歩幅で、すぐ次へ。手を高く上げるのが好き。よく見回し、弾んで歩く
-    .{ .walk = 1.45, .step = 0.34, .idle = .{ 2, 4 }, .gest_gap = .{ 5, 7 }, .weights = .{ 1, 0.5, 0.6, 3, 1.4, 0.6, 0.4 }, .chest = 0.03, .head = 0.04, .tilt = 0.35, .glance = 0.55, .bounce = 1.6 },
+    .{ .walk = 1.45, .step = 0.34, .idle = .{ 2, 4 }, .gest_gap = .{ 5, 7 }, .weights = .{ 1, 0.5, 0.6, 3, 1.4, 0.6, 0.4, 0.8 }, .chest = 0.03, .head = 0.04, .tilt = 0.35, .glance = 0.55, .bounce = 1.6 },
     // クール: 胸を張ってまっすぐ。しぐさは少なく、両手を前で重ねるくらい。首はかしげない
-    .{ .walk = 1.0, .step = 0.32, .idle = .{ 5, 9 }, .gest_gap = .{ 15, 15 }, .weights = .{ 0.4, 1, 3, 0.4, 0.2, 1.5, 0.2 }, .chest = 0.05, .head = 0, .tilt = 0.08, .glance = 1.7, .bounce = 0.55 },
+    .{ .walk = 1.0, .step = 0.32, .idle = .{ 5, 9 }, .gest_gap = .{ 15, 15 }, .weights = .{ 0.4, 1, 3, 0.4, 0.2, 1.5, 0.2, 0.3 }, .chest = 0.05, .head = 0, .tilt = 0.08, .glance = 1.7, .bounce = 0.55 },
     // 上品: 小さな歩幅でしとやかに。両手を重ねる・指先を見つめる・胸に手
-    .{ .walk = 0.85, .step = 0.25, .idle = .{ 4, 8 }, .gest_gap = .{ 8, 11 }, .weights = .{ 2.5, 2, 2.5, 0.8, 0.8, 1, 1.4 }, .chest = 0.035, .head = -0.03, .tilt = 0.4, .glance = 1.0, .bounce = 0.7 },
+    .{ .walk = 0.85, .step = 0.25, .idle = .{ 4, 8 }, .gest_gap = .{ 8, 11 }, .weights = .{ 2.5, 2, 2.5, 0.8, 0.8, 1, 1.4, 0.6 }, .chest = 0.035, .head = -0.03, .tilt = 0.4, .glance = 1.0, .bounce = 0.7 },
     // 静か: 騒がない観察者。浮いて滑るように、潮の満ち引きのような加減速で動く。指先を見つめる・両手を重ねる。よくこちらを見ている
-    .{ .walk = 0.62, .step = 0.3, .idle = .{ 7, 9 }, .gest_gap = .{ 9, 10 }, .weights = .{ 3, 1.5, 2, 0.3, 1.2, 2.6, 1.8 }, .chest = 0.02, .head = -0.02, .tilt = 0.45, .glance = 1.3, .bounce = 0.5, .glide = true },
+    .{ .walk = 0.62, .step = 0.3, .idle = .{ 7, 9 }, .gest_gap = .{ 9, 10 }, .weights = .{ 3, 1.5, 2, 0.3, 1.2, 2.6, 1.8, 2.4 }, .chest = 0.02, .head = -0.02, .tilt = 0.45, .glance = 1.3, .bounce = 0.5, .glide = true },
 };
 
 fn tr() *const Traits {
@@ -2199,7 +2251,7 @@ fn pickGesture(x: f32) Gesture {
     var sum: f32 = 0;
     for (w) |v| sum += v;
     var acc: f32 = 0;
-    const all = [_]Gesture{ .butterfly, .chest, .clasp, .reach, .sit, .gaze, .cheek };
+    const all = [_]Gesture{ .butterfly, .chest, .clasp, .reach, .sit, .gaze, .cheek, .float };
     for (all, w) |g, v| {
         acc += v / sum;
         if (x < acc) return g;
@@ -2651,9 +2703,11 @@ fn companionTarget(model: Mat, H: f32, t: f32) [3]f32 {
         // こちらへ飛んできて、つつく
         return .{ h[0] - H * 0.14, h[1] - H * 0.02, h[2] - H * (0.3 + 0.06 * @abs(@sin(t * 7))) };
     }
-    if ((st.gest == .butterfly or st.gest == .reach) and gestureWeight(t) > 0.7) {
-        // 指先を見つめる・空へ手を伸ばす: 右手の指先にとまる(前腕の向きに手の長さだけ伸ばした所)
-        if (bonePos(st.bn.wrists[1])) |w| if (bonePos(st.bn.elbows[1])) |e| {
+    // 蝶を見つめるしぐさでは、飛び立つ(3 秒)まで
+    if ((st.gest == .butterfly or st.gest == .reach) and gestureWeight(t) > 0.7 and !(st.gest == .butterfly and t - st.gest_t > 3.0)) {
+        // 蝶を見つめる(左手)・空へ手を伸ばす(右手): その手の指先にとまる(前腕の向きに手の長さだけ伸ばした所)
+        const hand: usize = if (st.gest == .butterfly) 0 else 1;
+        if (bonePos(st.bn.wrists[hand])) |w| if (bonePos(st.bn.elbows[hand])) |e| {
             const tip = xform(model, .{ w[0] + (w[0] - e[0]) * 0.55, w[1] + (w[1] - e[1]) * 0.55 + H * 0.012, w[2] + (w[2] - e[2]) * 0.55 });
             return .{ tip[0], tip[1], tip[2] };
         };
