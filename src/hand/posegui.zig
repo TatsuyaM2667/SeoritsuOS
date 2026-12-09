@@ -9,20 +9,21 @@
 // 手でも操作できる(ハンド操作のカーソルでつまむとクリックになるため)。
 // 開く: ランチャーの「ハンドのポーズ」・手のメニューの「ポーズの設定」・ame-ctl hand poses
 const std = @import("std");
-const anim = @import("../gfx/anim.zig");
-const Spring = anim.Spring;
-const Color = anim.Color;
+
+const c = @import("../c.zig");
 const appmod = @import("../core/app.zig");
 const App = appmod.App;
 const Output = appmod.Output;
-const c = @import("../c.zig");
-const gfx = @import("../gfx/gfx.zig");
-const theme = @import("../gfx/theme.zig");
 const surface = @import("../core/surface.zig");
 const Surface = surface.Surface;
-const poses = @import("poses.zig");
-const custom = @import("custom.zig");
+const anim = @import("../gfx/anim.zig");
+const Spring = anim.Spring;
+const Color = anim.Color;
+const gfx = @import("../gfx/gfx.zig");
+const theme = @import("../gfx/theme.zig");
 const loop = @import("../platform/loop.zig");
+const custom = @import("custom.zig");
+const poses = @import("poses.zig");
 
 const white = Color.hex(0xffffff);
 const black = Color.hex(0x000000);

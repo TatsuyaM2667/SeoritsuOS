@@ -6,6 +6,7 @@
 // 選んだサーバの名前は $XDG_STATE_HOME/ame-shell/mcp に 1 行ずつ覚える(ame-shell の AI チャットの「MCP」)。
 // サーバを起動して話すのは ame-ai(src/cmd/ame-ai.zig)。Claude Code には設定ファイル(claudeConfig)で渡す。
 const std = @import("std");
+
 const ai = @import("ai.zig");
 
 pub const Kind = enum { stdio, http, sse };

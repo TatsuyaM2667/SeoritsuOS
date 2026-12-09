@@ -7,6 +7,7 @@
 // 日本語: 主フォント(既定 Noto Sans CJK JP)→ アイコン用 Nerd Font → それでも無い文字は
 // fontconfig にその文字を含むフォントを問い合わせ、動的にフォールバックチェーンへ追加する。
 const std = @import("std");
+
 const c = @import("../c.zig");
 
 pub const BASE_PX: f32 = 40; // SDF を生成する基準サイズ(大きいほど高品質だが生成が遅くアトラスを食う)
