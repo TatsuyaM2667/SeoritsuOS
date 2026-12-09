@@ -492,6 +492,9 @@ const State = struct {
     // クリック・ホバー: 壁紙の上の体の矩形(論理座標)とその出力
     hit: [4]f32 = .{ 0, 0, 0, 0 },
     hit_out: ?*const Output = null,
+    /// ダンス: 横に動いてよい幅(真ん中から)・止めるボタン(画面の座標)
+    dance_room: f32 = 0,
+    stop_btn: [4]f32 = .{ 0, 0, 0, 0 },
     hover_since_ms: u64 = 0,
     last_bow_ms: u64 = 0,
     last_hover_ms: u64 = 0,
@@ -1290,7 +1293,7 @@ fn basePose(t: f32) Pose {
 }
 
 fn localRot(i: usize, t: f32) Mat {
-    if (st.motion) |*mt| if (i < mt.rot.len) return mt.rot[i];
+    if (motionLive()) if (st.motion) |*mt| if (i < mt.rot.len) return mt.rot[i];
     const p = &st.pose;
     const b = st.bn;
     if (b.center == i) return rot(p.body[0], p.body[1], p.body[2]);
@@ -1350,6 +1353,9 @@ const Motion = struct {
     /// 曲を鳴らしているプレイヤー
     audio_pid: c_int = 0,
     audio_fd: c_int = -1,
+    /// ダンス: 真ん中へ歩いている間(まだ踊らない)と、そのあと鳴らす曲
+    wait: bool = false,
+    audio: ?[:0]const u8 = null,
 };
 
 /// ダンス: フォルダの中のモーション(VMD。camera の付くものは除いて、いちばん大きいもの)と曲(wav・flac・ogg・mp3 など)を
@@ -1361,22 +1367,33 @@ pub fn dance(app: *App, dir: []const u8) ?[]const u8 {
     if (motion(app, files.vmd)) |e| return e;
     const mt = &(st.motion orelse return null);
     mt.loop = false;
-    if (files.audio) |au| {
-        // pw-play は wav・flac・ogg(libsndfile)。mp3・m4a などは mpv で
-        var zb: [1025]u8 = undefined;
-        const z = std.fmt.bufPrintZ(&zb, "{s}", .{au}) catch return null;
-        const lower_mp = std.ascii.endsWithIgnoreCase(au, ".mp3") or std.ascii.endsWithIgnoreCase(au, ".m4a") or std.ascii.endsWithIgnoreCase(au, ".aac");
-        const argv: []const ?[*:0]const u8 = if (!lower_mp and sys.hasCommand("pw-play"))
-            &.{ "pw-play", z.ptr }
-        else if (sys.hasCommand("mpv"))
-            &.{ "mpv", "--no-config", "--no-video", "--really-quiet", z.ptr } // 設定を読まない(MPRIS のスクリプトで「再生中」にならないように)
-        else
-            &.{ "ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", z.ptr };
-        mt.audio_fd = sys.spawnReader(argv, &mt.audio_pid) orelse -1;
-    }
-    mt.t0 = st.time; // 曲を鳴らし始めたところから(読み込みの間は数えない)
+    mt.wait = true; // 真ん中へ歩いてから(behave)
+    if (files.audio) |au| mt.audio = mt.arena.allocator().dupeZ(u8, au) catch null;
     log.info("ダンス: {s}(曲: {s})", .{ std.fs.path.basename(dir), if (files.audio) |a| std.fs.path.basename(a) else "なし" });
     return null;
+}
+
+/// 真ん中に着いたところで、曲を鳴らして踊り始める
+fn startDance(mt: *Motion, t: f32, xmin: f32, xmax: f32, H: f32) void {
+    mt.wait = false;
+    mt.t0 = t;
+    // 画面の端まで(体の幅の分は残す)しか動かさない
+    st.dance_room = @max(0, @min(st.walk_x - xmin, xmax - st.walk_x) - H * 0.12);
+    const au = mt.audio orelse return;
+    // pw-play は wav・flac・ogg(libsndfile)。mp3・m4a などは mpv で
+    const mp = std.ascii.endsWithIgnoreCase(au, ".mp3") or std.ascii.endsWithIgnoreCase(au, ".m4a") or std.ascii.endsWithIgnoreCase(au, ".aac");
+    const argv: []const ?[*:0]const u8 = if (!mp and sys.hasCommand("pw-play"))
+        &.{ "pw-play", au.ptr }
+    else if (sys.hasCommand("mpv"))
+        &.{ "mpv", "--no-config", "--no-video", "--really-quiet", au.ptr } // 設定を読まない(MPRIS のスクリプトで「再生中」にならないように)
+    else
+        &.{ "ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", au.ptr };
+    mt.audio_fd = sys.spawnReader(argv, &mt.audio_pid) orelse -1;
+}
+
+/// モーションを体に当てているか(ダンスで真ん中へ歩いている間は、まだ当てない)
+fn motionLive() bool {
+    return if (st.motion) |mt| !mt.wait else false;
 }
 
 pub const DanceFiles = struct { vmd: []const u8, audio: ?[]const u8 };
@@ -1687,7 +1704,13 @@ fn animGlobal(m: *const pmx.Model, i: usize, t: f32) Mat {
 
 /// センターの骨を動かす量: 歩くと一歩ごとに上下し、体重を乗せる足の上へ腰が動く。立っていると呼吸。しぐさで浮く
 fn centerOff(i: usize, t: f32) [3]f32 {
-    if (st.motion) |*mt| return if (i < mt.pos.len) mt.pos[i] else .{ 0, 0, 0 };
+    if (motionLive()) if (st.motion) |*mt| {
+        if (i >= mt.pos.len) return .{ 0, 0, 0 };
+        // 画面の外へ出ないように、横は真ん中から画面の端まで・前後は控えめに
+        const p = mt.pos[i];
+        const Hm = st.hi[1] - st.lo[1];
+        return if (mt.loop) p else .{ std.math.clamp(p[0], -st.dance_room, st.dance_room), p[1], std.math.clamp(p[2], -Hm * 0.25, Hm * 0.25) };
+    };
     if (st.bn.center != i) return .{ 0, 0, 0 };
     const H = st.hi[1] - st.lo[1];
     return .{ st.pose.hip[0] * H, st.pose.hip[1] * H + @sin(t * std.math.tau / 4.2) * 0.03 * (1 - st.stride), st.pose.hip[2] * H };
@@ -1790,7 +1813,7 @@ fn invRigid(s: Mat, p: [3]f32) [3]f32 {
 }
 
 fn pose(m: *const pmx.Model, t: f32) void {
-    if (st.motion != null) sampleMotion(m, t) else resolveArms(m, t);
+    if (motionLive()) sampleMotion(m, t) else resolveArms(m, t);
     @memset(st.done, false);
     @memset(st.adone, false);
     for (m.bone_list, 0..) |b, i| {
@@ -1839,7 +1862,7 @@ fn seatedNow() bool {
 
 /// 1 コマ分の振る舞い。look: カーソルの方の角度(yaw, pitch)。xmin…xmax: 歩ける範囲。front: 手前に出ているときの役目
 fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk: bool, front: ?FrontMode) void {
-    if (st.motion != null) { // モーションを流している間は、歩かず・しぐさもせず、こちらを向いて
+    if (motionLive()) { // モーションを流している間は、歩かず・しぐさもせず、こちらを向いて
         st.last_dt = dt;
         st.walking = false;
         approach(&st.facing, 0, 1.4, dt);
@@ -1975,6 +1998,23 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         st.gest = .none;
         st.gest_at = t + (tr().gest_gap[0] + r.float(f32) * tr().gest_gap[1]) * slow;
     }
+    // ダンス: 画面の真ん中へ歩いて、正面を向いてから踊り始める(しぐさは始めない)
+    if (st.motion) |*mt| if (mt.wait) {
+        const mid = (xmin + xmax) / 2;
+        st.gest_at = t + 5;
+        if (desk or @abs(st.walk_x - mid) <= H * 0.03) {
+            if (desk or (st.stride < 0.05 and st.glide < 0.05 and st.gest == .none)) {
+                st.walking = false;
+                startDance(mt, t, xmin, xmax, H);
+            }
+        } else if (!st.walking or st.target_x != mid) {
+            st.target_x = mid;
+            st.walking = true;
+            st.walk_from = st.walk_x;
+            st.walk_t0 = t;
+            st.walk_dur = @abs(mid - st.walk_x) / (H * 0.13 * tr().walk * speed_k) * 1.57;
+        }
+    };
     // 覗き込む(しぐさで選ばれた・戻ってきたユーザーを迎える・ame-ctl から): 画面の真ん中へ歩いてから
     if (st.peek_pending and !desk and !want_piano and !playing and (st.gest == .none or st.gest == .peek)) {
         const mid = (xmin + xmax) / 2;
@@ -2356,6 +2396,20 @@ pub fn draw(app: *App, out: *Output, pw: c_int, ph: c_int, ptr: ?[2]f32, cv: ?*g
         const q = xform(cam.vp, tip);
         const hand: ?[2]f32 = if (q[3] > 0.001) .{ (q[0] / q[3] * 0.5 + 0.5) * W, (0.5 - q[1] / q[3] * 0.5) * Hs } else null;
         stage.draw(app, canvas, wx, wy, ww, wh, hand, st.time);
+    };
+    // 踊っている間は、足元に「止める」ボタン(押すと曲ごと止まる。pointerEvent)
+    st.stop_btn = .{ 0, 0, 0, 0 };
+    if (cv) |canvas| if (dancing()) {
+        const W = @as(f32, @floatFromInt(pw)) / sc;
+        const Hs = @as(f32, @floatFromInt(ph)) / sc;
+        const bw: f32 = 168;
+        const bh: f32 = 40;
+        const bx = std.math.clamp(st.hit[0] + st.hit[2] / 2 - bw / 2, 8, W - bw - 8);
+        const by = std.math.clamp(st.hit[1] + st.hit[3] + 14, 8, Hs - bh - 8);
+        st.stop_btn = .{ bx, by, bw, bh };
+        canvas.rect(bx, by, bw, bh, bh / 2, anim.Color.hex(0x10131c).alpha(0.82));
+        canvas.rectBorder(bx, by, bw, bh, bh / 2, .{ .a = 0 }, theme.accent(app).alpha(0.7), 1.5);
+        _ = canvas.text(bx + bw / 2, by + 26, 15, theme.text(app), "\u{F04DB}  踊るのをやめる", .{ .alignment = .center, .bold = true });
     };
     // キャラクターを選ぶ画面のサムネイル: 正面を向いて静かに立っているときに 1 回だけ
     if (!st.thumb_done and st.time > 3 and st.stride < 0.01 and st.gest == .none and @abs(st.facing) < 0.5 and st.work < 0.01 and st.piano < 0.01) captureThumb(out);
@@ -2955,6 +3009,14 @@ fn panel(app: *App, s: *Surface, cv: *gfx.Canvas, cam: Cam, alpha: f32, m: Front
 // ---- 壁紙の上の彼女へのクリック・ホバー(頻度は低めに) ----
 
 pub fn pointerEvent(app: *App, out: *const Output, kind: surface.PointerKind, x: f32, y: f32) void {
+    if (kind == .press and st.hit_out == out) {
+        const b = st.stop_btn;
+        if (b[2] > 0 and x >= b[0] and x <= b[0] + b[2] and y >= b[1] and y <= b[1] + b[3]) {
+            stopMotion();
+            for (app.outputs.items) |o| if (o.wall) |w| w.characterChanged();
+            return;
+        }
+    }
     if (!app.cfg.char_interact or st.hit_out != out or st.desk != null) return;
     const h = st.hit;
     const inside = kind != .leave and x >= h[0] and x <= h[0] + h[2] and y >= h[1] and y <= h[1] + h[3];
