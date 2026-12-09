@@ -30,6 +30,26 @@ pub const Bone = struct {
     pos: [3]f32,
     parent: i32,
     flags: u16,
+    /// 先端: 骨の番号(-1 なら tail_off の向きと長さ)
+    tail: i32 = -1,
+    tail_off: [3]f32 = .{ 0, 0, 0 },
+    /// 回転の付与(flags 0x0100): この骨の番号の回転を inherit_w 倍して受け継ぐ(-1 なら付与なし)
+    inherit: i32 = -1,
+    inherit_w: f32 = 0,
+};
+
+/// 剛体(物理)。mode: 0 = 骨に追従(当たり判定), 1 = 物理, 2 = 物理(骨の位置は合わせる)
+/// shape: 0 = 球(size[0] が半径), 1 = 箱(size が半分の幅), 2 = カプセル(size[0] が半径・size[1] が高さ、ローカル Y 向き)
+pub const Rigid = struct {
+    bone: i32,
+    group: u8,
+    /// 衝突するグループ(ビットが立っているグループと当たる)
+    mask: u16,
+    shape: u8,
+    size: [3]f32,
+    pos: [3]f32,
+    rot: [3]f32,
+    mode: u8,
 };
 
 pub const VertexOffset = struct { index: u32, d: [3]f32 };
@@ -55,6 +75,7 @@ pub const Model = struct {
     materials: []Material = &.{},
     bone_list: []Bone = &.{},
     morphs: []Morph = &.{},
+    rigids: []Rigid = &.{},
 
     pub fn deinit(self: *Model) void {
         self.arena.deinit();
@@ -262,10 +283,10 @@ pub fn parse(gpa: std.mem.Allocator, data: []const u8) Error!Model {
         bn.parent = try r.sidx(bsz);
         _ = try r.i32_(); // 変形の階層
         bn.flags = try r.u16_();
-        if (bn.flags & 0x0001 != 0) _ = try r.sidx(bsz) else try r.skip(12); // 先端
+        if (bn.flags & 0x0001 != 0) bn.tail = try r.sidx(bsz) else bn.tail_off = try r.vec(3); // 先端
         if (bn.flags & 0x0300 != 0) { // 回転・移動の付与
-            _ = try r.sidx(bsz);
-            _ = try r.f32_();
+            bn.inherit = try r.sidx(bsz);
+            bn.inherit_w = try r.f32_();
         }
         if (bn.flags & 0x0400 != 0) try r.skip(12); // 軸の固定
         if (bn.flags & 0x0800 != 0) try r.skip(24); // ローカルの軸
@@ -285,7 +306,9 @@ pub fn parse(gpa: std.mem.Allocator, data: []const u8) Error!Model {
     // ---- モーフ(頂点モーフだけ中身を持つ)----
     const nmo = r.count(4 * 2 + 2 + 4) catch 0;
     var morphs = std.ArrayList(Morph).init(a);
+    var morphs_ok = true; // 最後まで読めたら、続く剛体も読める
     for (0..nmo) |_| {
+        morphs_ok = false;
         const name = text(&r, a, utf16) catch break;
         _ = text(&r, a, utf16) catch break;
         _ = r.u8_() catch break; // 操作パネル
@@ -310,9 +333,42 @@ pub fn parse(gpa: std.mem.Allocator, data: []const u8) Error!Model {
             }
         } else r.skip(n * size) catch break;
         try morphs.append(.{ .name = name, .kind = kind, .offsets = offs });
+        morphs_ok = true;
     }
     m.morphs = try morphs.toOwnedSlice();
+    if (morphs_ok) m.rigids = rigids(&r, a, utf16, bsz, mpsz) catch &.{}; // 無い・壊れていても、ほかは使う
     return m;
+}
+
+/// 表示枠を読み飛ばし、剛体を読む
+fn rigids(r: *Reader, a: std.mem.Allocator, utf16: bool, bsz: u8, mpsz: u8) Error![]Rigid {
+    const nf = try r.count(4 * 2 + 1 + 4);
+    for (0..nf) |_| {
+        _ = try text(r, a, utf16);
+        _ = try text(r, a, utf16);
+        _ = try r.u8_();
+        const ne = try r.count(2);
+        for (0..ne) |_| {
+            const kind = try r.u8_();
+            _ = try r.sidx(if (kind == 0) bsz else mpsz);
+        }
+    }
+    const nr = try r.count(4 * 2 + 1 + 1 + 2 + 1 + 12 * 3 + 4 * 5 + 1);
+    const out = try a.alloc(Rigid, nr);
+    for (out) |*rb| {
+        _ = try text(r, a, utf16);
+        _ = try text(r, a, utf16);
+        rb.bone = try r.sidx(bsz);
+        rb.group = try r.u8_();
+        rb.mask = try r.u16_();
+        rb.shape = try r.u8_();
+        rb.size = try r.vec(3);
+        rb.pos = try r.vec(3);
+        rb.rot = try r.vec(3);
+        try r.skip(4 * 5); // 質量・移動減衰・回転減衰・反発・摩擦
+        rb.mode = try r.u8_();
+    }
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -389,6 +445,21 @@ test "PMX を読む(UTF-8・BDEF1/BDEF2・頂点モーフ)" {
     try b.i32_(1);
     try b.out.appendSlice(&.{ 2, 0 });
     try b.f(&.{ 0, -0.5, 0 });
+    // 表示枠 1 つ(骨 1 本)と剛体 1 つ(頭に付いた物理の球)
+    try b.i32_(1);
+    try b.t("Root");
+    try b.t("");
+    try b.out.append(1);
+    try b.i32_(1);
+    try b.out.appendSlice(&.{ 0, 0, 0 }); // 骨 0(種類 0・番号は 2 バイト)
+    try b.i32_(1);
+    try b.t("髪");
+    try b.t("");
+    try b.out.appendSlice(&.{ 1, 0, 3 }); // 骨 1・グループ 3
+    try b.out.appendSlice(&.{ 0xfe, 0xff }); // 衝突するグループ
+    try b.out.append(0); // 球
+    try b.f(&.{ 0.5, 0, 0, 0, 10, 0, 0, 0, 0, 1, 0.5, 0.5, 0, 0.5 });
+    try b.out.append(1); // 物理
 
     var m = try parse(al, b.out.items);
     defer m.deinit();
@@ -406,6 +477,13 @@ test "PMX を読む(UTF-8・BDEF1/BDEF2・頂点モーフ)" {
     const mo = m.morphs[m.findMorph("まばたき").?];
     try std.testing.expectEqual(@as(u32, 2), mo.offsets[0].index);
     try std.testing.expectEqual(@as(f32, -0.5), mo.offsets[0].d[1]);
+    try std.testing.expectEqual([3]f32{ 0, 1, 0 }, m.bone_list[1].tail_off);
+    try std.testing.expectEqual(@as(usize, 1), m.rigids.len);
+    try std.testing.expectEqual(@as(i32, 1), m.rigids[0].bone);
+    try std.testing.expectEqual(@as(u8, 3), m.rigids[0].group);
+    try std.testing.expectEqual(@as(u16, 0xfffe), m.rigids[0].mask);
+    try std.testing.expectEqual(@as(f32, 10), m.rigids[0].pos[1]);
+    try std.testing.expectEqual(@as(u8, 1), m.rigids[0].mode);
 }
 
 test "PMX でないもの・途中で切れたもの" {

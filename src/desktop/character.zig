@@ -379,6 +379,11 @@ const State = struct {
     /// 体の太さ(休んだ姿勢の、高さごとの楕円)。腕が体や服に埋まらないように使う
     prof: [PROF_N]Ring = [_]Ring{.{}} ** PROF_N,
     prof_ok: bool = false,
+    /// 揺れ物: 骨 → 揺らす骨の番号(-1 なら揺らさない)・揺らす骨・当たり判定・当たり判定を求めた時刻
+    phys_of: []i32 = &.{},
+    phys: []Phys = &.{},
+    colliders: []Collider = &.{},
+    col_t: f32 = -1,
     // 時間
     time: f32 = 0,
     last_ms: u64 = 0,
@@ -493,6 +498,8 @@ const State = struct {
     float_from: f32 = 0,
     /// 戻ってきたユーザーを、次に止まったとき覗き込む
     peek_pending: bool = false,
+    /// cp のとき、運ぶ元にも 1 枚残す
+    act_copy: bool = false,
     // ピアノの形(~/.local/share/ame-shell/props/piano.stl があれば。無ければ箱で組む): 読んだか・頂点の数・外枠・置き方
     stl_tried: bool = false,
     stl_vao: c.GLuint = 0,
@@ -757,6 +764,8 @@ fn upload() bool {
         if (H > 0) st.knee_h = (m.bone_list[kn].pos[1] - st.lo[1]) / H;
     };
     measureBody(m);
+    setupPhys(m);
+    log.info("揺れ物: 骨 {d}・当たり判定 {d}", .{ st.phys.len, st.colliders.len });
     log.info("{s}: 頂点 {d}・材質 {d}・ボーン {d}・まばたき {s}", .{ m.name, nv, m.materials.len, m.bone_list.len, if (st.has_blink) "あり" else "なし" });
     st.ready = true;
     return true;
@@ -785,6 +794,7 @@ fn unload(app: *App) void {
         st.cloth_w = &.{};
         st.cloth_t = &.{};
         st.prof_ok = false;
+        freePhys();
     }
     if (st.loaded) |l| {
         for (l.images) |img| if (img.px) |px| c.stbi_image_free(px);
@@ -925,7 +935,7 @@ fn mix(a: Pose, b: Pose, t: f32) Pose {
 }
 
 /// しぐさ(参考: 待機のモーション。蝶を指先にとまらせて見る・胸に手・後ろ手・手を高く上げる・椅子に腰かける)
-const Gesture = enum { none, butterfly, chest, clasp, reach, sit, bow, gaze, cheek, float, peek, feel, strike };
+const Gesture = enum { none, butterfly, chest, clasp, reach, sit, bow, gaze, cheek, float, peek, feel, strike, open_dir, list, discard, carry, create, send, write };
 
 fn ease(x: f32) f32 {
     const t = std.math.clamp(x, 0, 1);
@@ -982,6 +992,71 @@ fn gesturePose(g: Gesture, base: Pose, d: f32) Pose {
                 .head = .{ -0.35, 0, 0.12 },
             };
             p = mix(p, lie, r);
+        },
+        .open_dir => {
+            // cd: 右手を前から横へ払う。手の先にフォルダが現れて開き、そちらへ吸い込まれる。目で追う
+            const sweep = ease((d - 0.2) / 0.9) * (1 - ease((d - 2.4) / 0.7));
+            const side = ease((d - 0.8) / 0.8);
+            p.arm[R] = mixArr(p.arm[R], mixArr(FEEL_ARM, [3]f32{ 0.3, 0, 0.15 }, side), sweep);
+            p.elbow[R] = mixArr(p.elbow[R], [2]f32{ 0.3, 0 }, sweep);
+            p.head = .{ 0.02 * sweep, 0.35 * side * sweep, 0 };
+            p.upper[1] += 0.12 * side * sweep;
+        },
+        .list => {
+            // ls: 両手を少し前へ開くと、カードが扇のように並ぶ。左から右へ目で追う
+            const open = ease((d - 0.1) / 0.6) * (1 - ease((d - ACT_LIST_DUR + 0.8) / 0.7));
+            inline for (.{ L, R }) |k| {
+                p.arm[k] = mixArr(p.arm[k], [3]f32{ 0.9, 0.1, 0.95 }, open);
+                p.elbow[k] = mixArr(p.elbow[k], [2]f32{ 0.6, 0 }, open);
+            }
+            p.head = .{ 0.08 * open, (-0.35 + 0.7 * ease((d - 0.6) / 2.2)) * open, 0 };
+        },
+        .discard => {
+            // rm: 右の手のひらにカードを載せて見つめ、カードが蝶になってほどける。手を下ろす
+            const hold = ease(d / 0.5) * (1 - ease((d - 2.2) / 0.6));
+            p.arm[R] = mixArr(p.arm[R], [3]f32{ 1.1, 0.2, 0.95 }, hold);
+            p.elbow[R] = mixArr(p.elbow[R], [2]f32{ 0.9, 0 }, hold);
+            p.wrist[R] = mixArr(p.wrist[R], [2]f32{ -0.4, 0 }, hold);
+            p.head = .{ -0.18 * hold, 0.12 * hold, -0.06 * hold };
+        },
+        .carry => {
+            // mv・cp: 左手でカードを持ち、右へ運んで右手へ渡す(cp は元の所にも 1 枚残る)
+            const on = ease(d / 0.5) * (1 - ease((d - ACT_CARRY_DUR + 0.7) / 0.6));
+            const to = ease((d - 0.9) / 1.2);
+            p.arm[L] = mixArr(p.arm[L], [3]f32{ 1.15, 0.1, 0.95 }, on * (1 - to));
+            p.elbow[L] = mixArr(p.elbow[L], [2]f32{ 0.6, 0 }, on * (1 - to));
+            p.arm[R] = mixArr(p.arm[R], [3]f32{ 1.15, 0.1, 0.95 }, on * to);
+            p.elbow[R] = mixArr(p.elbow[R], [2]f32{ 0.6, 0 }, on * to);
+            p.head = .{ -0.08 * on, (-0.25 + 0.5 * to) * on, 0 };
+            p.upper[1] += (-0.08 + 0.16 * to) * on;
+        },
+        .create => {
+            // mkdir・touch: 両手を胸の前で包むように寄せると、その間に新しいカードが生まれ、ふわりと上がる
+            const cup = ease(d / 0.5) * (1 - ease((d - 1.7) / 0.6));
+            inline for (.{ L, R }) |k| {
+                p.arm[k] = mixArr(p.arm[k], [3]f32{ 1.0, 0.35, 1.0 }, cup);
+                p.elbow[k] = mixArr(p.elbow[k], [2]f32{ 1.0, 0 }, cup);
+                p.wrist[k] = mixArr(p.wrist[k], [2]f32{ -0.3, 0 }, cup);
+            }
+            const rise = ease((d - 1.5) / 1.0);
+            p.head = .{ -0.2 * cup + 0.3 * rise * (1 - ease((d - ACT_CREATE_DUR + 0.5) / 0.5)), 0, 0 };
+        },
+        .send => {
+            // git commit・push: カードを封じて、右手を空へ上げて送り出す
+            const up = ease((d - 0.4) / 0.6) * (1 - ease((d - 2.2) / 0.7));
+            p.arm[R] = mixArr(p.arm[R], [3]f32{ 0.35, 0.1, -1.25 }, up);
+            p.elbow[R] = mixArr(p.elbow[R], [2]f32{ 0.35, 0.1 }, up);
+            p.head = .{ 0.4 * up, 0.12 * up, 0.05 * up };
+            p.upper = .{ 0.06 * up, 0.05 * up, 0 };
+        },
+        .write => {
+            // エディタ: 左手でカードを胸の前に持ち、右の指先で書き込む(書いた行が増えていく)
+            const on = ease(d / 0.6) * (1 - ease((d - ACT_WRITE_DUR + 0.8) / 0.7));
+            p.arm[L] = mixArr(p.arm[L], [3]f32{ 1.2, 0.3, 1.0 }, on);
+            p.elbow[L] = mixArr(p.elbow[L], [2]f32{ 1.2, 0 }, on);
+            p.arm[R] = mixArr(p.arm[R], [3]f32{ 1.0, 0.4, 1.0 }, on);
+            p.elbow[R] = mixArr(p.elbow[R], [2]f32{ 1.5 + @sin(d * 2.3) * 0.12, @sin(d * 9) * 0.12 }, on);
+            p.head = .{ -0.28 * on, 0.05 * on, -0.05 * on };
         },
         .strike => {
             // 攻撃: 振りかぶって一歩踏み込み、右手を前へ突き出す(伴侶の蝶がその先へ飛んで弾ける)。少し残心して戻る
@@ -1116,6 +1191,10 @@ fn gesturePose(g: Gesture, base: Pose, d: f32) Pose {
 }
 
 /// 浮いてもたれている強さ(回り終える頃から。終わりの 2 秒で降りる)
+const ACT_LIST_DUR: f32 = 3.6;
+const ACT_CARRY_DUR: f32 = 3.4;
+const ACT_CREATE_DUR: f32 = 3.0;
+const ACT_WRITE_DUR: f32 = 6;
 const STRIKE_DUR: f32 = 3.0;
 const STRIKE_ARM = [3]f32{ 1.45, -0.1, 0.75 };
 
@@ -1281,6 +1360,249 @@ fn localRot(i: usize, t: f32) Mat {
     return ident();
 }
 
+// ---------------------------------------------------------------------------
+// 揺れ物: モデルの剛体のうち「物理」のものが付いた骨(髪・ベール・スカート・リボン)を、ばねと重力で揺らす。
+// 「骨に追従」の剛体(胴・脚・腕・頭のカプセルと球)を当たり判定にして、そこから押し出す。
+// 剛体どうしの拘束(ジョイント)までは解かない(shortcut: 揺れの形はばねで近づけるだけ。布が裏返る・からまる所が出たら、ジョイントを読む)
+// ---------------------------------------------------------------------------
+
+const Phys = struct {
+    bone: usize,
+    /// 休んだ姿勢での、根元から先端への向きと長さ(モデルの座標)
+    rest: [3]f32,
+    len: f32,
+    radius: f32,
+    mask: u16,
+    /// 先端の今と 1 つ前の位置(ワールド)
+    tip: [3]f32 = .{ 0, 0, 0 },
+    prev: [3]f32 = .{ 0, 0, 0 },
+    ready: bool = false,
+    t: f32 = -1,
+};
+
+const Collider = struct {
+    bone: usize,
+    group: u8,
+    /// 骨から見た剛体の置き方(休んだ姿勢で)
+    local: Mat,
+    radius: f32,
+    half: f32,
+    /// 今のコマのワールドでの端(カプセルの両端。球は同じ点)
+    a: [3]f32 = .{ 0, 0, 0 },
+    b: [3]f32 = .{ 0, 0, 0 },
+};
+
+/// 読み込んだとき 1 回: 揺らす骨と当たり判定を決める
+fn setupPhys(m: *const pmx.Model) void {
+    const nb = m.bone_list.len;
+    st.phys_of = ca.alloc(i32, nb) catch return;
+    @memset(st.phys_of, -1);
+    var ph = std.ArrayListUnmanaged(Phys){};
+    var cols = std.ArrayListUnmanaged(Collider){};
+    for (m.rigids) |r| {
+        if (r.bone < 0 or r.bone >= nb) continue;
+        const bi: usize = @intCast(r.bone);
+        if (!(std.math.isFinite(r.size[0]) and std.math.isFinite(r.pos[1]))) continue;
+        if (r.mode == 0) {
+            if (r.shape == 1) continue; // 箱の当たり判定は使わない(体の剛体はカプセルと球)
+            const bp = m.bone_list[bi].pos;
+            cols.append(ca, .{
+                .bone = bi,
+                .group = r.group,
+                .local = mul(translate(r.pos[0] - bp[0], r.pos[1] - bp[1], r.pos[2] - bp[2]), rot(r.rot[0], r.rot[1], r.rot[2])),
+                .radius = r.size[0],
+                .half = if (r.shape == 2) r.size[1] / 2 else 0,
+            }) catch return;
+            continue;
+        }
+        if (st.phys_of[bi] >= 0) continue;
+        const b = m.bone_list[bi];
+        var tail: [3]f32 = b.tail_off;
+        if (b.tail >= 0 and b.tail < nb) {
+            const tp = m.bone_list[@intCast(b.tail)].pos;
+            tail = .{ tp[0] - b.pos[0], tp[1] - b.pos[1], tp[2] - b.pos[2] };
+        }
+        if (@sqrt(dot(tail, tail)) < 1e-4) {
+            // 先端が無い: 最初の子へ
+            for (m.bone_list) |cb| if (cb.parent == @as(i32, @intCast(bi))) {
+                tail = .{ cb.pos[0] - b.pos[0], cb.pos[1] - b.pos[1], cb.pos[2] - b.pos[2] };
+                break;
+            };
+        }
+        const len = @sqrt(dot(tail, tail));
+        if (len < 1e-4) continue;
+        const radius = if (r.shape == 1) @min(r.size[0], @min(r.size[1], r.size[2])) else r.size[0];
+        st.phys_of[bi] = @intCast(ph.items.len);
+        ph.append(ca, .{ .bone = bi, .rest = .{ tail[0] / len, tail[1] / len, tail[2] / len }, .len = len, .radius = @max(radius, 0.02), .mask = r.mask }) catch return;
+    }
+    st.phys = ph.toOwnedSlice(ca) catch &.{};
+    st.colliders = cols.toOwnedSlice(ca) catch &.{};
+}
+
+fn freePhys() void {
+    ca.free(st.phys_of);
+    ca.free(st.phys);
+    ca.free(st.colliders);
+    st.phys_of = &.{};
+    st.phys = &.{};
+    st.colliders = &.{};
+}
+
+/// 揺らす骨の、このコマの回転(親から見た)。g: 親の変換に、この骨の根元への移動を掛けたもの
+fn physRot(m: *const pmx.Model, i: usize, pi: usize, g: Mat, t: f32) Mat {
+    const ph = &st.phys[pi];
+    const shaped = boneRot(m, i, t); // しぐさが作る形(ばねはここへ戻そうとする)
+    const W = mul(translate(st.walk_x, 0, 0), rot(0, st.facing, 0));
+    const ga = mul(g, shaped);
+    const head_m = [3]f32{ g[12], g[13], g[14] };
+    const hw = xform(W, head_m);
+    const head = [3]f32{ hw[0], hw[1], hw[2] };
+    const dm = dir3(ga, ph.rest);
+    const dw = dir3(W, dm);
+    const target = [3]f32{ head[0] + dw[0] * ph.len, head[1] + dw[1] * ph.len, head[2] + dw[2] * ph.len };
+    const dt = t - ph.t;
+    if (!ph.ready or dt > 0.25 or dt < 0) {
+        ph.tip = target;
+        ph.prev = target;
+        ph.ready = true;
+    } else if (dt > 0) {
+        if (st.col_t != t) updateColliders(m, t, W);
+        const H = st.hi[1] - st.lo[1];
+        const steps: usize = @intFromFloat(@ceil(dt * 60));
+        const h = dt / @as(f32, @floatFromInt(steps));
+        const keep = 1 - std.math.pow(f32, 1 - 0.22, h * 60); // しぐさの形へ戻る強さ
+        const drag = std.math.pow(f32, 1 - 0.25, h * 60);
+        const grav = H * 3.0 * h * h; // 重力(見た目で決めた強さ)
+        for (0..steps) |_| {
+            var next: [3]f32 = undefined;
+            for (0..3) |k| next[k] = ph.tip[k] + (ph.tip[k] - ph.prev[k]) * drag + (target[k] - ph.tip[k]) * keep;
+            next[1] -= grav;
+            ph.prev = ph.tip;
+            ph.tip = keepLen(head, next, ph.len);
+            for (st.colliders) |col| if ((ph.mask >> @intCast(col.group & 15)) & 1 == 1) {
+                ph.tip = pushOut(ph.tip, col, ph.radius);
+            };
+            ph.tip = keepLen(head, ph.tip, ph.len);
+        }
+    }
+    ph.t = t;
+    // 揺れた向き → 親から見た回転(休んだ向きから、今の向きへ)
+    const now_w = [3]f32{ ph.tip[0] - head[0], ph.tip[1] - head[1], ph.tip[2] - head[2] };
+    const now_m = dir3T(W, now_w);
+    return rotFromTo(ph.rest, norm(dir3T(g, now_m)));
+}
+
+fn keepLen(head: [3]f32, p: [3]f32, len: f32) [3]f32 {
+    const d = [3]f32{ p[0] - head[0], p[1] - head[1], p[2] - head[2] };
+    const l = @sqrt(dot(d, d));
+    if (l < 1e-6) return p;
+    return .{ head[0] + d[0] / l * len, head[1] + d[1] / l * len, head[2] + d[2] / l * len };
+}
+
+/// 当たり判定(カプセル・球)の外へ押し出す
+fn pushOut(p: [3]f32, col: Collider, r: f32) [3]f32 {
+    const ab = [3]f32{ col.b[0] - col.a[0], col.b[1] - col.a[1], col.b[2] - col.a[2] };
+    const l2 = dot(ab, ab);
+    const u = if (l2 > 1e-8) std.math.clamp(dot(.{ p[0] - col.a[0], p[1] - col.a[1], p[2] - col.a[2] }, ab) / l2, 0, 1) else 0;
+    const q = [3]f32{ col.a[0] + ab[0] * u, col.a[1] + ab[1] * u, col.a[2] + ab[2] * u };
+    const d = [3]f32{ p[0] - q[0], p[1] - q[1], p[2] - q[2] };
+    const dl = @sqrt(dot(d, d));
+    const want = col.radius + r;
+    if (dl >= want or dl < 1e-6) return p;
+    return .{ q[0] + d[0] / dl * want, q[1] + d[1] / dl * want, q[2] + d[2] / dl * want };
+}
+
+/// このコマの当たり判定の位置(ワールド)
+fn updateColliders(m: *const pmx.Model, t: f32, W: Mat) void {
+    st.col_t = t;
+    for (st.colliders) |*col| {
+        const s = mul(W, mul(skinMat(m, colBone(m, col.bone, t)), mul(translate(m.bone_list[col.bone].pos[0], m.bone_list[col.bone].pos[1], m.bone_list[col.bone].pos[2]), col.local)));
+        const a = xform(s, .{ 0, -col.half, 0 });
+        const b = xform(s, .{ 0, col.half, 0 });
+        col.a = .{ a[0], a[1], a[2] };
+        col.b = .{ b[0], b[1], b[2] };
+    }
+}
+
+/// 当たり判定の骨の、このコマの変換を先に求めておく(返り値はその骨)
+fn colBone(m: *const pmx.Model, bi: usize, t: f32) usize {
+    _ = boneGlobal(m, bi, t);
+    return bi;
+}
+
+/// 回転の付与(MMD の「回転付与」): 付与元の回転を重みのぶんだけ受け継ぐ。無ければ、この骨自身の回転
+fn boneRot(m: *const pmx.Model, i: usize, t: f32) Mat {
+    const b = m.bone_list[i];
+    if (b.flags & 0x0100 != 0 and b.inherit >= 0 and b.inherit < m.bone_list.len and b.inherit != @as(i32, @intCast(i))) {
+        const src = localRot(@intCast(b.inherit), t);
+        return mul(scaleRot(src, b.inherit_w), localRot(i, t));
+    }
+    return localRot(i, t);
+}
+
+/// 行列の回転部分で向きを回す
+fn dir3(mm: Mat, v: [3]f32) [3]f32 {
+    return .{ mm[0] * v[0] + mm[4] * v[1] + mm[8] * v[2], mm[1] * v[0] + mm[5] * v[1] + mm[9] * v[2], mm[2] * v[0] + mm[6] * v[1] + mm[10] * v[2] };
+}
+
+/// 行列の回転部分の逆で向きを回す
+fn dir3T(mm: Mat, v: [3]f32) [3]f32 {
+    return .{ mm[0] * v[0] + mm[1] * v[1] + mm[2] * v[2], mm[4] * v[0] + mm[5] * v[1] + mm[6] * v[2], mm[8] * v[0] + mm[9] * v[1] + mm[10] * v[2] };
+}
+
+/// 軸 a の周りに角度 ang 回す(ロドリゲス)
+fn rotAxis(a: [3]f32, ang: f32) Mat {
+    const c0 = @cos(ang);
+    const s0 = @sin(ang);
+    const k = 1 - c0;
+    var r = ident();
+    // 列優先: r[列 * 4 + 行]
+    r[0] = c0 + a[0] * a[0] * k;
+    r[1] = a[1] * a[0] * k + a[2] * s0;
+    r[2] = a[2] * a[0] * k - a[1] * s0;
+    r[4] = a[0] * a[1] * k - a[2] * s0;
+    r[5] = c0 + a[1] * a[1] * k;
+    r[6] = a[2] * a[1] * k + a[0] * s0;
+    r[8] = a[0] * a[2] * k + a[1] * s0;
+    r[9] = a[1] * a[2] * k - a[0] * s0;
+    r[10] = c0 + a[2] * a[2] * k;
+    return r;
+}
+
+/// 向き a を向き b へ回す、いちばん小さい回転(どちらも長さ 1)
+fn rotFromTo(a: [3]f32, b: [3]f32) Mat {
+    const c0 = std.math.clamp(dot(a, b), -1, 1);
+    const ax = cross(a, b);
+    const l = @sqrt(dot(ax, ax));
+    if (l < 1e-6) return ident(); // 同じ向き(真逆は揺れでは起きない)
+    return rotAxis(.{ ax[0] / l, ax[1] / l, ax[2] / l }, std.math.acos(c0));
+}
+
+/// 回転を w 倍する(軸はそのまま、角度だけ)
+fn scaleRot(r: Mat, w: f32) Mat {
+    if (w == 1) return r;
+    const tr0 = r[0] + r[5] + r[10];
+    const ang = std.math.acos(std.math.clamp((tr0 - 1) / 2, -1, 1));
+    if (ang < 1e-5) return ident();
+    const s2 = 2 * @sin(ang);
+    if (@abs(s2) < 1e-5) return ident();
+    const ax = [3]f32{ (r[6] - r[9]) / s2, (r[8] - r[2]) / s2, (r[1] - r[4]) / s2 };
+    return rotAxis(norm(ax), ang * w);
+}
+
+test "rotFromTo と rotAxis" {
+    const r = rotFromTo(.{ 0, -1, 0 }, .{ 1, 0, 0 });
+    const v = dir3(r, .{ 0, -1, 0 });
+    try std.testing.expectApproxEqAbs(@as(f32, 1), v[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), v[1], 1e-5);
+    const h = scaleRot(rotAxis(.{ 0, 0, 1 }, 1.0), 0.5);
+    const u = dir3(h, .{ 1, 0, 0 });
+    try std.testing.expectApproxEqAbs(@cos(@as(f32, 0.5)), u[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@sin(@as(f32, 0.5)), u[1], 1e-5);
+    const back = dir3(scaleRot(rotAxis(.{ 0, 0, 1 }, 1.0), -1), .{ 1, 0, 0 });
+    try std.testing.expectApproxEqAbs(@sin(@as(f32, -1.0)), back[1], 1e-5);
+}
+
 fn boneGlobal(m: *const pmx.Model, i: usize, t: f32) Mat {
     if (st.done[i]) return st.global[i];
     const b = m.bone_list[i];
@@ -1298,7 +1620,7 @@ fn boneGlobal(m: *const pmx.Model, i: usize, t: f32) Mat {
         const pb = m.bone_list[p].pos;
         break :blk mul(boneGlobal(m, p, t), translate(b.pos[0] - pb[0] + off[0], b.pos[1] - pb[1] + off[1], b.pos[2] - pb[2] + off[2]));
     } else translate(b.pos[0] + off[0], b.pos[1] + off[1], b.pos[2] + off[2]);
-    st.global[i] = mul(g, localRot(i, t));
+    st.global[i] = mul(g, if (i < st.phys_of.len and st.phys_of[i] >= 0) physRot(m, i, @intCast(st.phys_of[i]), g, t) else boneRot(m, i, t));
     return st.global[i];
 }
 
@@ -2119,8 +2441,31 @@ fn copyLabel(dst: []u8, src: []const u8) usize {
 }
 
 /// ame-ctl character task begin <何をしているか>
+/// 端末・エディタの操作を、裏(壁紙の上)で体で演じる(cd でフォルダを開く・rm でカードをほどく、など)
+pub fn act(app: *App, line: []const u8) void {
+    st.app = app;
+    if (!hasModel(app) or st.loaded == null or st.desk != null) return;
+    const g: Gesture = switch (lib.shellact.classify(line)) {
+        .none => return,
+        .open => .open_dir,
+        .list => .list,
+        .discard => .discard,
+        .move, .copy => .carry,
+        .create => .create,
+        .send => .send,
+        .write => .write,
+    };
+    if (st.piano > 0.05 or st.gest == .strike or st.gest == .peek) return; // 弾いている・打ち払う・覗き込む途中は邪魔しない
+    st.act_copy = lib.shellact.classify(line) == .copy;
+    st.walking = false;
+    st.stride = 0;
+    startGesture(g, st.time);
+    for (app.outputs.items) |o| if (o.wall) |w| w.characterChanged();
+}
+
 pub fn taskBegin(app: *App, label: []const u8) void {
     st.app = app;
+    act(app, label);
     if (!hasModel(app)) return; // キャラクターがいない
     st.task = .{ .active = true, .start_ms = loop.nowMs() };
     st.task.label_len = copyLabel(&st.task.label, label);
@@ -2544,6 +2889,13 @@ fn startGesture(g: Gesture, t: f32) void {
         .peek => PEEK_DUR,
         .feel => FEEL_DUR,
         .strike => STRIKE_DUR,
+        .open_dir => 3.2,
+        .list => ACT_LIST_DUR,
+        .discard => 3.0,
+        .carry => ACT_CARRY_DUR,
+        .create => ACT_CREATE_DUR,
+        .send => 3.0,
+        .write => ACT_WRITE_DUR,
     };
 }
 
@@ -3090,6 +3442,111 @@ fn companionTarget(model: Mat, H: f32, t: f32) [3]f32 {
     return .{ off[0] + @sin(t * 0.37) * H * 0.02, off[1], off[2] };
 }
 
+/// 演技のカード(ファイル・フォルダ)。光る枠と、書いた行。eye: カメラの位置(カードはこちらへ向ける)
+fn actCards(model: Mat, H: f32, t: f32, eye: [3]f32, lo: *[3]f32, hi: *[3]f32) void {
+    const g = st.gest;
+    if (g != .open_dir and g != .list and g != .discard and g != .carry and g != .create and g != .send and g != .write) return;
+    const d = t - st.gest_t;
+    const tipR = handTip(model, 1, H);
+    const tipL = handTip(model, 0, H);
+    const chest_y = if (st.bn.upper2) |u| st.loaded.?.model.bone_list[u].pos[1] else st.lo[1] + H * 0.7;
+    const w = H * 0.05;
+    const h = H * 0.065;
+    switch (g) {
+        .open_dir => {
+            const out = norm(dir3(model, .{ -1, 0, 0 })); // 右手の側(モデルの −X)
+            const fly = ease((d - 1.4) / 1.0);
+            const p = add3(tipR, out, H * 0.7 * fly);
+            card(p, eye, w * 1.4, h, true, 0, ease((d - 0.4) / 0.3) * (1 - fly), lo, hi);
+        },
+        .list => {
+            const gone = 1 - ease((d - ACT_LIST_DUR + 0.9) / 0.5);
+            for (0..5) |i| {
+                const k = @as(f32, @floatFromInt(i)) - 2;
+                const q = xform(model, .{ k * H * 0.075, chest_y + H * (0.05 - k * k * 0.008), -H * 0.16 });
+                card(.{ q[0], q[1], q[2] }, eye, w, h, false, 1, ease((d - 0.3 - @as(f32, @floatFromInt(i)) * 0.12) / 0.3) * gone, lo, hi);
+            }
+        },
+        .discard => {
+            const melt = ease((d - 1.2) / 0.8);
+            card(.{ tipR[0], tipR[1] + H * (0.02 + 0.06 * melt), tipR[2] }, eye, w, h, false, 1, ease(d / 0.4) * (1 - melt), lo, hi);
+        },
+        .carry => {
+            const on = ease(d / 0.5) * (1 - ease((d - ACT_CARRY_DUR + 0.8) / 0.5));
+            const to = ease((d - 0.9) / 1.2);
+            const p = add3(add3(tipL, tipL, -to), tipR, to);
+            card(.{ p[0], p[1] + H * (0.02 + 0.05 * @sin(to * std.math.pi)), p[2] }, eye, w, h, false, 1, on, lo, hi);
+            if (st.act_copy and to > 0.05) {
+                const q = xform(model, .{ H * 0.1, chest_y - H * 0.06, -H * 0.16 });
+                card(.{ q[0], q[1], q[2] }, eye, w, h, false, 1, on * ease(to * 3), lo, hi);
+            }
+        },
+        .create => {
+            const mid = add3(add3(tipL, tipL, -0.5), tipR, 0.5);
+            const rise = ease((d - 1.5) / 1.0);
+            card(.{ mid[0], mid[1] + H * (0.03 + 0.25 * rise), mid[2] }, eye, w, h, false, 0.3, ease((d - 0.6) / 0.8) * (1 - ease((d - ACT_CREATE_DUR + 0.6) / 0.5)), lo, hi);
+        },
+        .send => {
+            const fly = ease((d - 1.2) / 1.0);
+            card(.{ tipR[0], tipR[1] + H * (0.03 + 1.2 * fly), tipR[2] }, eye, w, h, false, 1, ease(d / 0.4) * (1 - ease((d - 1.9) / 0.4)), lo, hi);
+        },
+        .write => {
+            const on = ease(d / 0.6) * (1 - ease((d - ACT_WRITE_DUR + 0.8) / 0.5));
+            card(.{ tipL[0], tipL[1] + H * 0.035, tipL[2] }, eye, w * 1.2, h * 1.2, false, std.math.clamp((d - 0.6) / 4.2, 0, 1), on, lo, hi);
+        },
+        else => {},
+    }
+}
+
+/// 手の指先の位置(ワールド。前腕の向きに手の長さだけ伸ばした所)
+fn handTip(model: Mat, k: usize, H: f32) [3]f32 {
+    const wp = bonePos(st.bn.wrists[k]) orelse return .{ 0, st.lo[1] + H * 0.5, 0 };
+    const ep = bonePos(st.bn.elbows[k]) orelse wp;
+    const q = xform(model, .{ wp[0] + (wp[0] - ep[0]) * 0.55, wp[1] + (wp[1] - ep[1]) * 0.55, wp[2] + (wp[2] - ep[2]) * 0.55 });
+    return .{ q[0], q[1], q[2] };
+}
+
+/// 光るカード 1 枚: 枠・フォルダのつまみ・書いた行(lines は 0 … 1 で、書いた割合)。s: 大きさ(0 で描かない)
+fn card(p: [3]f32, eye: [3]f32, w0: f32, h0: f32, folder: bool, lines: f32, s: f32, lo: *[3]f32, hi: *[3]f32) void {
+    if (s < 0.02) return;
+    st.fx.ensureUnusedCapacity(ca, 11 * 6 * 6) catch return;
+    const w = w0 * s;
+    const h = h0 * s;
+    const nn = norm(.{ eye[0] - p[0], eye[1] - p[1], eye[2] - p[2] });
+    const right = norm(.{ nn[2], 0, -nn[0] });
+    const up = [3]f32{ 0, 1, 0 };
+    const b = w * 0.07;
+    const c0 = add3(add3(p, right, -w / 2), up, -h / 2);
+    const R3 = struct {
+        fn scale(v: [3]f32, k: f32) [3]f32 {
+            return .{ v[0] * k, v[1] * k, v[2] * k };
+        }
+    };
+    quad(c0, R3.scale(right, w), R3.scale(up, b), nn);
+    quad(add3(c0, up, h - b), R3.scale(right, w), R3.scale(up, b), nn);
+    quad(c0, R3.scale(right, b), R3.scale(up, h), nn);
+    quad(add3(c0, right, w - b), R3.scale(right, b), R3.scale(up, h), nn);
+    if (folder) quad(add3(c0, up, h), R3.scale(right, w * 0.42), R3.scale(up, h * 0.13), nn);
+    if (!folder) for (0..4) |i| {
+        if (@as(f32, @floatFromInt(i)) >= lines * 4) break;
+        const fi: f32 = @floatFromInt(i);
+        const len: f32 = if (i % 2 == 0) 0.62 else 0.42;
+        quad(add3(add3(c0, right, w * 0.18), up, h * (0.7 - fi * 0.15)), R3.scale(right, w * len), R3.scale(up, b * 0.7), nn);
+    };
+    for (0..3) |k| {
+        lo[k] = @min(lo[k], p[k] - w);
+        hi[k] = @max(hi[k], p[k] + w);
+    }
+}
+
+fn quad(p: [3]f32, du: [3]f32, dv: [3]f32, nn: [3]f32) void {
+    const a = p;
+    const b = add3(p, du, 1);
+    const cc = add3(b, dv, 1);
+    const e = add3(p, dv, 1);
+    for ([_][3]f32{ a, b, cc, a, cc, e }) |v| st.fx.appendSliceAssumeCapacity(&.{ v[0], v[1], v[2], nn[0], nn[1], nn[2] });
+}
+
 /// 伴侶を動かし、伴侶と水紋の三角形を作る。戻り値: 描くものの外枠(ワールド座標)
 fn buildFx(app: *App, key: *const anyopaque, model: Mat, eye: [3]f32) ?[2][3]f32 {
     const on = fxOn(app);
@@ -3183,6 +3640,7 @@ fn buildFx(app: *App, key: *const anyopaque, model: Mat, eye: [3]f32) ?[2][3]f32
             vert(&st.fx, add3(p, fwd, -w * 0.4), nn);
             vert(&st.fx, add3(add3(p, wing, w * 0.7), fwd, -w * 0.55), nn);
         }
+        actCards(model, H, t, eye, &lo, &hi); // 演技のカード(伴侶と同じ光で)
         st.fx_ranges[1] = .{ start, @intCast(st.fx.items.len / 6 - @as(usize, @intCast(start))) };
         Grow.by(&lo, &hi, p, w * 1.6);
     } else st.fx_ranges[1] = .{ 0, 0 };
