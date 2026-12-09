@@ -367,6 +367,7 @@ pub fn build(b: *std.Build) void {
     const tests = b.addTest(.{ .root_source_file = b.path("src/pure_tests.zig"), .target = target, .optimize = optimize });
     tests.addObjectFile(anim_obj);
     tests.root_module.addImport("ame_lib", lib_mod);
+    tests.root_module.addImport("ame-character", char_dep.module("ame-character"));
     tests.linkLibC();
     const test_step = b.step("test", "純粋ロジックのテスト");
     // 書式もそろっているか(zig fmt --check)。そろっていなければ zig fmt <ファイル> で直す

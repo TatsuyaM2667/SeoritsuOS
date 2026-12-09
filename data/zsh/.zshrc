@@ -86,8 +86,11 @@ _ame_secretary_begin() {
     [[ "${AME_SECRETARY:-1}" == 0 || -z "$WAYLAND_DISPLAY" ]] && return
     local w=${${(z)1}[1]}
     case "${w:t}" in
-        # エディタ: 裏でキャラクターがファイルを開いて書き込む(演じるだけ。待たずに戻る)
-        vi|vim|nvim|nano|emacs|hx|micro|kak) ame-ctl character act "${1[1,80]}" >/dev/null 2>&1 &!; return ;;
+        # エディタ: キャラクターが横の窓にそのファイルを開き、ペンで書き直す。閉じたら読み直して変わった行を光らせる
+        vi|vim|nvim|nano|emacs|hx|micro|kak)
+            _ame_task_on=3
+            ame-ctl character act "$PWD"$'\t'"${1[1,200]}" >/dev/null 2>&1 &!
+            return ;;
         less|more|man|ssh|mosh|htop|btop|top|seoritsu|kuraokami|tmux|screen|zellij|fzf|ranger|lf|yazi|watch|tail|journalctl|ame-ctl|python|python3|node|irb|ghci|sqlite3|psql) return ;;
         # AI のエージェント: 開いている間は AI の作業(Claude Code はフックがあれば、考えている間だけ)
         claude|codex|gemini|aider|opencode|goose|crush|amp|cursor-agent)
@@ -97,15 +100,19 @@ _ame_secretary_begin() {
             return ;;
     esac
     _ame_task_on=1
-    ame-ctl character task begin "${1[1,80]}" >/dev/null 2>&1 &!
+    # 前に今のフォルダ(タブで区切る): キャラクターが横の窓でそのフォルダを開いて操作する
+    ame-ctl character task begin "$PWD"$'\t'"${1[1,200]}" >/dev/null 2>&1 &!
 }
 _ame_secretary_end() {
     local s=$?
     (( _ame_task_on )) || return
-    if (( _ame_task_on == 2 )); then
+    if (( _ame_task_on == 3 )); then
+        ame-ctl character act-end "$PWD" >/dev/null 2>&1 &!
+    elif (( _ame_task_on == 2 )); then
         ame-ctl character ai end >/dev/null 2>&1 &!
     else
-        ame-ctl character task end $s >/dev/null 2>&1 &!
+        # 後のフォルダ(cd の行き先)も送る
+        ame-ctl character task end "$s"$'\t'"$PWD" >/dev/null 2>&1 &!
     fi
     _ame_task_on=0
 }

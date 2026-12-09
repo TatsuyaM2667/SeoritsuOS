@@ -455,18 +455,30 @@ fn handle(app: *App, line: []const u8, out: []u8) []const u8 {
             if (character.motion(app, if (eq(u8, p, "off")) null else p)) |e| return e;
             return "ok";
         }
+        // 端末の今のフォルダはタブで区切って前に付ける(zsh が送る。無ければ窓は出さない): act [<フォルダ>\t]<コマンド行>
         if (eq(u8, arg, "act")) {
-            character.act(app, std.mem.trim(u8, rest[3..], " "));
+            const v = splitTab(std.mem.trim(u8, rest[3..], " "));
+            character.act(app, v[0], v[1]);
+            return "ok";
+        }
+        // エディタを閉じた: act-end <フォルダ>
+        if (eq(u8, arg, "act-end")) {
+            const p = std.mem.trim(u8, rest[7..], " \t");
+            character.actEnd(app, if (p.len > 0) p else null, true);
             return "ok";
         }
         if (eq(u8, arg, "task")) {
             const sub = std.mem.trim(u8, rest[4..], " ");
             if (std.mem.startsWith(u8, sub, "begin")) {
-                character.taskBegin(app, std.mem.trim(u8, sub[5..], " "));
+                const v = splitTab(std.mem.trim(u8, sub[5..], " "));
+                character.taskBegin(app, v[0], v[1]);
             } else if (std.mem.startsWith(u8, sub, "end")) {
-                const code = std.fmt.parseInt(i32, std.mem.trim(u8, sub[3..], " "), 10) catch 0;
-                character.taskEnd(app, code);
-            } else return "error: character task begin <何を> | task end <終了コード>";
+                // task end <終了コード>[\t<終わった後のフォルダ>]
+                const e = std.mem.trim(u8, sub[3..], " ");
+                const tab = std.mem.indexOfScalar(u8, e, '\t');
+                const code = std.fmt.parseInt(i32, std.mem.trim(u8, e[0 .. tab orelse e.len], " "), 10) catch 0;
+                character.taskEnd(app, code, if (tab) |i| e[i + 1 ..] else null);
+            } else return "error: character task begin [<フォルダ>\\t]<何を> | task end <終了コード>[\\t<フォルダ>]";
             return "ok";
         }
         // AI(Claude Code など)の作業: ai begin [名前] | think | ask | done | end
@@ -595,4 +607,17 @@ fn handStatus(md: @import("../hand/hand.zig").Mode) []const u8 {
         .windows => "on (windows)",
         .poses => "on (poses-only)",
     };
+}
+
+/// 「<フォルダ>\t<残り>」を分ける(タブが無ければフォルダは null)
+fn splitTab(v: []const u8) struct { ?[]const u8, []const u8 } {
+    const i = std.mem.indexOfScalar(u8, v, '\t') orelse return .{ null, v };
+    return .{ v[0..i], v[i + 1 ..] };
+}
+
+test "フォルダとコマンド行をタブで分ける" {
+    const a = splitTab("/home/x\tcd src");
+    try std.testing.expectEqualStrings("/home/x", a[0].?);
+    try std.testing.expectEqualStrings("cd src", a[1]);
+    try std.testing.expect(splitTab("ls")[0] == null);
 }
