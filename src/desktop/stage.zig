@@ -122,6 +122,8 @@ const State = struct {
     t0: f32 = 0,
     /// コマンドが終わった時刻(zsh の precmd)。0 = まだ
     end_t: f32 = 0,
+    /// 閉じ始めた時刻(close)。0 = 開いている
+    closing_t: f32 = 0,
     ok: bool = true,
     cur: Listing = .{},
     next: Listing = .{},
@@ -146,11 +148,30 @@ var early: struct { cwd: [512]u8 = undefined, len: usize = 0, ok: bool = true, t
 
 pub fn active(t: f32) bool {
     if (!s.on) return false;
-    if (t - s.t0 > 90) s.on = false; // 終わりが届かなかったとき(シェルを閉じたなど)
-    if (s.end_t > 0 and t - s.end_t > lingerAfterEnd()) s.on = false;
+    // 終わったあとも、端末で作業している間は開いたまま(閉じるのは close: 端末・エディタ以外の窓へ移ったとき)
+    if (s.closing_t > 0 and t - s.closing_t > 0.4) s.on = false;
     if (s.end_t == 0 and s.op != .write and t - s.t0 > 8) s.on = false; // 終わりを送らない古いシェル
+    if (!(s.op == .write and s.end_t == 0) and t - @max(s.t0, s.end_t) > KEEP) s.on = false; // エディタを開いている間は別。何も打たないまま長くたった(窓の切り替えが分からない River 0.3 など)
     return s.on;
 }
+
+/// 開いたままの窓を、ふわっと閉じる
+pub fn close(t: f32) void {
+    if (s.on and s.closing_t == 0) s.closing_t = t;
+}
+
+/// 操作している最中か(コマンドの間と、終わってからの切り替えの間)。キャラクターが手を伸ばすのはこの間だけ
+pub fn busy(t: f32) bool {
+    return active(t) and s.closing_t == 0 and (s.end_t == 0 or t - s.end_t < lingerAfterEnd());
+}
+
+/// 今の窓を開いた時刻(窓の場所を決め直すかどうかに使う)
+pub fn openedAt() f32 {
+    return s.t0;
+}
+
+/// 何も打たないまま開いておく長さ(秒)
+const KEEP = 30 * 60;
 
 pub fn kind() Kind {
     return s.kind;
@@ -259,7 +280,7 @@ pub fn draw(app: *App, cv: *gfx.Canvas, x: f32, y: f32, w: f32, h: f32, hand: ?[
     const d = t - s.t0;
     // 開く・閉じる(ふわっと拡大して)
     var a = ease(d / 0.35);
-    if (s.end_t > 0) a = @min(a, 1 - ease((t - s.end_t - (lingerAfterEnd() - 0.4)) / 0.4));
+    if (s.closing_t > 0) a = @min(a, 1 - ease((t - s.closing_t) / 0.4));
     if (a <= 0.01) return;
     const acc = if (!s.ok) Color.hex(0xff6b6b) else theme.accent(app);
     cv.save();
@@ -277,7 +298,7 @@ pub fn draw(app: *App, cv: *gfx.Canvas, x: f32, y: f32, w: f32, h: f32, hand: ?[
         .editor => drawEditor(app, cv, x, y, w, h, acc, t),
     }
     // 指先(ペン先)から触れている所へ、光の線
-    if (hand) |hp| if (s.touch) |tp| {
+    if (busy(t)) if (hand) |hp| if (s.touch) |tp| {
         const k = std.math.clamp((d - 0.4) / 0.5, 0, 1);
         const ex = hp[0] + (tp[0] - hp[0]) * k;
         const ey = hp[1] + (tp[1] - hp[1]) * k;
