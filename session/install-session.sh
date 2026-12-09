@@ -267,6 +267,7 @@ install_file "$OUT/share/ame-shell/xdg/fastfetch/config.jsonc" "$PREFIX/share/am
 # 端末(ghostty)と zsh の ame-shell の設定(自分の ~/.config/ghostty/config・~/.zshrc があればそちらが使われる)
 install_file "$OUT/share/ame-shell/ghostty/config" "$PREFIX/share/ame-shell/ghostty/config" 644
 install_file "$OUT/share/ame-shell/zsh/.zshrc" "$PREFIX/share/ame-shell/zsh/.zshrc" 644
+install_file "$OUT/share/ame-shell/zsh/ame-hooks.zsh" "$PREFIX/share/ame-shell/zsh/ame-hooks.zsh" 644
 install_file "$OUT/share/ame-shell/zsh/.zprofile" "$PREFIX/share/ame-shell/zsh/.zprofile" 644
 install_file "$OUT/share/ame-shell/bash/bashrc" "$PREFIX/share/ame-shell/bash/bashrc" 644
 install_file "$OUT/share/ame-shell/xdg/xdg-desktop-portal/river-portals.conf" "$PREFIX/share/ame-shell/xdg/xdg-desktop-portal/river-portals.conf" 644
