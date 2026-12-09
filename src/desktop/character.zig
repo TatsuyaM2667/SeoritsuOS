@@ -15,6 +15,7 @@ const App = appmod.App;
 const Output = appmod.Output;
 const lib = @import("ame_lib");
 const stage = @import("stage.zig");
+const sys = @import("../platform/sys.zig");
 const ach = @import("ame-character");
 const pmx = ach.pmx;
 const dir3 = ach.rot.dir3;
@@ -1223,7 +1224,7 @@ fn pianoPose(base: Pose, t: f32) Pose {
 /// 音楽が鳴っていて、ピアノを弾いてよいか
 fn pianoWanted() bool {
     const app = st.app orelse return false;
-    return app.cfg.char_piano and app.media.status == .playing;
+    return app.cfg.char_piano and app.media.status == .playing and !dancing(); // 踊っている間は出さない
 }
 
 /// 秘書の姿勢: 椅子に腰かけ、机の上の光のキーボードを両手で打つ(ときどき手を止める)
@@ -1344,7 +1345,73 @@ const Motion = struct {
     blink: ?*const ach.vmd.MorphTrack,
     smile: ?*const ach.vmd.MorphTrack,
     t0: f32,
+    /// 繰り返す(ダンスは曲が終わったら止める)
+    loop: bool = true,
+    /// 曲を鳴らしているプレイヤー
+    audio_pid: c_int = 0,
+    audio_fd: c_int = -1,
 };
+
+/// ダンス: フォルダの中のモーション(VMD。camera の付くものは除いて、いちばん大きいもの)と曲(wav・flac・ogg・mp3 など)を
+/// いっしょに流す(繰り返さない。曲が無ければモーションだけ)。読めなかったらエラーの文
+pub fn dance(app: *App, dir: []const u8) ?[]const u8 {
+    var vb: [1024]u8 = undefined;
+    var ab: [1024]u8 = undefined;
+    const files = danceFiles(dir, &vb, &ab) orelse return "フォルダに VMD(モーション)がありません";
+    if (motion(app, files.vmd)) |e| return e;
+    const mt = &(st.motion orelse return null);
+    mt.loop = false;
+    if (files.audio) |au| {
+        // pw-play は wav・flac・ogg(libsndfile)。mp3・m4a などは mpv で
+        var zb: [1025]u8 = undefined;
+        const z = std.fmt.bufPrintZ(&zb, "{s}", .{au}) catch return null;
+        const lower_mp = std.ascii.endsWithIgnoreCase(au, ".mp3") or std.ascii.endsWithIgnoreCase(au, ".m4a") or std.ascii.endsWithIgnoreCase(au, ".aac");
+        const argv: []const ?[*:0]const u8 = if (!lower_mp and sys.hasCommand("pw-play"))
+            &.{ "pw-play", z.ptr }
+        else if (sys.hasCommand("mpv"))
+            &.{ "mpv", "--no-config", "--no-video", "--really-quiet", z.ptr } // 設定を読まない(MPRIS のスクリプトで「再生中」にならないように)
+        else
+            &.{ "ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", z.ptr };
+        mt.audio_fd = sys.spawnReader(argv, &mt.audio_pid) orelse -1;
+    }
+    mt.t0 = st.time; // 曲を鳴らし始めたところから(読み込みの間は数えない)
+    log.info("ダンス: {s}(曲: {s})", .{ std.fs.path.basename(dir), if (files.audio) |a| std.fs.path.basename(a) else "なし" });
+    return null;
+}
+
+pub const DanceFiles = struct { vmd: []const u8, audio: ?[]const u8 };
+
+/// フォルダの中のダンスのモーションと曲(ランチャーの一覧もこれで探す)
+pub fn danceFiles(dir: []const u8, vbuf: []u8, abuf: []u8) ?DanceFiles {
+    var d = std.fs.openDirAbsolute(dir, .{ .iterate = true }) catch return null;
+    defer d.close();
+    var best: u64 = 0;
+    var vlen: usize = 0;
+    var alen: usize = 0;
+    var it = d.iterate();
+    while (it.next() catch null) |e| {
+        if (e.kind != .file and e.kind != .sym_link) continue;
+        const n = e.name;
+        const lower_cam = std.ascii.indexOfIgnoreCase(n, "camera") != null or std.ascii.indexOfIgnoreCase(n, "カメラ") != null;
+        if (std.ascii.endsWithIgnoreCase(n, ".vmd") and !lower_cam) {
+            const size = (d.statFile(n) catch continue).size;
+            if (size <= best) continue;
+            best = size;
+            vlen = (std.fmt.bufPrint(vbuf, "{s}/{s}", .{ dir, n }) catch continue).len;
+        } else if (alen == 0) {
+            for ([_][]const u8{ ".wav", ".flac", ".ogg", ".mp3", ".m4a", ".opus" }) |ext| if (std.ascii.endsWithIgnoreCase(n, ext)) {
+                alen = (std.fmt.bufPrint(abuf, "{s}/{s}", .{ dir, n }) catch break).len;
+                break;
+            };
+        }
+    }
+    if (vlen == 0) return null;
+    return .{ .vmd = vbuf[0..vlen], .audio = if (alen > 0) abuf[0..alen] else null };
+}
+
+pub fn dancing() bool {
+    return if (st.motion) |mt| !mt.loop else false;
+}
 
 fn decodeSjis(a: std.mem.Allocator, s: []const u8) anyerror![]u8 {
     return @import("../platform/sjis.zig").toUtf8(a, s);
@@ -1358,6 +1425,12 @@ pub fn motion(app: *App, path: ?[]const u8) ?[]const u8 {
         sync(app);
         return null;
     };
+    // フォルダならダンス(モーションと曲)
+    if (std.fs.openDirAbsolute(p, .{})) |dir| {
+        var dd = dir;
+        dd.close();
+        return dance(app, p);
+    } else |_| {}
     const l = st.loaded orelse return "キャラクターが読み込まれていません";
     const m = &l.model;
     var arena = std.heap.ArenaAllocator.init(ca);
@@ -1395,12 +1468,17 @@ pub fn motion(app: *App, path: ?[]const u8) ?[]const u8 {
     st.stride = 0;
     st.gest = .none;
     st.peek_pending = false;
+    st.piano = 0; // 踊る間はピアノを片付ける
     sync(app);
     return null;
 }
 
 fn stopMotion() void {
-    if (st.motion) |*mt| mt.arena.deinit();
+    if (st.motion) |*mt| {
+        if (mt.audio_pid > 0) _ = c.kill(mt.audio_pid, c.SIGTERM); // SIGCHLD は無視しているので、子は自動で片付く
+        if (mt.audio_fd >= 0) _ = c.close(mt.audio_fd);
+        mt.arena.deinit();
+    }
     st.motion = null;
 }
 
@@ -1412,7 +1490,12 @@ pub fn motionOn() bool {
 fn sampleMotion(m: *const pmx.Model, t: f32) void {
     const mt = &(st.motion orelse return);
     const last: f32 = @floatFromInt(@max(mt.mo.last, 1));
-    const f = @mod((t - mt.t0) * 30, last);
+    // ダンスは最後まで踊ったら止める(曲も)
+    if (!mt.loop and (t - mt.t0) * 30 > last + 15) {
+        stopMotion();
+        return;
+    }
+    const f = if (mt.loop) @mod((t - mt.t0) * 30, last) else @min((t - mt.t0) * 30, last);
     for (mt.track, mt.rot, mt.pos) |tk, *r, *p| {
         if (tk < 0) {
             r.* = ident();

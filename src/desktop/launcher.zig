@@ -28,6 +28,7 @@ const sys = @import("../platform/sys.zig");
 const loop = @import("../platform/loop.zig");
 const cfgmod = @import("ame_lib").config;
 const icons = @import("../gfx/icons.zig");
+const character = @import("character.zig");
 const video = @import("video.zig");
 
 const SW: u32 = 720;
@@ -75,12 +76,13 @@ pub const Wall = struct {
     px: ?[*]u8 = null,
 };
 
-const Action = enum { ai_chat, wallpaper, character, pomodoro, clipboard, update, lock, face_enroll, hand_poses, hand_windows, hand_poses_only, logout, sleep, reboot, poweroff };
+const Action = enum { ai_chat, wallpaper, character, pomodoro, dance, clipboard, update, lock, face_enroll, hand_poses, hand_windows, hand_poses_only, logout, sleep, reboot, poweroff };
 const actions = [_]struct { a: Action, icon: []const u8, name: []const u8, desc: []const u8, keys: []const u8 }{
     .{ .a = .ai_chat, .icon = "\u{F0674}", .name = "AI チャット", .desc = "右から出るパネルで AI と話す(OpenAI・Claude・Gemini・DeepSeek・OpenRouter など。Super+C)", .keys = "ai chat gpt claude gemini mistral deepseek openrouter kimi chatto" },
     .{ .a = .wallpaper, .icon = "\u{F0E09}", .name = "壁紙", .desc = "壁紙を選ぶ", .keys = "wallpaper kabegami" },
     .{ .a = .character, .icon = "\u{F0004}", .name = "キャラクター", .desc = "3D のキャラクターを選ぶ・追加する・性格(動き方)を変える", .keys = "character kyarakuta 3d pmx mmd model hisho" },
     .{ .a = .pomodoro, .icon = "\u{F13AB}", .name = "一緒に作業", .desc = "キャラクターと一緒に作業する(ポモドーロ)。もう一度選ぶと終わる", .keys = "pomodoro issho sagyou timer focus" },
+    .{ .a = .dance, .icon = "\u{F075A}", .name = "ダンス", .desc = "曲に合わせてキャラクターを踊らせる(VMD と曲の入ったフォルダを選ぶ。>ダンス)", .keys = "dance dansu odoru vmd mmd motion music" },
     .{ .a = .clipboard, .icon = "\u{F014F}", .name = "クリップボードの履歴", .desc = "前にコピーした文字を選んで、もう一度コピーする(>クリップ)", .keys = "clipboard history kurippu rireki copy" },
     .{ .a = .update, .icon = "\u{F06B0}", .name = "アップデート", .desc = "パッケージと ame-shell を更新する(ame-update)", .keys = "update upgrade appudeto koushin" },
     .{ .a = .lock, .icon = "\u{F033E}", .name = "ロック", .desc = "画面をロックする", .keys = "lock rokku" },
@@ -94,7 +96,7 @@ const actions = [_]struct { a: Action, icon: []const u8, name: []const u8, desc:
     .{ .a = .poweroff, .icon = "\u{F0425}", .name = "電源オフ", .desc = "コンピュータの電源を切る", .keys = "shutdown poweroff" },
 };
 
-const Kind = enum { app, action, command, wallpaper, clip };
+const Kind = enum { app, action, command, wallpaper, clip, dance };
 const Result = struct { kind: Kind, idx: u32, score: i32 };
 
 pub const Launcher = struct {
@@ -104,6 +106,8 @@ pub const Launcher = struct {
     walls: std.ArrayList(Wall),
     /// ユーザーの写真を選ぶための画像(~/Pictures 以下)
     photos: std.ArrayList(Wall),
+    /// ダンス(VMD の入ったフォルダ)。idx が len ならやめる
+    dances: std.ArrayList([]const u8),
     results: std.ArrayList(Result),
     surf: ?*Surface = null,
     out: ?*Output = null,
@@ -138,6 +142,7 @@ pub const Launcher = struct {
             .entries = std.ArrayList(Entry).init(app.alloc),
             .walls = std.ArrayList(Wall).init(app.alloc),
             .photos = std.ArrayList(Wall).init(app.alloc),
+            .dances = std.ArrayList([]const u8).init(app.alloc),
             .results = std.ArrayList(Result).init(app.alloc),
         };
         self.icons = try IconWorker.create();
@@ -155,6 +160,7 @@ pub const Launcher = struct {
         for (self.walls.items) |w| if (w.px) |p| std.c.free(p);
         for (self.photos.items) |w| if (w.px) |p| std.c.free(p);
         self.photos.clearRetainingCapacity();
+        self.dances.clearRetainingCapacity();
         self.entries.clearRetainingCapacity();
         self.walls.clearRetainingCapacity();
         _ = self.arena.reset(.retain_capacity);
@@ -191,6 +197,7 @@ pub const Launcher = struct {
         }
         self.scanWalls();
         self.scanPhotos();
+        self.scanDances();
         self.loadHistory();
         self.loadFavorites();
         self.scanned_ms = loop.nowMs();
@@ -364,6 +371,31 @@ pub const Launcher = struct {
     // ---------------------------------------------------------------------
 
     /// クリップボードの履歴: 「>クリップ」(の後ろの語で絞り込む)
+    /// ダンスを置くフォルダ(~/.local/share/ame-shell/dances)と ~/Downloads の、VMD の入ったフォルダ
+    fn scanDances(self: *Launcher) void {
+        const a = self.arena.allocator();
+        const home = std.posix.getenv("HOME") orelse return;
+        for ([_][]const u8{ ".local/share/ame-shell/dances", "Downloads" }) |sub| {
+            const p = std.fmt.allocPrint(a, "{s}/{s}", .{ home, sub }) catch continue;
+            var dir = std.fs.cwd().openDir(p, .{ .iterate = true }) catch continue;
+            defer dir.close();
+            var it = dir.iterate();
+            while (it.next() catch null) |e| {
+                if (e.kind != .directory or e.name[0] == '.') continue;
+                const full = std.fmt.allocPrint(a, "{s}/{s}", .{ p, e.name }) catch continue;
+                var vb: [1024]u8 = undefined;
+                var ab: [1024]u8 = undefined;
+                if (character.danceFiles(full, &vb, &ab) != null) self.dances.append(full) catch {};
+            }
+        }
+    }
+
+    fn isDanceQuery(q: []const u8) bool {
+        if (q.len == 0 or q[0] != '>') return false;
+        const rest = std.mem.trimLeft(u8, q[1..], " ");
+        return std.mem.startsWith(u8, rest, "ダンス") or std.mem.startsWith(u8, rest, "dance");
+    }
+
     fn isClipQuery(q: []const u8) bool {
         if (q.len == 0 or q[0] != '>') return false;
         const rest = std.mem.trimLeft(u8, q[1..], " ");
@@ -388,6 +420,14 @@ pub const Launcher = struct {
             for (self.walls.items, 0..) |w, i| {
                 const sc = if (filt.len == 0) 0 else anim.fuzzy(filt, w.name);
                 if (sc >= 0) self.results.append(.{ .kind = .wallpaper, .idx = @intCast(i), .score = sc }) catch {};
+            }
+        } else if (isDanceQuery(q)) {
+            const sp = std.mem.indexOfScalar(u8, q, ' ');
+            const filt = if (sp) |i| std.mem.trim(u8, q[i..], " ") else "";
+            if (character.dancing()) self.results.append(.{ .kind = .dance, .idx = @intCast(self.dances.items.len), .score = 1000 }) catch {};
+            for (self.dances.items, 0..) |d, i| {
+                const sc = if (filt.len == 0) 0 else anim.fuzzy(filt, std.fs.path.basename(d));
+                if (sc >= 0) self.results.append(.{ .kind = .dance, .idx = @intCast(i), .score = sc }) catch {};
             }
         } else if (isClipQuery(q)) {
             const sp = std.mem.indexOfScalar(u8, q, ' ');
@@ -603,6 +643,10 @@ pub const Launcher = struct {
             },
             .action => {
                 const a = actions[r.idx].a;
+                if (a == .dance) {
+                    self.setQuery(">ダンス ");
+                    return;
+                }
                 if (a == .clipboard) {
                     // 履歴の一覧へ(検索欄を「>クリップ 」に)
                     self.setQuery(">クリップ ");
@@ -653,11 +697,18 @@ pub const Launcher = struct {
                     .poweroff => if (!@import("character.zig").farewell(self.app, .poweroff)) sys.power(.poweroff),
                     // 端末で ame-update を実行(root のパスワードを聞かれることがあるので端末の中で)
                     .update => sys.spawnDetached("ame-terminal --title ame-update -e sh -c 'ame-update; echo; printf \"Enter で閉じます \"; read x'"),
-                    .wallpaper, .character, .pomodoro, .clipboard => {},
+                    .wallpaper, .character, .pomodoro, .dance, .clipboard => {},
                 }
                 return;
             },
             .clip => self.app.cliphist.copy(r.idx),
+            .dance => {
+                if (r.idx >= self.dances.items.len) {
+                    _ = character.motion(self.app, null);
+                } else if (character.motion(self.app, self.dances.items[r.idx])) |err| {
+                    self.app.notifs.post("SeoritsuOS", "踊れませんでした", err, 0);
+                }
+            },
             .wallpaper => {
                 const w = self.walls.items[r.idx];
                 for (self.app.outputs.items) |o| if (o.wall) |wp| wp.switchTo(w.mode, w.path);
@@ -796,6 +847,18 @@ pub const Launcher = struct {
                 _ = cv.text(ix + 54, ry + 46, 12.5, sub, desc, .{ .max_w = w - 100 });
             },
             .wallpaper => {},
+            .dance => {
+                const stop = res.idx >= self.dances.items.len;
+                cv.rect(ix, iy, 38, 38, 11, acc.alpha(0.25));
+                _ = cv.text(ix + 19, iy + 27, 20, txt, if (stop) "\u{F04DB}" else "\u{F075A}", .{ .alignment = .center });
+                const d = if (stop) "" else self.dances.items[res.idx];
+                _ = cv.text(ix + 54, ry + 26, 16, txt, if (stop) "踊るのをやめる" else std.fs.path.basename(d), .{ .bold = true, .max_w = w - 100 });
+                var vb: [1024]u8 = undefined;
+                var ab: [1024]u8 = undefined;
+                const fl = if (stop) null else character.danceFiles(d, &vb, &ab);
+                const desc = if (stop) "モーションと曲を止める" else if (fl) |df| (if (df.audio) |au| std.fs.path.basename(au) else "曲なし(モーションだけ)") else "";
+                _ = cv.text(ix + 54, ry + 46, 12.5, sub, desc, .{ .max_w = w - 100 });
+            },
         }
     }
 
