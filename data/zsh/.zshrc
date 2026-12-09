@@ -86,7 +86,9 @@ _ame_secretary_begin() {
     [[ "${AME_SECRETARY:-1}" == 0 || -z "$WAYLAND_DISPLAY" ]] && return
     local w=${${(z)1}[1]}
     case "${w:t}" in
-        vi|vim|nvim|nano|emacs|less|more|man|ssh|mosh|htop|btop|top|seoritsu|kuraokami|tmux|screen|zellij|fzf|ranger|lf|yazi|watch|tail|journalctl|ame-ctl|python|python3|node|irb|ghci|sqlite3|psql) return ;;
+        # エディタ: 裏でキャラクターがファイルを開いて書き込む(演じるだけ。待たずに戻る)
+        vi|vim|nvim|nano|emacs|hx|micro|kak) ame-ctl character act "${1[1,80]}" >/dev/null 2>&1 &!; return ;;
+        less|more|man|ssh|mosh|htop|btop|top|seoritsu|kuraokami|tmux|screen|zellij|fzf|ranger|lf|yazi|watch|tail|journalctl|ame-ctl|python|python3|node|irb|ghci|sqlite3|psql) return ;;
         # AI のエージェント: 開いている間は AI の作業(Claude Code はフックがあれば、考えている間だけ)
         claude|codex|gemini|aider|opencode|goose|crush|amp|cursor-agent)
             _ame_task_on=2

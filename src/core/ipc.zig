@@ -445,7 +445,12 @@ fn handle(app: *App, line: []const u8, out: []u8) []const u8 {
             return "ok";
         }
         if (eq(u8, arg, "gesture")) {
-            return if (character.gesture(std.mem.trim(u8, rest[7..], " "))) "ok" else "error: character gesture butterfly|chest|clasp|reach|sit|bow|gaze|cheek|float|peek|feel|strike";
+            return if (character.gesture(std.mem.trim(u8, rest[7..], " "))) "ok" else "error: character gesture butterfly|chest|clasp|reach|sit|bow|gaze|cheek|float|peek|feel|strike|open_dir|list|discard|carry|create|send|write";
+        }
+        // 端末・エディタの操作を裏で演じる(zsh がエディタを開くときに送る。ほかの道具からも)
+        if (eq(u8, arg, "act")) {
+            character.act(app, std.mem.trim(u8, rest[3..], " "));
+            return "ok";
         }
         if (eq(u8, arg, "task")) {
             const sub = std.mem.trim(u8, rest[4..], " ");
