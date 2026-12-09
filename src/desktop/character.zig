@@ -1456,8 +1456,16 @@ pub fn motion(app: *App, path: ?[]const u8) ?[]const u8 {
     var arena = std.heap.ArenaAllocator.init(ca);
     errdefer arena.deinit();
     const a = arena.allocator();
-    const data = std.fs.cwd().readFileAlloc(a, p, 64 << 20) catch return "VMD を開けません";
-    const mo = ach.vmd.parse(a, data, decodeSjis) catch return "VMD として読めません";
+    const data = std.fs.cwd().readFileAlloc(a, p, 64 << 20) catch {
+        arena.deinit();
+        return "VMD を開けません";
+    };
+    const mo = ach.vmd.parse(a, data, decodeSjis) catch {
+        // パスワード付きの zip を、パスワードを聞かない道具で展開すると、中身が 0 ばかりのファイルになる
+        const zero = std.mem.allEqual(u8, data, 0);
+        arena.deinit();
+        return if (zero) "中身が空(0 ばかり)です。パスワード付きの zip を、パスワード無しで展開していませんか" else "VMD として読めません";
+    };
     const nb = m.bone_list.len;
     const track = a.alloc(i32, nb) catch return "メモリが足りません";
     var hit: usize = 0;
