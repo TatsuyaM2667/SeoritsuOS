@@ -89,14 +89,16 @@ pub fn build(b: *std.Build) void {
     });
     exe.linkLibC();
     exe.addIncludePath(gen.getDirectory());
-    // 手の認識(ame-hand)と顔認証(ame-face)は別のリポジトリ(build.zig.zon)
+    // 手の認識(ame-hand)・顔認証(ame-face)・キャラクターの部品(ame-character)は別のリポジトリ(build.zig.zon)
     const hand_dep = b.dependency("ame_hand", .{ .target = target, .optimize = optimize });
     const face_dep = b.dependency("ame_face", .{ .target = target, .optimize = optimize });
+    const char_dep = b.dependency("ame_character", .{ .target = target, .optimize = optimize });
     // 画面にも OS にも依存しない部品(src/lib/)。ame-shell と小さな道具(src/cmd/)とテストで共有
     const lib_mod = b.createModule(.{ .root_source_file = b.path("src/lib/lib.zig") });
     exe.root_module.addImport("ame_lib", lib_mod);
     exe.root_module.addImport("ame-hand", hand_dep.module("ame-hand"));
     exe.root_module.addImport("ame-face", face_dep.module("ame-face"));
+    exe.root_module.addImport("ame-character", char_dep.module("ame-character"));
     // ライブラリのヘッダの場所: Linux は /usr、FreeBSD は /usr/local(パッケージ)。
     // FreeBSD では epoll / timerfd / signalfd を libepoll-shim、inotify を libinotify で補う。
     // --sysroot を付けると、その下の同じパスを使う(Linux から FreeBSD 向けに試しビルドするとき)

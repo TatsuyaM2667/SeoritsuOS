@@ -2,7 +2,7 @@
 // ターミナルでコマンドが長く走ると、窓の手前(画面の右下)に出てきて、光るパネルを前に作業してくれる(秘書)。
 // 終わったら、こちらを向いてうなずき、通知する。モデルは ame-character(zip から入れる・切り替える)・ame-ctl character で選ぶ。
 //
-//   * 読み込み: 別のスレッドで PMX を読み(src/lib/pmx.zig)、テクスチャを画素に直す。GL への転送は描画の中で
+//   * 読み込み: 別のスレッドで PMX を読み(ame-character の pmx.zig)、テクスチャを画素に直す。GL への転送は描画の中で
 //   * スキニング: GPU。ボーンの行列は RGBA32F のテクスチャ(1 本 = 4 画素)で渡す(uniform では本数が足りない)
 //   * 描く先: キャラクターを囲む矩形だけの MSAA(4 倍)のフレームバッファ。描いてから壁紙の上に重ねる。
 //     ワークスペースを離れたら解放する(全画面の MSAA は 70MB ほどになるため)
@@ -14,7 +14,12 @@ const appmod = @import("../core/app.zig");
 const App = appmod.App;
 const Output = appmod.Output;
 const lib = @import("ame_lib");
-const pmx = lib.pmx;
+const ach = @import("ame-character");
+const pmx = ach.pmx;
+const dir3 = ach.rot.dir3;
+const dir3T = ach.rot.dir3T;
+const rotFromTo = ach.rot.rotFromTo;
+const scaleRot = ach.rot.scaleRot;
 const loop = @import("../platform/loop.zig");
 const cfgmod = lib.config;
 const surface = @import("../core/surface.zig");
@@ -382,7 +387,8 @@ const State = struct {
     /// 揺れ物: 骨 → 揺らす骨の番号(-1 なら揺らさない)・揺らす骨・当たり判定・当たり判定を求めた時刻
     phys_of: []i32 = &.{},
     phys: []Phys = &.{},
-    colliders: []Collider = &.{},
+    colliders: []ach.spring.Collider = &.{},
+    col_src: []ColSrc = &.{},
     col_t: f32 = -1,
     // 時間
     time: f32 = 0,
@@ -1368,28 +1374,16 @@ fn localRot(i: usize, t: f32) Mat {
 
 const Phys = struct {
     bone: usize,
-    /// 休んだ姿勢での、根元から先端への向きと長さ(モデルの座標)
+    /// 休んだ姿勢での、根元から先端への向き(モデルの座標、長さ 1)
     rest: [3]f32,
-    len: f32,
-    radius: f32,
-    mask: u16,
-    /// 先端の今と 1 つ前の位置(ワールド)
-    tip: [3]f32 = .{ 0, 0, 0 },
-    prev: [3]f32 = .{ 0, 0, 0 },
-    ready: bool = false,
-    t: f32 = -1,
+    s: ach.spring.Spring,
 };
 
-const Collider = struct {
+/// 当たり判定の元(骨と、骨から見た剛体の置き方)。このコマのワールドの位置は st.colliders の同じ番号へ
+const ColSrc = struct {
     bone: usize,
-    group: u8,
-    /// 骨から見た剛体の置き方(休んだ姿勢で)
     local: Mat,
-    radius: f32,
     half: f32,
-    /// 今のコマのワールドでの端(カプセルの両端。球は同じ点)
-    a: [3]f32 = .{ 0, 0, 0 },
-    b: [3]f32 = .{ 0, 0, 0 },
 };
 
 /// 読み込んだとき 1 回: 揺らす骨と当たり判定を決める
@@ -1398,7 +1392,8 @@ fn setupPhys(m: *const pmx.Model) void {
     st.phys_of = ca.alloc(i32, nb) catch return;
     @memset(st.phys_of, -1);
     var ph = std.ArrayListUnmanaged(Phys){};
-    var cols = std.ArrayListUnmanaged(Collider){};
+    var cols = std.ArrayListUnmanaged(ach.spring.Collider){};
+    var srcs = std.ArrayListUnmanaged(ColSrc){};
     for (m.rigids) |r| {
         if (r.bone < 0 or r.bone >= nb) continue;
         const bi: usize = @intCast(r.bone);
@@ -1406,13 +1401,12 @@ fn setupPhys(m: *const pmx.Model) void {
         if (r.mode == 0) {
             if (r.shape == 1) continue; // 箱の当たり判定は使わない(体の剛体はカプセルと球)
             const bp = m.bone_list[bi].pos;
-            cols.append(ca, .{
+            srcs.append(ca, .{
                 .bone = bi,
-                .group = r.group,
                 .local = mul(translate(r.pos[0] - bp[0], r.pos[1] - bp[1], r.pos[2] - bp[2]), rot(r.rot[0], r.rot[1], r.rot[2])),
-                .radius = r.size[0],
                 .half = if (r.shape == 2) r.size[1] / 2 else 0,
             }) catch return;
+            cols.append(ca, .{ .group = r.group, .radius = r.size[0] }) catch return;
             continue;
         }
         if (st.phys_of[bi] >= 0) continue;
@@ -1433,19 +1427,23 @@ fn setupPhys(m: *const pmx.Model) void {
         if (len < 1e-4) continue;
         const radius = if (r.shape == 1) @min(r.size[0], @min(r.size[1], r.size[2])) else r.size[0];
         st.phys_of[bi] = @intCast(ph.items.len);
-        ph.append(ca, .{ .bone = bi, .rest = .{ tail[0] / len, tail[1] / len, tail[2] / len }, .len = len, .radius = @max(radius, 0.02), .mask = r.mask }) catch return;
+        ph.append(ca, .{ .bone = bi, .rest = .{ tail[0] / len, tail[1] / len, tail[2] / len }, .s = .{ .len = len, .radius = @max(radius, 0.02), .mask = r.mask } }) catch return;
     }
     st.phys = ph.toOwnedSlice(ca) catch &.{};
     st.colliders = cols.toOwnedSlice(ca) catch &.{};
+    st.col_src = srcs.toOwnedSlice(ca) catch &.{};
+    if (st.col_src.len != st.colliders.len) st.colliders.len = 0; // 片方だけ確保できなかったときは当たり判定なし
 }
 
 fn freePhys() void {
     ca.free(st.phys_of);
     ca.free(st.phys);
     ca.free(st.colliders);
+    ca.free(st.col_src);
     st.phys_of = &.{};
     st.phys = &.{};
     st.colliders = &.{};
+    st.col_src = &.{};
 }
 
 /// 揺らす骨の、このコマの回転(親から見た)。g: 親の変換に、この骨の根元への移動を掛けたもの
@@ -1453,72 +1451,25 @@ fn physRot(m: *const pmx.Model, i: usize, pi: usize, g: Mat, t: f32) Mat {
     const ph = &st.phys[pi];
     const shaped = boneRot(m, i, t); // しぐさが作る形(ばねはここへ戻そうとする)
     const W = mul(translate(st.walk_x, 0, 0), rot(0, st.facing, 0));
-    const ga = mul(g, shaped);
-    const head_m = [3]f32{ g[12], g[13], g[14] };
-    const hw = xform(W, head_m);
+    const hw = xform(W, .{ g[12], g[13], g[14] });
     const head = [3]f32{ hw[0], hw[1], hw[2] };
-    const dm = dir3(ga, ph.rest);
-    const dw = dir3(W, dm);
-    const target = [3]f32{ head[0] + dw[0] * ph.len, head[1] + dw[1] * ph.len, head[2] + dw[2] * ph.len };
-    const dt = t - ph.t;
-    if (!ph.ready or dt > 0.25 or dt < 0) {
-        ph.tip = target;
-        ph.prev = target;
-        ph.ready = true;
-    } else if (dt > 0) {
-        if (st.col_t != t) updateColliders(m, t, W);
-        const H = st.hi[1] - st.lo[1];
-        const steps: usize = @intFromFloat(@ceil(dt * 60));
-        const h = dt / @as(f32, @floatFromInt(steps));
-        const keep = 1 - std.math.pow(f32, 1 - 0.22, h * 60); // しぐさの形へ戻る強さ
-        const drag = std.math.pow(f32, 1 - 0.25, h * 60);
-        const grav = H * 3.0 * h * h; // 重力(見た目で決めた強さ)
-        for (0..steps) |_| {
-            var next: [3]f32 = undefined;
-            for (0..3) |k| next[k] = ph.tip[k] + (ph.tip[k] - ph.prev[k]) * drag + (target[k] - ph.tip[k]) * keep;
-            next[1] -= grav;
-            ph.prev = ph.tip;
-            ph.tip = keepLen(head, next, ph.len);
-            for (st.colliders) |col| if ((ph.mask >> @intCast(col.group & 15)) & 1 == 1) {
-                ph.tip = pushOut(ph.tip, col, ph.radius);
-            };
-            ph.tip = keepLen(head, ph.tip, ph.len);
-        }
-    }
-    ph.t = t;
+    const dw = dir3(W, dir3(mul(g, shaped), ph.rest));
+    const target = [3]f32{ head[0] + dw[0] * ph.s.len, head[1] + dw[1] * ph.s.len, head[2] + dw[2] * ph.s.len };
+    if (st.col_t != t) updateColliders(m, t, W);
+    const tip = ph.s.step(head, target, t, st.hi[1] - st.lo[1], st.colliders);
     // 揺れた向き → 親から見た回転(休んだ向きから、今の向きへ)
-    const now_w = [3]f32{ ph.tip[0] - head[0], ph.tip[1] - head[1], ph.tip[2] - head[2] };
-    const now_m = dir3T(W, now_w);
+    const now_m = dir3T(W, .{ tip[0] - head[0], tip[1] - head[1], tip[2] - head[2] });
     return rotFromTo(ph.rest, norm(dir3T(g, now_m)));
-}
-
-fn keepLen(head: [3]f32, p: [3]f32, len: f32) [3]f32 {
-    const d = [3]f32{ p[0] - head[0], p[1] - head[1], p[2] - head[2] };
-    const l = @sqrt(dot(d, d));
-    if (l < 1e-6) return p;
-    return .{ head[0] + d[0] / l * len, head[1] + d[1] / l * len, head[2] + d[2] / l * len };
-}
-
-/// 当たり判定(カプセル・球)の外へ押し出す
-fn pushOut(p: [3]f32, col: Collider, r: f32) [3]f32 {
-    const ab = [3]f32{ col.b[0] - col.a[0], col.b[1] - col.a[1], col.b[2] - col.a[2] };
-    const l2 = dot(ab, ab);
-    const u = if (l2 > 1e-8) std.math.clamp(dot(.{ p[0] - col.a[0], p[1] - col.a[1], p[2] - col.a[2] }, ab) / l2, 0, 1) else 0;
-    const q = [3]f32{ col.a[0] + ab[0] * u, col.a[1] + ab[1] * u, col.a[2] + ab[2] * u };
-    const d = [3]f32{ p[0] - q[0], p[1] - q[1], p[2] - q[2] };
-    const dl = @sqrt(dot(d, d));
-    const want = col.radius + r;
-    if (dl >= want or dl < 1e-6) return p;
-    return .{ q[0] + d[0] / dl * want, q[1] + d[1] / dl * want, q[2] + d[2] / dl * want };
 }
 
 /// このコマの当たり判定の位置(ワールド)
 fn updateColliders(m: *const pmx.Model, t: f32, W: Mat) void {
     st.col_t = t;
-    for (st.colliders) |*col| {
-        const s = mul(W, mul(skinMat(m, colBone(m, col.bone, t)), mul(translate(m.bone_list[col.bone].pos[0], m.bone_list[col.bone].pos[1], m.bone_list[col.bone].pos[2]), col.local)));
-        const a = xform(s, .{ 0, -col.half, 0 });
-        const b = xform(s, .{ 0, col.half, 0 });
+    for (st.colliders, st.col_src) |*col, src| {
+        const bp = m.bone_list[src.bone].pos;
+        const s = mul(W, mul(skinMat(m, colBone(m, src.bone, t)), mul(translate(bp[0], bp[1], bp[2]), src.local)));
+        const a = xform(s, .{ 0, -src.half, 0 });
+        const b = xform(s, .{ 0, src.half, 0 });
         col.a = .{ a[0], a[1], a[2] };
         col.b = .{ b[0], b[1], b[2] };
     }
@@ -1538,69 +1489,6 @@ fn boneRot(m: *const pmx.Model, i: usize, t: f32) Mat {
         return mul(scaleRot(src, b.inherit_w), localRot(i, t));
     }
     return localRot(i, t);
-}
-
-/// 行列の回転部分で向きを回す
-fn dir3(mm: Mat, v: [3]f32) [3]f32 {
-    return .{ mm[0] * v[0] + mm[4] * v[1] + mm[8] * v[2], mm[1] * v[0] + mm[5] * v[1] + mm[9] * v[2], mm[2] * v[0] + mm[6] * v[1] + mm[10] * v[2] };
-}
-
-/// 行列の回転部分の逆で向きを回す
-fn dir3T(mm: Mat, v: [3]f32) [3]f32 {
-    return .{ mm[0] * v[0] + mm[1] * v[1] + mm[2] * v[2], mm[4] * v[0] + mm[5] * v[1] + mm[6] * v[2], mm[8] * v[0] + mm[9] * v[1] + mm[10] * v[2] };
-}
-
-/// 軸 a の周りに角度 ang 回す(ロドリゲス)
-fn rotAxis(a: [3]f32, ang: f32) Mat {
-    const c0 = @cos(ang);
-    const s0 = @sin(ang);
-    const k = 1 - c0;
-    var r = ident();
-    // 列優先: r[列 * 4 + 行]
-    r[0] = c0 + a[0] * a[0] * k;
-    r[1] = a[1] * a[0] * k + a[2] * s0;
-    r[2] = a[2] * a[0] * k - a[1] * s0;
-    r[4] = a[0] * a[1] * k - a[2] * s0;
-    r[5] = c0 + a[1] * a[1] * k;
-    r[6] = a[2] * a[1] * k + a[0] * s0;
-    r[8] = a[0] * a[2] * k + a[1] * s0;
-    r[9] = a[1] * a[2] * k - a[0] * s0;
-    r[10] = c0 + a[2] * a[2] * k;
-    return r;
-}
-
-/// 向き a を向き b へ回す、いちばん小さい回転(どちらも長さ 1)
-fn rotFromTo(a: [3]f32, b: [3]f32) Mat {
-    const c0 = std.math.clamp(dot(a, b), -1, 1);
-    const ax = cross(a, b);
-    const l = @sqrt(dot(ax, ax));
-    if (l < 1e-6) return ident(); // 同じ向き(真逆は揺れでは起きない)
-    return rotAxis(.{ ax[0] / l, ax[1] / l, ax[2] / l }, std.math.acos(c0));
-}
-
-/// 回転を w 倍する(軸はそのまま、角度だけ)
-fn scaleRot(r: Mat, w: f32) Mat {
-    if (w == 1) return r;
-    const tr0 = r[0] + r[5] + r[10];
-    const ang = std.math.acos(std.math.clamp((tr0 - 1) / 2, -1, 1));
-    if (ang < 1e-5) return ident();
-    const s2 = 2 * @sin(ang);
-    if (@abs(s2) < 1e-5) return ident();
-    const ax = [3]f32{ (r[6] - r[9]) / s2, (r[8] - r[2]) / s2, (r[1] - r[4]) / s2 };
-    return rotAxis(norm(ax), ang * w);
-}
-
-test "rotFromTo と rotAxis" {
-    const r = rotFromTo(.{ 0, -1, 0 }, .{ 1, 0, 0 });
-    const v = dir3(r, .{ 0, -1, 0 });
-    try std.testing.expectApproxEqAbs(@as(f32, 1), v[0], 1e-5);
-    try std.testing.expectApproxEqAbs(@as(f32, 0), v[1], 1e-5);
-    const h = scaleRot(rotAxis(.{ 0, 0, 1 }, 1.0), 0.5);
-    const u = dir3(h, .{ 1, 0, 0 });
-    try std.testing.expectApproxEqAbs(@cos(@as(f32, 0.5)), u[0], 1e-5);
-    try std.testing.expectApproxEqAbs(@sin(@as(f32, 0.5)), u[1], 1e-5);
-    const back = dir3(scaleRot(rotAxis(.{ 0, 0, 1 }, 1.0), -1), .{ 1, 0, 0 });
-    try std.testing.expectApproxEqAbs(@sin(@as(f32, -1.0)), back[1], 1e-5);
 }
 
 fn boneGlobal(m: *const pmx.Model, i: usize, t: f32) Mat {
@@ -2445,7 +2333,7 @@ fn copyLabel(dst: []u8, src: []const u8) usize {
 pub fn act(app: *App, line: []const u8) void {
     st.app = app;
     if (!hasModel(app) or st.loaded == null or st.desk != null) return;
-    const g: Gesture = switch (lib.shellact.classify(line)) {
+    const g: Gesture = switch (ach.shellact.classify(line)) {
         .none => return,
         .open => .open_dir,
         .list => .list,
@@ -2456,7 +2344,7 @@ pub fn act(app: *App, line: []const u8) void {
         .write => .write,
     };
     if (st.piano > 0.05 or st.gest == .strike or st.gest == .peek) return; // 弾いている・打ち払う・覗き込む途中は邪魔しない
-    st.act_copy = lib.shellact.classify(line) == .copy;
+    st.act_copy = ach.shellact.classify(line) == .copy;
     st.walking = false;
     st.stride = 0;
     startGesture(g, st.time);

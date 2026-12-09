@@ -494,7 +494,7 @@ ame-ctl watch | jq -r 'select(.event=="workspace").workspace'   # 出来事を�
 古い名前(ame-light・ame-power・ame-vol・ame-spectrum・ame-kuraokami・ame-emaki)は、しばらく新しい名前へのリンクとして入ります。
 道具はそれぞれ単独でビルドできるリポジトリにもなっています(`scripts/split-repos.sh` が ame-shell から生成。正本は ame-shell):
 [amaterasu](https://github.com/TatsuyaM2667/amaterasu)・[ame-tajikara](https://github.com/TatsuyaM2667/ame-tajikara)・[ame-uzume](https://github.com/TatsuyaM2667/ame-uzume)・[ame-hamon](https://github.com/TatsuyaM2667/ame-hamon)・[ame-yatagarasu](https://github.com/TatsuyaM2667/ame-yatagarasu)・[ame-rec](https://github.com/TatsuyaM2667/ame-rec)・[ame-iwato](https://github.com/TatsuyaM2667/ame-iwato)・[ame-clip](https://github.com/TatsuyaM2667/ame-clip)・[ame-weather](https://github.com/TatsuyaM2667/ame-weather)・[ame-lyrics](https://github.com/TatsuyaM2667/ame-lyrics)・[ame-ai](https://github.com/TatsuyaM2667/ame-ai)・[ame-agent](https://github.com/TatsuyaM2667/ame-agent)・[ame-keyring](https://github.com/TatsuyaM2667/ame-keyring)・[ame-airpods](https://github.com/TatsuyaM2667/ame-airpods)・[ame-handtrack](https://github.com/TatsuyaM2667/ame-handtrack)・[ame-config](https://github.com/TatsuyaM2667/ame-config)。
-手の認識の [ame-senju](https://github.com/TatsuyaM2667/ame-senju)(千手観音)と顔認証の [ame-kagami](https://github.com/TatsuyaM2667/ame-kagami)(八咫鏡)も別のリポジトリです。
+手の認識の [ame-senju](https://github.com/TatsuyaM2667/ame-senju)(千手観音)・顔認証の [ame-kagami](https://github.com/TatsuyaM2667/ame-kagami)(八咫鏡)・キャラクターの部品の [ame-character](https://github.com/TatsuyaM2667/ame-character)(PMX の読み込み・揺れ物のばね・回転の計算・コマンド行から演じる操作)も別のリポジトリです。
 
 構成とソースの置き場は `docs/architecture.md` にあります。
 

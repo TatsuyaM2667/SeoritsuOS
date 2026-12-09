@@ -12,9 +12,7 @@ pub const secretstore = @import("secretstore.zig");
 pub const paths = @import("paths.zig");
 pub const pixels = @import("pixels.zig");
 pub const dwindle = @import("dwindle.zig");
-pub const pmx = @import("pmx.zig");
 pub const stl = @import("stl.zig");
-pub const shellact = @import("shellact.zig");
 
 test {
     _ = lrc;
@@ -29,7 +27,5 @@ test {
     _ = paths;
     _ = pixels;
     _ = dwindle;
-    _ = pmx;
     _ = stl;
-    _ = shellact;
 }

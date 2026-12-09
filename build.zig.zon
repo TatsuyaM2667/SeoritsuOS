@@ -2,11 +2,15 @@
     .name = "ame-shell",
     .version = "0.1.0",
     .minimum_zig_version = "0.13.0",
-    // 手の認識(ハンド操作。ame-senju)と顔認証(ame-kagami)は別のリポジトリ(初めてビルドするときに GitHub から取ってくる)
+    // 手の認識(ハンド操作。ame-senju)・顔認証(ame-kagami)・キャラクターの部品(ame-character)は別のリポジトリ(初めてビルドするときに GitHub から取ってくる)
     .dependencies = .{
         .ame_hand = .{
             .url = "https://github.com/TatsuyaM2667/ame-senju/archive/6b3ddcb857687a3e8833c1fa11fe1268b762f761.tar.gz",
             .hash = "12205c717f391532a8cb22885bac03817aa98afa49efa4acbe69e7cd9a1eb62213a4",
+        },
+        .ame_character = .{
+            .url = "https://github.com/TatsuyaM2667/ame-character/archive/8b26bc2505926513b0ff65f10d3eba49ccf1056a.tar.gz",
+            .hash = "1220ca5f5cb7bd0e3a1f3d0d6455ea85f0998acbf3e6eb2bf187c5a8e906f8898265",
         },
         .ame_face = .{
             .url = "https://github.com/TatsuyaM2667/ame-kagami/archive/4e605f3700456bc098ecea2e473f0ecc72644518.tar.gz",
