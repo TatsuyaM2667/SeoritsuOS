@@ -2493,7 +2493,7 @@ fn wantFront(app: *App) ?FrontMode {
     }
     if (st.pomo.on) return .pomo;
     if (st.talk.until_ms > now) return .talk;
-    if (app.cfg.char_follow and followWanted(now) and focusedCoding(app) != null) return .follow;
+    if (app.cfg.char_follow and followWanted(now) and focusedCoding(app) != null and !stage.active(st.time)) return .follow;
     return null;
 }
 
@@ -2613,12 +2613,14 @@ fn copyLabel(dst: []u8, src: []const u8) usize {
 /// 指(ペン)で操作する(stage.zig)。cwd: 端末の今のフォルダ(分からなければ null。そのときは何もしない)
 pub fn act(app: *App, cwd: ?[]const u8, line: []const u8) void {
     st.app = app;
-    if (!hasModel(app) or st.loaded == null or st.desk != null) return;
-    if (st.piano > 0.05 or st.gest == .strike or st.gest == .peek) return; // 弾いている・打ち払う・覗き込む途中は邪魔しない
+    // 寄り添って手前に座っている間も、壁紙へ戻って横の窓を操作する(sync が手前を閉じる)
+    if (!hasModel(app) or st.loaded == null or (st.desk != null and st.mode != .follow)) return;
+    if (st.gest == .strike or st.gest == .peek or motionOn()) return; // 打ち払う・覗き込む・踊る途中は邪魔しない(ピアノは片付けて窓へ)
     if (!stage.begin(ach.shellact.classify(line), cwd orelse return, line, st.time)) return;
     st.walking = false;
     st.stride = 0;
     startGesture(.operate, st.time);
+    sync(app); // 寄り添っていた手前のパネルを閉じる
     for (app.outputs.items) |o| if (o.wall) |w| w.characterChanged();
 }
 
