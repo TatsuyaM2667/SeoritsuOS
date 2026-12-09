@@ -14,6 +14,7 @@ const appmod = @import("../core/app.zig");
 const App = appmod.App;
 const Output = appmod.Output;
 const lib = @import("ame_lib");
+const stage = @import("stage.zig");
 const ach = @import("ame-character");
 const pmx = ach.pmx;
 const dir3 = ach.rot.dir3;
@@ -467,6 +468,8 @@ const State = struct {
     notify_at_ms: u64 = 0,
     /// 電源を切る・再起動する時刻(攻撃のしぐさを見せてから)
     power_at_ms: u64 = 0,
+    /// 操作する窓が、キャラクターから見て画面の右(1)か左(-1)か
+    stage_side: f32 = 1,
     power_action: @import("../platform/sys.zig").PowerAction = .poweroff,
     notify_sum: [96]u8 = undefined,
     notify_sum_len: usize = 0,
@@ -509,8 +512,6 @@ const State = struct {
     float_from: f32 = 0,
     /// 戻ってきたユーザーを、次に止まったとき覗き込む
     peek_pending: bool = false,
-    /// cp のとき、運ぶ元にも 1 枚残す
-    act_copy: bool = false,
     // ピアノの形(~/.local/share/ame-shell/props/piano.stl があれば。無ければ箱で組む): 読んだか・頂点の数・外枠・置き方
     stl_tried: bool = false,
     stl_vao: c.GLuint = 0,
@@ -953,7 +954,7 @@ fn mix(a: Pose, b: Pose, t: f32) Pose {
 }
 
 /// しぐさ(参考: 待機のモーション。蝶を指先にとまらせて見る・胸に手・後ろ手・手を高く上げる・椅子に腰かける)
-const Gesture = enum { none, butterfly, chest, clasp, reach, sit, bow, gaze, cheek, float, peek, feel, strike, open_dir, list, discard, carry, create, send, write };
+const Gesture = enum { none, butterfly, chest, clasp, reach, sit, bow, gaze, cheek, float, peek, feel, strike, operate };
 
 fn ease(x: f32) f32 {
     const t = std.math.clamp(x, 0, 1);
@@ -1011,70 +1012,22 @@ fn gesturePose(g: Gesture, base: Pose, d: f32) Pose {
             };
             p = mix(p, lie, r);
         },
-        .open_dir => {
-            // cd: 右手を前から横へ払う。手の先にフォルダが現れて開き、そちらへ吸い込まれる。目で追う
-            const sweep = ease((d - 0.2) / 0.9) * (1 - ease((d - 2.4) / 0.7));
-            const side = ease((d - 0.8) / 0.8);
-            p.arm[R] = mixArr(p.arm[R], mixArr(FEEL_ARM, [3]f32{ 0.3, 0, 0.15 }, side), sweep);
-            p.elbow[R] = mixArr(p.elbow[R], [2]f32{ 0.3, 0 }, sweep);
-            p.head = .{ 0.02 * sweep, 0.35 * side * sweep, 0 };
-            p.upper[1] += 0.12 * side * sweep;
-        },
-        .list => {
-            // ls: 両手を少し前へ開くと、カードが扇のように並ぶ。左から右へ目で追う
-            const open = ease((d - 0.1) / 0.6) * (1 - ease((d - ACT_LIST_DUR + 0.8) / 0.7));
-            inline for (.{ L, R }) |k| {
-                p.arm[k] = mixArr(p.arm[k], [3]f32{ 0.9, 0.1, 0.95 }, open);
-                p.elbow[k] = mixArr(p.elbow[k], [2]f32{ 0.6, 0 }, open);
+        .operate => {
+            // 横の窓(ファイルマネージャー・エディタ)を操作する: 窓の方へ体を向け、右手を前へ伸ばして触れる。
+            // エディタはペンを持って書く(手首を小さく動かす)。窓が閉じたら手を下ろす
+            const on = ease(d / 0.5) * (1 - ease((d - st.gest_dur + 0.6) / 0.6));
+            if (stage.kind() == .editor) {
+                p.arm[R] = mixArr(p.arm[R], [3]f32{ 1.15, 0.15, 0.9 }, on);
+                p.elbow[R] = mixArr(p.elbow[R], [2]f32{ 0.9 + @sin(d * 2.1) * 0.08, @sin(d * 7) * 0.1 }, on);
+                p.wrist[R] = mixArr(p.wrist[R], [2]f32{ -0.3 + @sin(d * 11) * 0.1, @sin(d * 5) * 0.12 }, on);
+                p.head = .{ -0.15 * on, 0, -0.04 * on };
+            } else {
+                const tp = stage.tap(st.time);
+                p.arm[R] = mixArr(p.arm[R], [3]f32{ 1.3, 0.1, 0.85 }, on);
+                p.elbow[R] = mixArr(p.elbow[R], [2]f32{ 0.35 + 0.3 * tp, 0 }, on);
+                p.wrist[R] = mixArr(p.wrist[R], [2]f32{ -0.25 * tp, 0 }, on);
+                p.head = .{ -0.08 * on, 0, 0 };
             }
-            p.head = .{ 0.08 * open, (-0.35 + 0.7 * ease((d - 0.6) / 2.2)) * open, 0 };
-        },
-        .discard => {
-            // rm: 右の手のひらにカードを載せて見つめ、カードが蝶になってほどける。手を下ろす
-            const hold = ease(d / 0.5) * (1 - ease((d - 2.2) / 0.6));
-            p.arm[R] = mixArr(p.arm[R], [3]f32{ 1.1, 0.2, 0.95 }, hold);
-            p.elbow[R] = mixArr(p.elbow[R], [2]f32{ 0.9, 0 }, hold);
-            p.wrist[R] = mixArr(p.wrist[R], [2]f32{ -0.4, 0 }, hold);
-            p.head = .{ -0.18 * hold, 0.12 * hold, -0.06 * hold };
-        },
-        .carry => {
-            // mv・cp: 左手でカードを持ち、右へ運んで右手へ渡す(cp は元の所にも 1 枚残る)
-            const on = ease(d / 0.5) * (1 - ease((d - ACT_CARRY_DUR + 0.7) / 0.6));
-            const to = ease((d - 0.9) / 1.2);
-            p.arm[L] = mixArr(p.arm[L], [3]f32{ 1.15, 0.1, 0.95 }, on * (1 - to));
-            p.elbow[L] = mixArr(p.elbow[L], [2]f32{ 0.6, 0 }, on * (1 - to));
-            p.arm[R] = mixArr(p.arm[R], [3]f32{ 1.15, 0.1, 0.95 }, on * to);
-            p.elbow[R] = mixArr(p.elbow[R], [2]f32{ 0.6, 0 }, on * to);
-            p.head = .{ -0.08 * on, (-0.25 + 0.5 * to) * on, 0 };
-            p.upper[1] += (-0.08 + 0.16 * to) * on;
-        },
-        .create => {
-            // mkdir・touch: 両手を胸の前で包むように寄せると、その間に新しいカードが生まれ、ふわりと上がる
-            const cup = ease(d / 0.5) * (1 - ease((d - 1.7) / 0.6));
-            inline for (.{ L, R }) |k| {
-                p.arm[k] = mixArr(p.arm[k], [3]f32{ 1.0, 0.35, 1.0 }, cup);
-                p.elbow[k] = mixArr(p.elbow[k], [2]f32{ 1.0, 0 }, cup);
-                p.wrist[k] = mixArr(p.wrist[k], [2]f32{ -0.3, 0 }, cup);
-            }
-            const rise = ease((d - 1.5) / 1.0);
-            p.head = .{ -0.2 * cup + 0.3 * rise * (1 - ease((d - ACT_CREATE_DUR + 0.5) / 0.5)), 0, 0 };
-        },
-        .send => {
-            // git commit・push: カードを封じて、右手を空へ上げて送り出す
-            const up = ease((d - 0.4) / 0.6) * (1 - ease((d - 2.2) / 0.7));
-            p.arm[R] = mixArr(p.arm[R], [3]f32{ 0.35, 0.1, -1.25 }, up);
-            p.elbow[R] = mixArr(p.elbow[R], [2]f32{ 0.35, 0.1 }, up);
-            p.head = .{ 0.4 * up, 0.12 * up, 0.05 * up };
-            p.upper = .{ 0.06 * up, 0.05 * up, 0 };
-        },
-        .write => {
-            // エディタ: 左手でカードを胸の前に持ち、右の指先で書き込む(書いた行が増えていく)
-            const on = ease(d / 0.6) * (1 - ease((d - ACT_WRITE_DUR + 0.8) / 0.7));
-            p.arm[L] = mixArr(p.arm[L], [3]f32{ 1.2, 0.3, 1.0 }, on);
-            p.elbow[L] = mixArr(p.elbow[L], [2]f32{ 1.2, 0 }, on);
-            p.arm[R] = mixArr(p.arm[R], [3]f32{ 1.0, 0.4, 1.0 }, on);
-            p.elbow[R] = mixArr(p.elbow[R], [2]f32{ 1.5 + @sin(d * 2.3) * 0.12, @sin(d * 9) * 0.12 }, on);
-            p.head = .{ -0.28 * on, 0.05 * on, -0.05 * on };
         },
         .strike => {
             // 攻撃: 振りかぶって一歩踏み込み、右手を前へ突き出す(伴侶の蝶がその先へ飛んで弾ける)。少し残心して戻る
@@ -1209,10 +1162,6 @@ fn gesturePose(g: Gesture, base: Pose, d: f32) Pose {
 }
 
 /// 浮いてもたれている強さ(回り終える頃から。終わりの 2 秒で降りる)
-const ACT_LIST_DUR: f32 = 3.6;
-const ACT_CARRY_DUR: f32 = 3.4;
-const ACT_CREATE_DUR: f32 = 3.0;
-const ACT_WRITE_DUR: f32 = 6;
 const STRIKE_DUR: f32 = 3.0;
 const STRIKE_ARM = [3]f32{ 1.45, -0.1, 0.75 };
 
@@ -1673,7 +1622,8 @@ fn boneGlobal(m: *const pmx.Model, i: usize, t: f32) Mat {
         const pb = m.bone_list[p].pos;
         break :blk mul(boneGlobal(m, p, t), translate(b.pos[0] - pb[0] + off[0], b.pos[1] - pb[1] + off[1], b.pos[2] - pb[2] + off[2]));
     } else translate(b.pos[0] + off[0], b.pos[1] + off[1], b.pos[2] + off[2]);
-    st.global[i] = mul(g, if (i < st.phys_of.len and st.phys_of[i] >= 0) physRot(m, i, @intCast(st.phys_of[i]), g, t) else boneRot(m, i, t));
+    const sway = if (st.app) |app| app.cfg.char_sway else false; // 揺れ物は設定でオンにしたときだけ
+    st.global[i] = mul(g, if (sway and i < st.phys_of.len and st.phys_of[i] >= 0) physRot(m, i, @intCast(st.phys_of[i]), g, t) else boneRot(m, i, t));
     return st.global[i];
 }
 
@@ -1907,6 +1857,8 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         if (st.gest == .peek) face = 0; // 覗き込むときは、まっすぐこちらへ
         // 攻撃は画面の真ん中(通知・エラーの出る側)へ体を向けて、そちらへ打つ(こちらへ向けて打たないように)
         if (st.gest == .strike) face = if (st.walk_x < (xmin + xmax) / 2 - H * 0.03) -1.2 else 1.2;
+        // 横の窓(ファイルマネージャー・エディタ)を操作する間は、窓の方へ体を向ける(顔は見えるくらいに)
+        if (st.gest == .operate) face = -0.85 * st.stage_side;
         const before = st.facing;
         approach(&st.facing, face, if (tr().glide) 1.4 else 2.5, dt);
         if (!tr().glide) st.phase += @abs(st.facing - before) * 2.0;
@@ -1931,6 +1883,8 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
     }
     approach(&st.tilt, st.tilt_to, 2, dt);
 
+    // 窓が閉じたら、操作の手を下ろして終える
+    if (st.gest == .operate and !stage.active(t)) st.gest_dur = @min(st.gest_dur, t - st.gest_t + 0.6);
     // 待機のしぐさ: 止まっている間に、ランダムな間で 1 つ(終わってから少しして、また動き出す)
     if (st.gest != .none and t - st.gest_t > st.gest_dur) {
         // 回ったぶんを -π … π に戻す(正面へ向き直るとき、何回転も巻き戻さないように)
@@ -2269,7 +2223,7 @@ fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, mode
 }
 
 /// 壁紙のサーフェスの描画の中から(壁紙はもう描いてある)。pw, ph: 画素の大きさ。ptr: カーソル(出力の中の論理座標)
-pub fn draw(app: *App, out: *Output, pw: c_int, ph: c_int, ptr: ?[2]f32) bool {
+pub fn draw(app: *App, out: *Output, pw: c_int, ph: c_int, ptr: ?[2]f32, cv: ?*gfx.Canvas) bool {
     if (!ensureReady(app)) return st.state.load(.acquire) != .failed; // 読み終わるまで描き続けて待つ
     const dt = tick();
     const side: f32 = switch (app.cfg.char_side) {
@@ -2304,6 +2258,22 @@ pub fn draw(app: *App, out: *Output, pw: c_int, ph: c_int, ptr: ?[2]f32) bool {
         st.hit = .{ r[0] + wd * 0.5, r[1], wd, r[3] - r[1] };
         st.hit_out = out;
     }
+    // 横の窓(擬似的なファイルマネージャー・エディタ): 体の横、画面の真ん中の側に。右手の指先から光の線を引く
+    if (cv) |canvas| if (stage.active(st.time)) {
+        const W = @as(f32, @floatFromInt(pw)) / sc;
+        const Hs = @as(f32, @floatFromInt(ph)) / sc;
+        const cx = st.hit[0] + st.hit[2] / 2;
+        const bh = st.hit[3];
+        st.stage_side = if (cx < W / 2) 1 else -1;
+        const ww = std.math.clamp(W * 0.28, 300, 520);
+        const wh = std.math.clamp(bh * 0.5, 220, ww * 0.75);
+        const wx = std.math.clamp(if (st.stage_side > 0) cx + bh * 0.16 else cx - bh * 0.16 - ww, 8, W - ww - 8);
+        const wy = std.math.clamp(st.hit[1] + bh * 0.12, 8, Hs - wh - 8);
+        const tip = handTip(model, 1, st.hi[1] - st.lo[1]);
+        const q = xform(cam.vp, tip);
+        const hand: ?[2]f32 = if (q[3] > 0.001) .{ (q[0] / q[3] * 0.5 + 0.5) * W, (0.5 - q[1] / q[3] * 0.5) * Hs } else null;
+        stage.draw(app, canvas, wx, wy, ww, wh, hand, st.time);
+    };
     // キャラクターを選ぶ画面のサムネイル: 正面を向いて静かに立っているときに 1 回だけ
     if (!st.thumb_done and st.time > 3 and st.stride < 0.01 and st.gest == .none and @abs(st.facing) < 0.5 and st.work < 0.01 and st.piano < 0.01) captureThumb(out);
     return true;
@@ -2377,7 +2347,7 @@ fn followWanted(now: u64) bool {
 fn wantFront(app: *App) ?FrontMode {
     if (!hasModel(app)) return null;
     const now = loop.nowMs();
-    if (st.task.active and now -| st.task.start_ms >= SHOW_AFTER_MS) return .task;
+    if (st.task.active and now -| st.task.start_ms >= SHOW_AFTER_MS and !stage.active(st.time)) return .task; // 横の窓で操作している間は、手前に出ない
     if (st.task.done_ms != 0 and now -| st.task.done_ms < STAY_AFTER_MS) return .task;
     if (app.cfg.char_ai) {
         if (st.ai.state == .think and now -| st.ai.since_ms >= SHOW_AFTER_MS) return .ai;
@@ -2502,31 +2472,28 @@ fn copyLabel(dst: []u8, src: []const u8) usize {
 }
 
 /// ame-ctl character task begin <何をしているか>
-/// 端末・エディタの操作を、裏(壁紙の上)で体で演じる(cd でフォルダを開く・rm でカードをほどく、など)
-pub fn act(app: *App, line: []const u8) void {
+/// 端末・エディタの操作を、裏(壁紙の上)で見せる: キャラクターの横に擬似的なファイルマネージャー・エディタを開き、
+/// 指(ペン)で操作する(stage.zig)。cwd: 端末の今のフォルダ(分からなければ null。そのときは何もしない)
+pub fn act(app: *App, cwd: ?[]const u8, line: []const u8) void {
     st.app = app;
     if (!hasModel(app) or st.loaded == null or st.desk != null) return;
-    const g: Gesture = switch (ach.shellact.classify(line)) {
-        .none => return,
-        .open => .open_dir,
-        .list => .list,
-        .discard => .discard,
-        .move, .copy => .carry,
-        .create => .create,
-        .send => .send,
-        .write => .write,
-    };
     if (st.piano > 0.05 or st.gest == .strike or st.gest == .peek) return; // 弾いている・打ち払う・覗き込む途中は邪魔しない
-    st.act_copy = ach.shellact.classify(line) == .copy;
+    if (!stage.begin(ach.shellact.classify(line), cwd orelse return, line, st.time)) return;
     st.walking = false;
     st.stride = 0;
-    startGesture(g, st.time);
+    startGesture(.operate, st.time);
     for (app.outputs.items) |o| if (o.wall) |w| w.characterChanged();
 }
 
-pub fn taskBegin(app: *App, label: []const u8) void {
+/// コマンドが終わった(cwd: 終わった後の端末のフォルダ。cd の行き先)。窓に結果を出してから閉じる
+pub fn actEnd(app: *App, cwd: ?[]const u8, ok: bool) void {
+    stage.end(cwd, ok, st.time);
+    for (app.outputs.items) |o| if (o.wall) |w| w.characterChanged();
+}
+
+pub fn taskBegin(app: *App, cwd: ?[]const u8, label: []const u8) void {
     st.app = app;
-    act(app, label);
+    act(app, cwd, label);
     if (!hasModel(app)) return; // キャラクターがいない
     st.task = .{ .active = true, .start_ms = loop.nowMs() };
     st.task.label_len = copyLabel(&st.task.label, label);
@@ -2562,7 +2529,8 @@ pub fn farewell(app: *App, a: @import("../platform/sys.zig").PowerAction) bool {
     return true;
 }
 
-pub fn taskEnd(app: *App, code: i32) void {
+pub fn taskEnd(app: *App, code: i32, cwd: ?[]const u8) void {
+    actEnd(app, cwd, code == 0);
     if (!st.task.active) return;
     const now = loop.nowMs();
     st.task.active = false;
@@ -2950,13 +2918,7 @@ fn startGesture(g: Gesture, t: f32) void {
         .peek => PEEK_DUR,
         .feel => FEEL_DUR,
         .strike => STRIKE_DUR,
-        .open_dir => 3.2,
-        .list => ACT_LIST_DUR,
-        .discard => 3.0,
-        .carry => ACT_CARRY_DUR,
-        .create => ACT_CREATE_DUR,
-        .send => 3.0,
-        .write => ACT_WRITE_DUR,
+        .operate => 600, // 窓が閉じたら終える(behave)
     };
 }
 
@@ -3503,109 +3465,12 @@ fn companionTarget(model: Mat, H: f32, t: f32) [3]f32 {
     return .{ off[0] + @sin(t * 0.37) * H * 0.02, off[1], off[2] };
 }
 
-/// 演技のカード(ファイル・フォルダ)。光る枠と、書いた行。eye: カメラの位置(カードはこちらへ向ける)
-fn actCards(model: Mat, H: f32, t: f32, eye: [3]f32, lo: *[3]f32, hi: *[3]f32) void {
-    const g = st.gest;
-    if (g != .open_dir and g != .list and g != .discard and g != .carry and g != .create and g != .send and g != .write) return;
-    const d = t - st.gest_t;
-    const tipR = handTip(model, 1, H);
-    const tipL = handTip(model, 0, H);
-    const chest_y = if (st.bn.upper2) |u| st.loaded.?.model.bone_list[u].pos[1] else st.lo[1] + H * 0.7;
-    const w = H * 0.05;
-    const h = H * 0.065;
-    switch (g) {
-        .open_dir => {
-            const out = norm(dir3(model, .{ -1, 0, 0 })); // 右手の側(モデルの −X)
-            const fly = ease((d - 1.4) / 1.0);
-            const p = add3(tipR, out, H * 0.7 * fly);
-            card(p, eye, w * 1.4, h, true, 0, ease((d - 0.4) / 0.3) * (1 - fly), lo, hi);
-        },
-        .list => {
-            const gone = 1 - ease((d - ACT_LIST_DUR + 0.9) / 0.5);
-            for (0..5) |i| {
-                const k = @as(f32, @floatFromInt(i)) - 2;
-                const q = xform(model, .{ k * H * 0.075, chest_y + H * (0.05 - k * k * 0.008), -H * 0.16 });
-                card(.{ q[0], q[1], q[2] }, eye, w, h, false, 1, ease((d - 0.3 - @as(f32, @floatFromInt(i)) * 0.12) / 0.3) * gone, lo, hi);
-            }
-        },
-        .discard => {
-            const melt = ease((d - 1.2) / 0.8);
-            card(.{ tipR[0], tipR[1] + H * (0.02 + 0.06 * melt), tipR[2] }, eye, w, h, false, 1, ease(d / 0.4) * (1 - melt), lo, hi);
-        },
-        .carry => {
-            const on = ease(d / 0.5) * (1 - ease((d - ACT_CARRY_DUR + 0.8) / 0.5));
-            const to = ease((d - 0.9) / 1.2);
-            const p = add3(add3(tipL, tipL, -to), tipR, to);
-            card(.{ p[0], p[1] + H * (0.02 + 0.05 * @sin(to * std.math.pi)), p[2] }, eye, w, h, false, 1, on, lo, hi);
-            if (st.act_copy and to > 0.05) {
-                const q = xform(model, .{ H * 0.1, chest_y - H * 0.06, -H * 0.16 });
-                card(.{ q[0], q[1], q[2] }, eye, w, h, false, 1, on * ease(to * 3), lo, hi);
-            }
-        },
-        .create => {
-            const mid = add3(add3(tipL, tipL, -0.5), tipR, 0.5);
-            const rise = ease((d - 1.5) / 1.0);
-            card(.{ mid[0], mid[1] + H * (0.03 + 0.25 * rise), mid[2] }, eye, w, h, false, 0.3, ease((d - 0.6) / 0.8) * (1 - ease((d - ACT_CREATE_DUR + 0.6) / 0.5)), lo, hi);
-        },
-        .send => {
-            const fly = ease((d - 1.2) / 1.0);
-            card(.{ tipR[0], tipR[1] + H * (0.03 + 1.2 * fly), tipR[2] }, eye, w, h, false, 1, ease(d / 0.4) * (1 - ease((d - 1.9) / 0.4)), lo, hi);
-        },
-        .write => {
-            const on = ease(d / 0.6) * (1 - ease((d - ACT_WRITE_DUR + 0.8) / 0.5));
-            card(.{ tipL[0], tipL[1] + H * 0.035, tipL[2] }, eye, w * 1.2, h * 1.2, false, std.math.clamp((d - 0.6) / 4.2, 0, 1), on, lo, hi);
-        },
-        else => {},
-    }
-}
-
 /// 手の指先の位置(ワールド。前腕の向きに手の長さだけ伸ばした所)
 fn handTip(model: Mat, k: usize, H: f32) [3]f32 {
     const wp = bonePos(st.bn.wrists[k]) orelse return .{ 0, st.lo[1] + H * 0.5, 0 };
     const ep = bonePos(st.bn.elbows[k]) orelse wp;
     const q = xform(model, .{ wp[0] + (wp[0] - ep[0]) * 0.55, wp[1] + (wp[1] - ep[1]) * 0.55, wp[2] + (wp[2] - ep[2]) * 0.55 });
     return .{ q[0], q[1], q[2] };
-}
-
-/// 光るカード 1 枚: 枠・フォルダのつまみ・書いた行(lines は 0 … 1 で、書いた割合)。s: 大きさ(0 で描かない)
-fn card(p: [3]f32, eye: [3]f32, w0: f32, h0: f32, folder: bool, lines: f32, s: f32, lo: *[3]f32, hi: *[3]f32) void {
-    if (s < 0.02) return;
-    st.fx.ensureUnusedCapacity(ca, 11 * 6 * 6) catch return;
-    const w = w0 * s;
-    const h = h0 * s;
-    const nn = norm(.{ eye[0] - p[0], eye[1] - p[1], eye[2] - p[2] });
-    const right = norm(.{ nn[2], 0, -nn[0] });
-    const up = [3]f32{ 0, 1, 0 };
-    const b = w * 0.07;
-    const c0 = add3(add3(p, right, -w / 2), up, -h / 2);
-    const R3 = struct {
-        fn scale(v: [3]f32, k: f32) [3]f32 {
-            return .{ v[0] * k, v[1] * k, v[2] * k };
-        }
-    };
-    quad(c0, R3.scale(right, w), R3.scale(up, b), nn);
-    quad(add3(c0, up, h - b), R3.scale(right, w), R3.scale(up, b), nn);
-    quad(c0, R3.scale(right, b), R3.scale(up, h), nn);
-    quad(add3(c0, right, w - b), R3.scale(right, b), R3.scale(up, h), nn);
-    if (folder) quad(add3(c0, up, h), R3.scale(right, w * 0.42), R3.scale(up, h * 0.13), nn);
-    if (!folder) for (0..4) |i| {
-        if (@as(f32, @floatFromInt(i)) >= lines * 4) break;
-        const fi: f32 = @floatFromInt(i);
-        const len: f32 = if (i % 2 == 0) 0.62 else 0.42;
-        quad(add3(add3(c0, right, w * 0.18), up, h * (0.7 - fi * 0.15)), R3.scale(right, w * len), R3.scale(up, b * 0.7), nn);
-    };
-    for (0..3) |k| {
-        lo[k] = @min(lo[k], p[k] - w);
-        hi[k] = @max(hi[k], p[k] + w);
-    }
-}
-
-fn quad(p: [3]f32, du: [3]f32, dv: [3]f32, nn: [3]f32) void {
-    const a = p;
-    const b = add3(p, du, 1);
-    const cc = add3(b, dv, 1);
-    const e = add3(p, dv, 1);
-    for ([_][3]f32{ a, b, cc, a, cc, e }) |v| st.fx.appendSliceAssumeCapacity(&.{ v[0], v[1], v[2], nn[0], nn[1], nn[2] });
 }
 
 /// 伴侶を動かし、伴侶と水紋の三角形を作る。戻り値: 描くものの外枠(ワールド座標)
@@ -3701,7 +3566,6 @@ fn buildFx(app: *App, key: *const anyopaque, model: Mat, eye: [3]f32) ?[2][3]f32
             vert(&st.fx, add3(p, fwd, -w * 0.4), nn);
             vert(&st.fx, add3(add3(p, wing, w * 0.7), fwd, -w * 0.55), nn);
         }
-        actCards(model, H, t, eye, &lo, &hi); // 演技のカード(伴侶と同じ光で)
         st.fx_ranges[1] = .{ start, @intCast(st.fx.items.len / 6 - @as(usize, @intCast(start))) };
         Grow.by(&lo, &hi, p, w * 1.6);
     } else st.fx_ranges[1] = .{ 0, 0 };

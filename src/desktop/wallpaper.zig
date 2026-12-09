@@ -410,9 +410,9 @@ pub const Wallpaper = struct {
         self.surf.schedule();
     }
 
-    fn draw(ctx: *anyopaque, s: *Surface, _: *gfx.Canvas, dt: f32) bool {
+    fn draw(ctx: *anyopaque, s: *Surface, cv: *gfx.Canvas, dt: f32) bool {
         const self: *Wallpaper = @ptrCast(@alignCast(ctx));
-        return self.frame(s, dt, true);
+        return self.frame(s, dt, true, cv);
     }
 
     /// ロック画面・ログイン画面の下では壁紙のサーフェスに frame が来ない(描かれない)ので、
@@ -421,10 +421,10 @@ pub const Wallpaper = struct {
     /// 壁紙のサーフェスに切り替えなくてよい)。ホームと同じく動き続ける
     pub fn advanceForLock(self: *Wallpaper, dt: f32) void {
         const s = self.surf;
-        _ = self.frame(s, dt, false);
+        _ = self.frame(s, dt, false, null);
     }
 
-    fn frame(self: *Wallpaper, s: *Surface, dt: f32, to_screen: bool) bool {
+    fn frame(self: *Wallpaper, s: *Surface, dt: f32, to_screen: bool, cv: ?*gfx.Canvas) bool {
         const app = self.app;
         const cfg = &app.cfg;
         const now = loop.nowMs();
@@ -487,7 +487,7 @@ pub const Wallpaper = struct {
         // キャラクターのワークスペース: 壁紙の上にキャラクターを描く(窓はその上に並ぶ)
         if (char_on) {
             const ptr = if (app.wm) |w| w.pointerOn(self.out) else null;
-            _ = character.draw(app, self.out, @intCast(s.width * @as(u32, @intCast(s.scale))), @intCast(s.height * @as(u32, @intCast(s.scale))), ptr);
+            _ = character.draw(app, self.out, @intCast(s.width * @as(u32, @intCast(s.scale))), @intCast(s.height * @as(u32, @intCast(s.scale))), ptr, cv);
         } else if (to_screen) character.release(self.out);
 
         if (!transitioning and (self.prev_img.tex != 0 or self.prev_player != null)) self.dropPrev();
