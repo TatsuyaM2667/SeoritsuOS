@@ -96,7 +96,7 @@ const actions = [_]struct { a: Action, icon: []const u8, name: []const u8, desc:
     .{ .a = .poweroff, .icon = "\u{F0425}", .name = "電源オフ", .desc = "コンピュータの電源を切る", .keys = "shutdown poweroff" },
 };
 
-const Kind = enum { app, action, command, wallpaper, clip, dance };
+const Kind = enum { app, action, command, wallpaper, clip, dance, dance_song };
 const Result = struct { kind: Kind, idx: u32, score: i32 };
 
 pub const Launcher = struct {
@@ -385,12 +385,42 @@ pub const Launcher = struct {
                 const full = std.fmt.allocPrint(a, "{s}/{s}", .{ p, e.name }) catch continue;
                 var vb: [1024]u8 = undefined;
                 var ab: [1024]u8 = undefined;
-                if (character.danceFiles(full, &vb, &ab) != null) self.dances.append(full) catch {};
+                // 同じ名前は先に見つけた方だけ(曲を付けて dances へ写したものを、Downloads の元より先に)
+                var dup = false;
+                for (self.dances.items) |o| dup = dup or std.mem.eql(u8, std.fs.path.basename(o), e.name);
+                if (!dup and character.danceFiles(full, &vb, &ab) != null) self.dances.append(full) catch {};
             }
         }
     }
 
     /// ダンスを追加: VMD をファイル選択の画面から選び、同じフォルダの曲といっしょに ~/.local/share/ame-shell/dances/<フォルダ名> へ写して踊る
+    /// 曲を付けるダンス(ファイル選択の画面の結果を受け取るまで持っておく)
+    var song_for: [1024]u8 = undefined;
+    var song_for_len: usize = 0;
+
+    /// ダンスに曲を付ける: 曲をファイル選択の画面から選び、モーションといっしょに ~/.local/share/ame-shell/dances/<名前> へ写して踊る
+    fn addSong(app: *App, dance_dir: []const u8) void {
+        song_for_len = @min(dance_dir.len, song_for.len);
+        @memcpy(song_for[0..song_for_len], dance_dir[0..song_for_len]);
+        @import("portal.zig").openFile(app, "ダンスに曲を付ける", "曲(wav・flac・ogg・mp3・m4a・opus)", &.{ "*.wav", "*.flac", "*.ogg", "*.mp3", "*.m4a", "*.opus", "*.WAV", "*.FLAC", "*.MP3", "*.M4A" }, "Music", struct {
+            fn done(a: *App, path: []const u8) void {
+                _ = a;
+                const dir = song_for[0..song_for_len];
+                var vb: [1024]u8 = undefined;
+                var ab: [1024]u8 = undefined;
+                const df = character.danceFiles(dir, &vb, &ab) orelse return;
+                var pb: [1024]u8 = undefined;
+                var nb: [256]u8 = undefined;
+                var qb: [1024]u8 = undefined;
+                const p = std.fmt.bufPrintZ(&pb, "{s}", .{df.vmd}) catch return;
+                const n = std.fmt.bufPrintZ(&nb, "{s}", .{std.fs.path.basename(dir)}) catch return;
+                const q = std.fmt.bufPrintZ(&qb, "{s}", .{path}) catch return;
+                // dances の中のものなら曲だけ写す
+                sys.spawnDetachedArgs("d=\"$HOME/.local/share/ame-shell/dances/$2\"; mkdir -p \"$d\" && { [ \"${1%/*}\" = \"$d\" ] || cp \"$1\" \"$d/\"; } && cp \"$3\" \"$d/\" && ame-ctl character motion \"$d\" >/dev/null || ame-ctl notify \"曲を付けられませんでした\"", &.{ p.ptr, n.ptr, q.ptr });
+            }
+        }.done);
+    }
+
     fn addDance(app: *App) void {
         @import("portal.zig").openFile(app, "ダンスを追加(VMD)", "モーション(VMD)", &.{ "*.vmd", "*.VMD" }, "Downloads", struct {
             fn done(a: *App, path: []const u8) void {
@@ -445,6 +475,9 @@ pub const Launcher = struct {
                 if (sc >= 0) self.results.append(.{ .kind = .wallpaper, .idx = @intCast(i), .score = sc }) catch {};
             }
         } else if (isDanceQuery(q)) {
+            // 曲を付けた・追加したものがすぐ並ぶように、毎回探し直す(フォルダ 2 つの 1 段だけ)
+            self.dances.clearRetainingCapacity();
+            self.scanDances();
             const sp = std.mem.indexOfScalar(u8, q, ' ');
             const filt = if (sp) |i| std.mem.trim(u8, q[i..], " ") else "";
             if (character.dancing()) self.results.append(.{ .kind = .dance, .idx = @intCast(self.dances.items.len), .score = 1000 }) catch {};
@@ -453,6 +486,10 @@ pub const Launcher = struct {
             for (self.dances.items, 0..) |d, i| {
                 const sc = if (filt.len == 0) 0 else anim.fuzzy(filt, std.fs.path.basename(d));
                 if (sc >= 0) self.results.append(.{ .kind = .dance, .idx = @intCast(i), .score = sc }) catch {};
+                // 曲が無いダンス(モーションだけ配られていることが多い): 自分の持っている曲を付ける行も
+                var vb: [1024]u8 = undefined;
+                var ab: [1024]u8 = undefined;
+                if (sc >= 0) if (character.danceFiles(d, &vb, &ab)) |df| if (df.audio == null) self.results.append(.{ .kind = .dance_song, .idx = @intCast(i), .score = sc }) catch {};
             }
         } else if (isClipQuery(q)) {
             const sp = std.mem.indexOfScalar(u8, q, ' ');
@@ -727,6 +764,11 @@ pub const Launcher = struct {
                 return;
             },
             .clip => self.app.cliphist.copy(r.idx),
+            .dance_song => {
+                self.close();
+                addSong(self.app, self.dances.items[r.idx]);
+                return;
+            },
             .dance => {
                 if (r.idx > self.dances.items.len) {
                     self.close();
@@ -877,6 +919,14 @@ pub const Launcher = struct {
                 _ = cv.text(ix + 54, ry + 46, 12.5, sub, desc, .{ .max_w = w - 100 });
             },
             .wallpaper => {},
+            .dance_song => {
+                cv.rect(ix, iy, 38, 38, 11, acc.alpha(0.18));
+                _ = cv.text(ix + 19, iy + 27, 20, txt, "\u{F0388}", .{ .alignment = .center });
+                var nb: [300]u8 = undefined;
+                const nm = std.fmt.bufPrint(&nb, "{s} に曲を付ける", .{std.fs.path.basename(self.dances.items[res.idx])}) catch "曲を付ける";
+                _ = cv.text(ix + 54, ry + 26, 16, txt, nm, .{ .bold = true, .max_w = w - 100 });
+                _ = cv.text(ix + 54, ry + 46, 12.5, sub, "持っている曲を選ぶと、モーションといっしょに入れて踊る", .{ .max_w = w - 100 });
+            },
             .dance => {
                 const add = res.idx > self.dances.items.len;
                 if (add) {
