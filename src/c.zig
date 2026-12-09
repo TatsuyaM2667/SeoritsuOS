@@ -25,6 +25,7 @@ pub usingnamespace @cImport({
     @cInclude("sys/statvfs.h");
     @cInclude("sys/ioctl.h");
     @cInclude("locale.h");
+    @cInclude("iconv.h");
     // Wayland
     @cInclude("wayland-client.h");
     @cInclude("wayland-egl.h");

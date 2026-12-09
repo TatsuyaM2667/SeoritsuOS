@@ -374,6 +374,9 @@ const State = struct {
     global: []Mat = &.{},
     skin: []f32 = &.{},
     done: []bool = &.{},
+    /// 揺れ物を無しにしたときの骨の変換(揺れ物の「しぐさの形」。鎖が長くても、形からのずれが骨ごとに積もらないように)
+    aglobal: []Mat = &.{},
+    adone: []bool = &.{},
     bn: Bones = .{},
     has_blink: bool = false,
     lo: [3]f32 = .{ 0, 0, 0 },
@@ -390,6 +393,8 @@ const State = struct {
     colliders: []ach.spring.Collider = &.{},
     col_src: []ColSrc = &.{},
     col_t: f32 = -1,
+    /// 流しているモーション(VMD)
+    motion: ?Motion = null,
     // 時間
     time: f32 = 0,
     last_ms: u64 = 0,
@@ -732,6 +737,8 @@ fn upload() bool {
     st.bone_rows = @intCast((nb * 4 + BONE_TEX_W - 1) / BONE_TEX_W);
     st.global = ca.alloc(Mat, nb) catch return false;
     st.done = ca.alloc(bool, nb) catch return false;
+    st.aglobal = ca.alloc(Mat, nb) catch return false;
+    st.adone = ca.alloc(bool, nb) catch return false;
     st.skin = ca.alloc(f32, @as(usize, @intCast(st.bone_rows)) * BONE_TEX_W * 4) catch return false;
     @memset(st.skin, 0);
     c.glGenTextures(1, &st.bone_tex);
@@ -794,6 +801,10 @@ fn unload(app: *App) void {
         ca.free(st.textures);
         ca.free(st.global);
         ca.free(st.done);
+        ca.free(st.aglobal);
+        ca.free(st.adone);
+        st.aglobal = &.{};
+        st.adone = &.{};
         ca.free(st.skin);
         ca.free(st.cloth_w);
         ca.free(st.cloth_t);
@@ -801,6 +812,7 @@ fn unload(app: *App) void {
         st.cloth_t = &.{};
         st.prof_ok = false;
         freePhys();
+        stopMotion();
     }
     if (st.loaded) |l| {
         for (l.images) |img| if (img.px) |px| c.stbi_image_free(px);
@@ -1328,6 +1340,7 @@ fn basePose(t: f32) Pose {
 }
 
 fn localRot(i: usize, t: f32) Mat {
+    if (st.motion) |*mt| if (i < mt.rot.len) return mt.rot[i];
     const p = &st.pose;
     const b = st.bn;
     if (b.center == i) return rot(p.body[0], p.body[1], p.body[2]);
@@ -1364,6 +1377,140 @@ fn localRot(i: usize, t: f32) Mat {
         if (b.ankles[k] == i) return rot(p.ankle[k], 0, 0);
     }
     return ident();
+}
+
+// ---------------------------------------------------------------------------
+// モーション(MMD の VMD)の再生: ame-ctl character motion <xxx.vmd> | off。
+// 流している間は、しぐさ・歩き・腕の当たり判定の代わりに VMD の骨の回転と位置を使い、足ＩＫ などは IK で解く。
+// 揺れ物の物理はそのまま(揺れ物の骨に VMD のキーがあれば、それを「しぐさの形」にして揺らす)。表情はまばたき・笑いだけ
+// ---------------------------------------------------------------------------
+
+const Motion = struct {
+    arena: std.heap.ArenaAllocator,
+    mo: ach.vmd.Motion,
+    /// 骨ごとの VMD の骨の番号(-1 なら VMD に無い)
+    track: []i32,
+    rot: []Mat,
+    pos: [][3]f32,
+    blink: ?*const ach.vmd.MorphTrack,
+    smile: ?*const ach.vmd.MorphTrack,
+    t0: f32,
+};
+
+fn decodeSjis(a: std.mem.Allocator, s: []const u8) anyerror![]u8 {
+    return @import("../platform/sjis.zig").toUtf8(a, s);
+}
+
+/// VMD を読み込んで流し始める(繰り返す)。null で止める。読めなかったらエラーの文
+pub fn motion(app: *App, path: ?[]const u8) ?[]const u8 {
+    st.app = app;
+    stopMotion();
+    const p = path orelse {
+        sync(app);
+        return null;
+    };
+    const l = st.loaded orelse return "キャラクターが読み込まれていません";
+    const m = &l.model;
+    var arena = std.heap.ArenaAllocator.init(ca);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    const data = std.fs.cwd().readFileAlloc(a, p, 64 << 20) catch return "VMD を開けません";
+    const mo = ach.vmd.parse(a, data, decodeSjis) catch return "VMD として読めません";
+    const nb = m.bone_list.len;
+    const track = a.alloc(i32, nb) catch return "メモリが足りません";
+    var hit: usize = 0;
+    for (m.bone_list, track) |b, *tk| {
+        tk.* = -1;
+        for (mo.bones, 0..) |trk, j| if (std.mem.eql(u8, trk.name, b.name)) {
+            tk.* = @intCast(j);
+            hit += 1;
+            break;
+        };
+    }
+    if (hit == 0) {
+        arena.deinit();
+        return "このモデルの骨に合うキーがありません(別のモデル用の VMD かもしれません)";
+    }
+    st.motion = .{
+        .arena = arena,
+        .mo = mo,
+        .track = track,
+        .rot = a.alloc(Mat, nb) catch return "メモリが足りません",
+        .pos = a.alloc([3]f32, nb) catch return "メモリが足りません",
+        .blink = mo.morph("まばたき"),
+        .smile = mo.morph("笑い") orelse mo.morph("にこり"),
+        .t0 = st.time,
+    };
+    log.info("モーション: {s}(骨 {d}/{d}・{d} フレーム)", .{ std.fs.path.basename(p), hit, mo.bones.len, mo.last });
+    st.walking = false;
+    st.stride = 0;
+    st.gest = .none;
+    st.peek_pending = false;
+    sync(app);
+    return null;
+}
+
+fn stopMotion() void {
+    if (st.motion) |*mt| mt.arena.deinit();
+    st.motion = null;
+}
+
+pub fn motionOn() bool {
+    return st.motion != null;
+}
+
+/// 時刻 t の骨の回転と位置を VMD から取り、IK を解く(pose の前に)
+fn sampleMotion(m: *const pmx.Model, t: f32) void {
+    const mt = &(st.motion orelse return);
+    const last: f32 = @floatFromInt(@max(mt.mo.last, 1));
+    const f = @mod((t - mt.t0) * 30, last);
+    for (mt.track, mt.rot, mt.pos) |tk, *r, *p| {
+        if (tk < 0) {
+            r.* = ident();
+            p.* = .{ 0, 0, 0 };
+            continue;
+        }
+        const s = ach.vmd.sampleBone(mt.mo.bones[@intCast(tk)].keys, f);
+        r.* = ach.vmd.quatMat(s.rot);
+        p.* = s.pos;
+    }
+    if (mt.blink) |b| st.eyes = std.math.clamp(ach.vmd.sampleMorph(b.keys, f), 0, 1);
+    if (mt.smile) |s| st.smile = std.math.clamp(ach.vmd.sampleMorph(s.keys, f), 0, 1);
+    // IK(足ＩＫ → つま先ＩＫ の順。骨の番号の順)
+    const nb = m.bone_list.len;
+    for (m.bone_list, 0..) |b, i| {
+        const ik = b.ik orelse continue;
+        const n = ik.links.len;
+        if (n == 0 or n > 8 or ik.target < 0 or ik.target >= nb) continue;
+        // 鎖がつながっているもの(先端の親が links[0]、links[k] の親が links[k+1])だけ
+        var ok = m.bone_list[@intCast(ik.target)].parent == ik.links[0].bone;
+        for (ik.links, 0..) |lk, k| {
+            if (lk.bone < 0 or lk.bone >= nb) ok = false;
+            if (ok and k + 1 < n and m.bone_list[@intCast(lk.bone)].parent != ik.links[k + 1].bone) ok = false;
+        }
+        if (!ok) continue;
+        @memset(st.done, false);
+        const root = m.bone_list[@intCast(ik.links[n - 1].bone)];
+        const base = if (root.parent >= 0 and root.parent < nb) boneGlobal(m, @intCast(root.parent), t) else ident();
+        const gi = boneGlobal(m, i, t);
+        var offs: [8][3]f32 = undefined;
+        var rots: [8]Mat = undefined;
+        var lims: [8]?[2][3]f32 = undefined;
+        for (ik.links, 0..) |lk, k| {
+            const bi: usize = @intCast(lk.bone);
+            const bp = m.bone_list[bi].pos;
+            const pp = m.bone_list[@intCast(m.bone_list[bi].parent)].pos;
+            offs[k] = .{ bp[0] - pp[0] + mt.pos[bi][0], bp[1] - pp[1] + mt.pos[bi][1], bp[2] - pp[2] + mt.pos[bi][2] };
+            rots[k] = mt.rot[bi];
+            lims[k] = lk.limit;
+        }
+        const tp = m.bone_list[@intCast(ik.target)].pos;
+        const l0 = m.bone_list[@intCast(ik.links[0].bone)].pos;
+        ach.ik.solve(base, offs[0..n], .{ tp[0] - l0[0], tp[1] - l0[1], tp[2] - l0[2] }, rots[0..n], .{ gi[12], gi[13], gi[14] }, ik.loops, ik.angle, lims[0..n]);
+        for (ik.links, 0..) |lk, k| mt.rot[@intCast(lk.bone)] = rots[k];
+    }
+    @memset(st.done, false);
+    @memset(st.adone, false);
 }
 
 // ---------------------------------------------------------------------------
@@ -1449,14 +1596,13 @@ fn freePhys() void {
 /// 揺らす骨の、このコマの回転(親から見た)。g: 親の変換に、この骨の根元への移動を掛けたもの
 fn physRot(m: *const pmx.Model, i: usize, pi: usize, g: Mat, t: f32) Mat {
     const ph = &st.phys[pi];
-    const shaped = boneRot(m, i, t); // しぐさが作る形(ばねはここへ戻そうとする)
     const W = mul(translate(st.walk_x, 0, 0), rot(0, st.facing, 0));
     const hw = xform(W, .{ g[12], g[13], g[14] });
     const head = [3]f32{ hw[0], hw[1], hw[2] };
-    const dw = dir3(W, dir3(mul(g, shaped), ph.rest));
+    const dw = dir3(W, dir3(animGlobal(m, i, t), ph.rest)); // 揺れ物を無しにしたときの向き(親の揺れは含めない)
     const target = [3]f32{ head[0] + dw[0] * ph.s.len, head[1] + dw[1] * ph.s.len, head[2] + dw[2] * ph.s.len };
     if (st.col_t != t) updateColliders(m, t, W);
-    const tip = ph.s.step(head, target, t, st.hi[1] - st.lo[1], st.colliders);
+    const tip = ph.s.step(head, target, t, st.colliders);
     // 揺れた向き → 親から見た回転(休んだ向きから、今の向きへ)
     const now_m = dir3T(W, .{ tip[0] - head[0], tip[1] - head[1], tip[2] - head[2] });
     return rotFromTo(ph.rest, norm(dir3T(g, now_m)));
@@ -1491,15 +1637,34 @@ fn boneRot(m: *const pmx.Model, i: usize, t: f32) Mat {
     return localRot(i, t);
 }
 
+/// 揺れ物を無しにしたときの骨の変換(boneGlobal と同じ。揺らす骨も、しぐさの回転のまま)
+fn animGlobal(m: *const pmx.Model, i: usize, t: f32) Mat {
+    if (st.adone[i]) return st.aglobal[i];
+    const b = m.bone_list[i];
+    const off = centerOff(i, t);
+    const parent: ?usize = if (b.parent >= 0 and @as(usize, @intCast(b.parent)) < m.bone_list.len and @as(usize, @intCast(b.parent)) != i) @intCast(b.parent) else null;
+    st.adone[i] = true;
+    st.aglobal[i] = ident();
+    const g = if (parent) |p| blk: {
+        const pb = m.bone_list[p].pos;
+        break :blk mul(animGlobal(m, p, t), translate(b.pos[0] - pb[0] + off[0], b.pos[1] - pb[1] + off[1], b.pos[2] - pb[2] + off[2]));
+    } else translate(b.pos[0] + off[0], b.pos[1] + off[1], b.pos[2] + off[2]);
+    st.aglobal[i] = mul(g, boneRot(m, i, t));
+    return st.aglobal[i];
+}
+
+/// センターの骨を動かす量: 歩くと一歩ごとに上下し、体重を乗せる足の上へ腰が動く。立っていると呼吸。しぐさで浮く
+fn centerOff(i: usize, t: f32) [3]f32 {
+    if (st.motion) |*mt| return if (i < mt.pos.len) mt.pos[i] else .{ 0, 0, 0 };
+    if (st.bn.center != i) return .{ 0, 0, 0 };
+    const H = st.hi[1] - st.lo[1];
+    return .{ st.pose.hip[0] * H, st.pose.hip[1] * H + @sin(t * std.math.tau / 4.2) * 0.03 * (1 - st.stride), st.pose.hip[2] * H };
+}
+
 fn boneGlobal(m: *const pmx.Model, i: usize, t: f32) Mat {
     if (st.done[i]) return st.global[i];
     const b = m.bone_list[i];
-    var off = [3]f32{ 0, 0, 0 };
-    if (st.bn.center == i) {
-        // 歩くと一歩ごとに上下し、体重を乗せる足の上へ腰が動く。立っていると呼吸。しぐさで浮く
-        const H = st.hi[1] - st.lo[1];
-        off = .{ st.pose.hip[0] * H, st.pose.hip[1] * H + @sin(t * std.math.tau / 4.2) * 0.03 * (1 - st.stride), st.pose.hip[2] * H };
-    }
+    const off = centerOff(i, t);
     const parent: ?usize = if (b.parent >= 0 and @as(usize, @intCast(b.parent)) < m.bone_list.len and @as(usize, @intCast(b.parent)) != i) @intCast(b.parent) else null;
     // 親を先に(順番が逆でも、輪になっていても止まるように、先に印を付ける)
     st.done[i] = true;
@@ -1528,6 +1693,7 @@ fn resolveArms(m: *const pmx.Model, t: f32) void {
     var iter: usize = 0;
     while (iter < 4) : (iter += 1) {
         @memset(st.done, false);
+        @memset(st.adone, false);
         for (frames) |fr| if (fr) |i| {
             _ = boneGlobal(m, i, t);
         };
@@ -1591,8 +1757,9 @@ fn invRigid(s: Mat, p: [3]f32) [3]f32 {
 }
 
 fn pose(m: *const pmx.Model, t: f32) void {
-    resolveArms(m, t);
+    if (st.motion != null) sampleMotion(m, t) else resolveArms(m, t);
     @memset(st.done, false);
+    @memset(st.adone, false);
     for (m.bone_list, 0..) |b, i| {
         const sk = mul(boneGlobal(m, i, t), translate(-b.pos[0], -b.pos[1], -b.pos[2]));
         @memcpy(st.skin[i * 16 ..][0..16], &sk);
@@ -1639,6 +1806,12 @@ fn seatedNow() bool {
 
 /// 1 コマ分の振る舞い。look: カーソルの方の角度(yaw, pitch)。xmin…xmax: 歩ける範囲。front: 手前に出ているときの役目
 fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk: bool, front: ?FrontMode) void {
+    if (st.motion != null) { // モーションを流している間は、歩かず・しぐさもせず、こちらを向いて
+        st.last_dt = dt;
+        st.walking = false;
+        approach(&st.facing, 0, 1.4, dt);
+        return;
+    }
     const r = st.rng.random();
     st.last_dt = dt;
     const now = loop.nowMs();
