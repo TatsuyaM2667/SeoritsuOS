@@ -476,7 +476,7 @@ if [ "$have_autosuggest" = 0 ] && command -v zsh >/dev/null 2>&1; then
 fi
 if command -v zsh >/dev/null 2>&1; then
     if [ -f "$HOME/.zshrc" ]; then
-        info "zsh: 自分の ~/.zshrc を使います(ame-shell の設定は share/ame-shell/zsh/.zshrc)"
+        info "zsh: 自分の ~/.zshrc を使います(ame-shell の設定は share/ame-shell/zsh/.zshrc)。キャラクターにコマンドを知らせるには ~/.zshrc に: source /usr/local/share/ame-shell/zsh/ame-hooks.zsh"
     else
         info "zsh: ame-shell の設定で開きます(端末の中だけ。ログインシェルは変えません)"
     fi
