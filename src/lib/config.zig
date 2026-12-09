@@ -180,6 +180,8 @@ pub const Config = struct {
     char_chatter: bool = true,
     char_interact: bool = true,
     char_ai: bool = true,
+    /// 音楽が鳴っている間、グランドピアノを弾く
+    char_piano: bool = true,
     /// 一緒に作業(ポモドーロ)の作業・休憩の分
     char_pomo_work: u16 = 25,
     char_pomo_rest: u16 = 5,
@@ -549,6 +551,8 @@ fn apply(cfg: *Config, sec: []const u8, key: []const u8, val: []const u8, diag: 
             cfg.char_walk = boolean(val) orelse true;
         } else if (eq(u8, key, "companion")) {
             cfg.char_companion = boolean(val) orelse true;
+        } else if (eq(u8, key, "piano")) {
+            cfg.char_piano = boolean(val) orelse true;
         } else if (eq(u8, key, "ripple")) {
             cfg.char_ripple = boolean(val) orelse true;
         } else if (eq(u8, key, "follow")) {
@@ -625,8 +629,8 @@ test "ガラスの質感" {
 
 test "キャラクターの機能の切り替えとポモドーロ" {
     var d = Diag{};
-    const cfg = parse("character {\n  companion off\n  ripple off\n  follow off\n  pomodoro 50/10\n}\n", .{}, &d);
-    try std.testing.expect(!cfg.char_companion and !cfg.char_ripple and !cfg.char_follow and cfg.char_ai);
+    const cfg = parse("character {\n  companion off\n  ripple off\n  follow off\n  piano off\n  pomodoro 50/10\n}\n", .{}, &d);
+    try std.testing.expect(!cfg.char_companion and !cfg.char_ripple and !cfg.char_follow and !cfg.char_piano and cfg.char_ai);
     try std.testing.expectEqual(@as(u16, 50), cfg.char_pomo_work);
     try std.testing.expectEqual(@as(u16, 10), cfg.char_pomo_rest);
     try std.testing.expectEqual(@as(usize, 0), d.len);
