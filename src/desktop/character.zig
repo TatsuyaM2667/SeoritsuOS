@@ -922,7 +922,7 @@ fn mix(a: Pose, b: Pose, t: f32) Pose {
 }
 
 /// しぐさ(参考: 待機のモーション。蝶を指先にとまらせて見る・胸に手・後ろ手・手を高く上げる・椅子に腰かける)
-const Gesture = enum { none, butterfly, chest, clasp, reach, sit, bow, gaze, cheek, float, peek };
+const Gesture = enum { none, butterfly, chest, clasp, reach, sit, bow, gaze, cheek, float, peek, feel };
 
 fn ease(x: f32) f32 {
     const t = std.math.clamp(x, 0, 1);
@@ -979,6 +979,22 @@ fn gesturePose(g: Gesture, base: Pose, d: f32) Pose {
                 .head = .{ -0.35, 0, 0.12 },
             };
             p = mix(p, lie, r);
+        },
+        .feel => {
+            // 参考: 星の海を前に、右手をそっと胸に当てて目を閉じ、やがて両手を前へ差し伸べて、ひらいた手で何かを感じ取る
+            const heart = ease(d / 1.2) * (1 - ease((d - 3.0) / 1.3));
+            const open = ease((d - 3.0) / 1.5);
+            p.arm[R] = mixArr(p.arm[R], [3]f32{ 0.45, 0.55, 1.05 }, heart);
+            p.elbow[R] = mixArr(p.elbow[R], [2]f32{ 2.15, 0.35 }, heart);
+            p.wrist[R] = mixArr(p.wrist[R], [2]f32{ 0.15, 0 }, heart);
+            inline for (.{ L, R }, .{ 0.0, 0.7 }) |k, ph| {
+                p.arm[k] = mixArr(p.arm[k], FEEL_ARM, open);
+                p.elbow[k] = mixArr(p.elbow[k], FEEL_ELBOW, open);
+                // 指先がゆっくり揺れる(左右で少しずらす)
+                p.wrist[k] = mixArr(p.wrist[k], [2]f32{ FEEL_WRIST + @sin(d * 1.1 + ph) * 0.08, 0 }, open);
+            }
+            p.head = .{ -0.2 * heart + 0.12 * open, 0, 0.05 * heart };
+            p.upper = .{ -0.03 * heart + 0.03 * open, 0, 0 };
         },
         .peek => {
             // こちらを覗き込む: 二歩こちらへ寄って、手を後ろで組み、ひざを少し曲げて上体を前へ傾け、首をかしげて見上げるように微笑む。最後に二歩下がる
@@ -1079,6 +1095,11 @@ fn gesturePose(g: Gesture, base: Pose, d: f32) Pose {
 }
 
 /// 浮いてもたれている強さ(回り終える頃から。終わりの 2 秒で降りる)
+const FEEL_DUR: f32 = 10;
+const FEEL_ARM = [3]f32{ 1.35, 0, 1.0 };
+const FEEL_ELBOW = [2]f32{ 0.3, 0.2 };
+const FEEL_WRIST: f32 = -0.3;
+
 const PEEK_DUR: f32 = 7.5;
 const PEEK_ARM = [3]f32{ -0.6, 0.2, 1.1 };
 const PEEK_ELBOW = [2]f32{ 1.0, -0.5 };
@@ -1295,14 +1316,16 @@ fn resolveArms(m: *const pmx.Model, t: f32) void {
                 const r = invRigid(skinMat(m, bi), q);
                 if (r[1] < cut[fi] or r[1] >= cut[fi + 1]) continue;
                 const ring = st.prof[@intFromFloat(std.math.clamp((r[1] - st.lo[1]) / H * PROF_N, 0, PROF_N - 1))];
-                if (ring.rx <= 0 or ring.rz <= 0 or r[2] > ring.cz) continue; // 背中側は見ない(後ろで手を組むと背中のリボンに触れるのは自然)
-                const margin = H * 0.006; // 腕の太さのぶん
+                if (ring.rx <= 0 or ring.rz <= 0) continue;
+                const margin = H * 0.018; // 腕の太さのぶん(点は骨の芯なので)
                 const dx = (r[0] - ring.cx) / (ring.rx + margin);
                 const dz = (r[2] - ring.cz) / (ring.rz + margin);
+                if (dz > @abs(dx)) continue; // 背中側は見ない(後ろで手を組むと背中のリボンに触れるのは自然)。体の横に垂れた腕は肩ごと少し後ろにあるので、横は見る
                 const pen = 1 - @sqrt(dx * dx + dz * dz);
                 if (pen > worst) {
                     worst = pen;
-                    dir = if (@abs(dz) > @abs(dx)) (if (dz < 0) 1 else -1) else 0; // MMD の前は −Z
+                    // はっきり横なら外へ開き、それ以外は前へ出す(体の前で手を重ねる形を、外へ開いて崩さないように。MMD の前は −Z)
+                    dir = if (@abs(dx) > 1.5 * @abs(dz)) 0 else if (dz < 0) 1 else -1;
                 }
             };
             if (worst <= 0.02 or total[k] >= 0.45) continue;
@@ -1415,7 +1438,8 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
     approach(&st.piano, if (piano_on) 1 else 0, 1.6, dt);
     const playing = st.piano > 0.05;
     // 弾いている間はほとんど目を閉じ(ときどき開けて手元を見る)、浮いてもたれている間は目を伏せる
-    const float_eyes = if (st.gest == .float) floatRecline(t - st.gest_t) * 0.7 else 0;
+    // 目を伏せる: 浮いてもたれる間・胸に手を当てて感じ取る間
+    const float_eyes = if (st.gest == .float) floatRecline(t - st.gest_t) * 0.7 else if (st.gest == .feel) 0.9 * gestureWeight(t) else 0;
     approach(&st.eyes, @max(float_eyes, if (piano_on and @sin(t * 0.21) < 0.55) 0.85 * st.piano else 0), 3, dt);
 
     // ---- 移動 ----
@@ -2452,6 +2476,7 @@ fn startGesture(g: Gesture, t: f32) void {
         .cheek => 5.5,
         .float => 14,
         .peek => PEEK_DUR,
+        .feel => FEEL_DUR,
     };
 }
 
@@ -2480,7 +2505,7 @@ const Traits = struct {
     idle: [2]f32,
     /// しぐさの間(最短, ばらつき。秒)と、しぐさの好み(butterfly, chest, clasp, reach, sit, gaze, cheek, float)
     gest_gap: [2]f32,
-    weights: [9]f32,
+    weights: [10]f32,
     /// 胸を張る(+)・猫背(-)、ふだんの顔の向き(+ で上)
     chest: f32,
     head: f32,
@@ -2494,15 +2519,15 @@ const Traits = struct {
 
 const traits = [_]Traits{
     // おっとり: ゆっくり歩き、長く立ち止まる。指先を見つめる・椅子に腰かけるのが好き。よく首をかしげる
-    .{ .walk = 0.72, .step = 0.27, .idle = .{ 7, 10 }, .gest_gap = .{ 6, 9 }, .weights = .{ 3, 2, 1, 0.4, 2.6, 1, 1.2, 1, 1.4 }, .chest = -0.025, .head = -0.05, .tilt = 0.6, .glance = 1.4, .bounce = 0.8 },
+    .{ .walk = 0.72, .step = 0.27, .idle = .{ 7, 10 }, .gest_gap = .{ 6, 9 }, .weights = .{ 3, 2, 1, 0.4, 2.6, 1, 1.2, 1, 1.4, 1.2 }, .chest = -0.025, .head = -0.05, .tilt = 0.6, .glance = 1.4, .bounce = 0.8 },
     // 元気: 速く大きな歩幅で、すぐ次へ。手を高く上げるのが好き。よく見回し、弾んで歩く
-    .{ .walk = 1.45, .step = 0.34, .idle = .{ 2, 4 }, .gest_gap = .{ 5, 7 }, .weights = .{ 1, 0.5, 0.6, 3, 1.4, 0.6, 0.4, 0.8, 1.8 }, .chest = 0.03, .head = 0.04, .tilt = 0.35, .glance = 0.55, .bounce = 1.6 },
+    .{ .walk = 1.45, .step = 0.34, .idle = .{ 2, 4 }, .gest_gap = .{ 5, 7 }, .weights = .{ 1, 0.5, 0.6, 3, 1.4, 0.6, 0.4, 0.8, 1.8, 0.6 }, .chest = 0.03, .head = 0.04, .tilt = 0.35, .glance = 0.55, .bounce = 1.6 },
     // クール: 胸を張ってまっすぐ。しぐさは少なく、両手を前で重ねるくらい。首はかしげない
-    .{ .walk = 1.0, .step = 0.32, .idle = .{ 5, 9 }, .gest_gap = .{ 15, 15 }, .weights = .{ 0.4, 1, 3, 0.4, 0.2, 1.5, 0.2, 0.3, 0.5 }, .chest = 0.05, .head = 0, .tilt = 0.08, .glance = 1.7, .bounce = 0.55 },
+    .{ .walk = 1.0, .step = 0.32, .idle = .{ 5, 9 }, .gest_gap = .{ 15, 15 }, .weights = .{ 0.4, 1, 3, 0.4, 0.2, 1.5, 0.2, 0.3, 0.5, 0.8 }, .chest = 0.05, .head = 0, .tilt = 0.08, .glance = 1.7, .bounce = 0.55 },
     // 上品: 小さな歩幅でしとやかに。両手を重ねる・指先を見つめる・胸に手
-    .{ .walk = 0.85, .step = 0.25, .idle = .{ 4, 8 }, .gest_gap = .{ 8, 11 }, .weights = .{ 2.5, 2, 2.5, 0.8, 0.8, 1, 1.4, 0.6, 1.6 }, .chest = 0.035, .head = -0.03, .tilt = 0.4, .glance = 1.0, .bounce = 0.7 },
+    .{ .walk = 0.85, .step = 0.25, .idle = .{ 4, 8 }, .gest_gap = .{ 8, 11 }, .weights = .{ 2.5, 2, 2.5, 0.8, 0.8, 1, 1.4, 0.6, 1.6, 1.4 }, .chest = 0.035, .head = -0.03, .tilt = 0.4, .glance = 1.0, .bounce = 0.7 },
     // 静か: 騒がない観察者。浮いて滑るように、潮の満ち引きのような加減速で動く。指先を見つめる・両手を重ねる。よくこちらを見ている
-    .{ .walk = 0.62, .step = 0.3, .idle = .{ 7, 9 }, .gest_gap = .{ 9, 10 }, .weights = .{ 3, 1.5, 2, 0.3, 1.2, 2.6, 1.8, 2.4, 1.6 }, .chest = 0.02, .head = -0.02, .tilt = 0.45, .glance = 1.3, .bounce = 0.5, .glide = true },
+    .{ .walk = 0.62, .step = 0.3, .idle = .{ 7, 9 }, .gest_gap = .{ 9, 10 }, .weights = .{ 3, 1.5, 2, 0.3, 1.2, 2.6, 1.8, 2.4, 1.6, 2.2 }, .chest = 0.02, .head = -0.02, .tilt = 0.45, .glance = 1.3, .bounce = 0.5, .glide = true },
 };
 
 fn tr() *const Traits {
@@ -2514,7 +2539,7 @@ fn pickGesture(x: f32) Gesture {
     var sum: f32 = 0;
     for (w) |v| sum += v;
     var acc: f32 = 0;
-    const all = [_]Gesture{ .butterfly, .chest, .clasp, .reach, .sit, .gaze, .cheek, .float, .peek };
+    const all = [_]Gesture{ .butterfly, .chest, .clasp, .reach, .sit, .gaze, .cheek, .float, .peek, .feel };
     for (all, w) |g, v| {
         acc += v / sum;
         if (x < acc) return g;
