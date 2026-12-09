@@ -138,5 +138,6 @@ character {
   chatter on              // ビルド・テストの成否や長い作業のあとの一言
   interact on             // クリックで会釈・カーソルを置き続けると首をかしげる
   ai on                   // AI(Claude Code など)の作業と連動する
+  piano on                // 音楽が鳴っている間、グランドピアノを弾く
   pomodoro 25/5           // 一緒に作業(ポモドーロ)の作業/休憩の分
 }
