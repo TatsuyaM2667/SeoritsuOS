@@ -30,6 +30,8 @@ const cfgmod = @import("ame_lib").config;
 const icons = @import("../gfx/icons.zig");
 const character = @import("character.zig");
 const video = @import("video.zig");
+const scene = @import("scene.zig");
+const lib = @import("ame_lib");
 
 const SW: u32 = 720;
 const SH: u32 = 600;
@@ -238,6 +240,23 @@ pub const Launcher = struct {
                 const stem = if (is_vid) std.fmt.allocPrint(a, "{s}(ライブ)", .{std.fs.path.stem(ent.name)}) catch continue else a.dupe(u8, std.fs.path.stem(ent.name)) catch continue;
                 self.walls.append(.{ .name = stem, .path = full, .mode = if (is_vid) .video else .image }) catch {};
             }
+        }
+        self.scanStages();
+    }
+
+    /// MMD のステージ(~/.local/share/ame-shell/stages/<名前>。ame-character stage で入れたもの)。選ぶと壁紙になり、キャラクターがその床を歩く
+    fn scanStages(self: *Launcher) void {
+        const a = self.arena.allocator();
+        var pb: [512]u8 = undefined;
+        const root = lib.paths.dataFile(&pb, "stages") orelse return;
+        var dir = std.fs.cwd().openDir(root, .{ .iterate = true }) catch return;
+        defer dir.close();
+        var it = dir.iterate();
+        while (it.next() catch null) |ent| {
+            if (ent.kind != .directory and ent.kind != .sym_link) continue;
+            const full = std.fmt.allocPrint(a, "{s}/{s}", .{ root, ent.name }) catch continue;
+            const name = std.fmt.allocPrint(a, "{s}(3D ステージ)", .{ent.name}) catch continue;
+            self.walls.append(.{ .name = name, .path = full, .mode = .image }) catch {};
         }
     }
 
@@ -1424,7 +1443,16 @@ const IconWorker = struct {
                 if (std.fmt.bufPrintZ(&zb, "{s}", .{j.name})) |p| {
                     // 動画は ffmpeg で 1 コマ取り出した PNG から(GIF は stb_image で直接読める)
                     var tb: [600]u8 = undefined;
-                    const src = if (video.isVideoPath(p) and !std.ascii.endsWithIgnoreCase(p, ".gif")) video.thumbnail(p, &tb) else p;
+                    // ステージ(フォルダ)は、前に描いた絵かフォルダの中の画像から
+                    var sb: [1024]u8 = undefined;
+                    var sz: [1024]u8 = undefined;
+                    const stage_src: ?[:0]const u8 = if (std.fs.cwd().openDir(p, .{})) |d| blk: {
+                        var dd = d;
+                        dd.close();
+                        const s = scene.thumbSource(p, &sb) orelse break :blk null;
+                        break :blk std.fmt.bufPrintZ(&sz, "{s}", .{s}) catch null;
+                    } else |_| null;
+                    const src = if (stage_src) |s| s else if (video.isVideoPath(p) and !std.ascii.endsWithIgnoreCase(p, ".gif")) video.thumbnail(p, &tb) else p;
                     if (src) |sp| px = icons.decode(sp, THUMB_W, THUMB_H, true);
                 } else |_| {}
             } else {
