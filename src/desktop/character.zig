@@ -16,6 +16,7 @@ const Output = appmod.Output;
 const lib = @import("ame_lib");
 const stage = @import("stage.zig");
 const sys = @import("../platform/sys.zig");
+const sjis = @import("../platform/sjis.zig");
 const ach = @import("ame-character");
 const pmx = ach.pmx;
 const dir3 = ach.rot.dir3;
@@ -125,12 +126,16 @@ fn resolve(dir: []const u8, rel: []const u8, buf: []u8) ?[:0]const u8 {
         const p = std.fmt.bufPrint(buf[base_len..], "/{s}", .{part}) catch return null;
         cur = buf[0 .. base_len + p.len];
         std.fs.cwd().access(cur, .{}) catch {
-            // 大文字小文字だけ違う名前を探す
+            // 大文字小文字だけ違う名前・名前を変換せずに展開した zip の Shift-JIS(日本)・GBK(中国)のバイトの名前を探す
             var d = std.fs.cwd().openDir(buf[0..base_len], .{ .iterate = true }) catch return null;
             defer d.close();
             var di = d.iterate();
             const found = while (di.next() catch null) |ent| {
                 if (std.ascii.eqlIgnoreCase(ent.name, part)) break ent.name;
+                if (std.unicode.utf8ValidateSlice(ent.name)) continue;
+                var db: [512]u8 = undefined;
+                if (sjis.decode("SHIFT_JIS", ent.name, &db)) |x| if (std.ascii.eqlIgnoreCase(x, part)) break ent.name;
+                if (sjis.decode("GBK", ent.name, &db)) |x| if (std.ascii.eqlIgnoreCase(x, part)) break ent.name;
             } else return null;
             const q = std.fmt.bufPrint(buf[base_len..], "/{s}", .{found}) catch return null;
             cur = buf[0 .. base_len + q.len];
@@ -405,6 +410,10 @@ const State = struct {
     // 歩く: 立ち止まる → 向きを変えて歩き出す(だんだん速く)→ 着く手前でゆっくりになって止まる → 正面へ向き直る
     placed: bool = false,
     walk_x: f32 = 0,
+    /// 奥行き(+ が奥。遠いほど小さく写る)と、その行き先・歩き始めた所
+    walk_z: f32 = 0,
+    target_z: f32 = 0,
+    walk_zfrom: f32 = 0,
     target_x: f32 = 0,
     walking: bool = false,
     /// 体の向き(Y 回り。0 = 正面。+ で -X を向く)と、その目標
@@ -519,6 +528,8 @@ const State = struct {
     float_from: f32 = 0,
     /// 戻ってきたユーザーを、次に止まったとき覗き込む
     peek_pending: bool = false,
+    /// 浮いて滑る(足を着かず、足元に水の輪)。キャラクターのフォルダの ame-character.conf に「glide」の行があるときだけ
+    own_glide: bool = false,
     // ピアノの形(~/.local/share/ame-shell/props/piano.stl があれば。無ければ箱で組む): 読んだか・頂点の数・外枠・置き方
     stl_tried: bool = false,
     stl_vao: c.GLuint = 0,
@@ -528,6 +539,11 @@ const State = struct {
     stl_hi: [3]f32 = .{ 0, 0, 0 },
     stl_place: ?Mat = null,
     fx_ranges: [2][2]c.GLint = .{ .{ 0, 0 }, .{ 0, 0 } },
+    /// 足音の水紋: 置いた所(ワールド)と時刻・足が床に着いているか・最後に調べた時刻
+    steps: [12][4]f32 = [_][4]f32{.{ 0, 0, 0, -100 }} ** 12,
+    step_i: usize = 0,
+    foot_down: [2]bool = .{ true, true },
+    step_t: f32 = -1,
     fbos: [4]Fbo = [_]Fbo{.{}} ** 4,
 };
 var st: State = .{};
@@ -1278,7 +1294,7 @@ fn basePose(t: f32) Pose {
     }
     p.head = .{ tt.head, @sin(ph) * w * 0.05, @sin(t * std.math.tau / 9.0) * 0.02 * still };
     p.hip = .{ st.shift * 0.012 * still + @sin(ph) * 0.006 * w, @abs(@sin(ph)) * 0.012 * w * tt.bounce, 0 };
-    if (tt.glide) {
+    if (st.own_glide) {
         // 浮いている: いつも少し浮いてゆるやかに上下し、つま先は下へ。滑っている間は足が少し後ろへ流れ、腕は体から少し離れる
         const g = st.glide;
         p.hip[1] += 0.012 + @sin(t * 1.1) * 0.004 + g * 0.008;
@@ -1373,6 +1389,7 @@ pub fn dance(app: *App, dir: []const u8) ?[]const u8 {
     mt.wait = true; // 真ん中へ歩いてから(behave)
     if (files.audio) |au| mt.audio = mt.arena.allocator().dupeZ(u8, au) catch null;
     log.info("ダンス: {s}(曲: {s})", .{ std.fs.path.basename(dir), if (files.audio) |a| std.fs.path.basename(a) else "なし" });
+    sync(app);
     return null;
 }
 
@@ -1521,6 +1538,7 @@ fn sampleMotion(m: *const pmx.Model, t: f32) void {
     // ダンスは最後まで踊ったら止める(曲も)
     if (!mt.loop and (t - mt.t0) * 30 > last + 15) {
         stopMotion();
+        if (st.app) |a| if (ensureTimer(a)) |tm| tm.arm(1, 0); // 片付けていたパネルを戻す(描画の外で sync)
         return;
     }
     const f = if (mt.loop) @mod((t - mt.t0) * 30, last) else @min((t - mt.t0) * 30, last);
@@ -1656,7 +1674,7 @@ fn freePhys() void {
 /// 揺らす骨の、このコマの回転(親から見た)。g: 親の変換に、この骨の根元への移動を掛けたもの
 fn physRot(m: *const pmx.Model, i: usize, pi: usize, g: Mat, t: f32) Mat {
     const ph = &st.phys[pi];
-    const W = mul(translate(st.walk_x, 0, 0), rot(0, st.facing, 0));
+    const W = mul(translate(st.walk_x, 0, st.walk_z), rot(0, st.facing, 0));
     const hw = xform(W, .{ g[12], g[13], g[14] });
     const head = [3]f32{ hw[0], hw[1], hw[2] };
     const dw = dir3(W, dir3(animGlobal(m, i, t), ph.rest)); // 揺れ物を無しにしたときの向き(親の揺れは含めない)
@@ -1923,18 +1941,21 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         var tx = xmin + r.float(f32) * (xmax - xmin);
         if (@abs(tx - st.walk_x) < (xmax - xmin) * 0.2) tx = if (st.walk_x > (xmin + xmax) / 2) xmin + (xmax - xmin) * 0.15 else xmax - (xmax - xmin) * 0.15;
         st.target_x = tx;
+        // 奥行き: 半分は手前へ戻り、半分は奥へ(遠くでは小さく写る。身長の 2 倍まで = 半分ほどの大きさ)
+        st.target_z = if (r.boolean()) 0 else r.float(f32) * H * 2.0; // カメラは - の側にいるので + が奥
+        st.walk_zfrom = st.walk_z;
         st.walking = true;
         st.walk_from = st.walk_x;
         st.walk_t0 = t;
         // 浮いて滑るときの所要時間(平均の速さは最高の 2/π)
-        st.walk_dur = @abs(tx - st.walk_x) / (H * 0.13 * tr().walk * speed_k) * 1.57;
+        st.walk_dur = std.math.hypot(tx - st.walk_x, st.target_z - st.walk_z) / (H * 0.13 * tr().walk * speed_k) * 1.57;
     }
-    if (st.walking and tr().glide) {
+    if (st.walking and st.own_glide) {
         // 浮いて滑る: 体ごとゆっくり向きを変え(足踏みしない)、一呼吸おいてから、潮の満ち引きのような加減速で
-        const dir: f32 = if (st.target_x >= st.walk_from) 1 else -1;
-        approach(&st.facing, -dir * 0.95, 1.4, dt);
+        approach(&st.facing, walkFacing(st.target_x - st.walk_from, st.target_z - st.walk_zfrom) * (0.95 / (std.math.pi / 2.0)), 1.4, dt);
         const p = std.math.clamp((t - st.walk_t0 - 0.8) / @max(st.walk_dur, 0.5), 0, 1);
         st.walk_x = st.walk_from + (st.target_x - st.walk_from) * (1 - @cos(p * std.math.pi)) / 2;
+        st.walk_z = st.walk_zfrom + (st.target_z - st.walk_zfrom) * (1 - @cos(p * std.math.pi)) / 2;
         st.glide = @sin(p * std.math.pi);
         if (p >= 1) {
             st.walking = false;
@@ -1942,10 +1963,10 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         }
     } else if (st.walking) {
         const dx = st.target_x - st.walk_x;
-        const dist = @abs(dx);
-        const dir: f32 = if (dx >= 0) 1 else -1;
-        // 向きを変える間は、その場で小さく足踏みする
-        const want = -dir * 1.35;
+        const dz = st.target_z - st.walk_z;
+        const dist = std.math.hypot(dx, dz);
+        // 向きを変える間は、その場で小さく足踏みする(奥へ歩くときは背中を見せる)
+        const want = walkFacing(dx, dz) * (1.35 / (std.math.pi / 2.0));
         const before = st.facing;
         approach(&st.facing, want, 4, dt);
         const turning = @abs(want - st.facing) > 0.3;
@@ -1953,7 +1974,9 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         const target_stride: f32 = if (turning) 0.25 else std.math.clamp(dist / (H * 0.3), 0.35, 1);
         approach(&st.stride, target_stride, 3, dt);
         const speed: f32 = if (turning) 0 else H * 0.13 * tr().walk * speed_k * st.stride;
-        st.walk_x += dir * @min(speed * dt, dist);
+        const k = @min(speed * dt, dist) / @max(dist, 1e-6);
+        st.walk_x += dx * k;
+        st.walk_z += dz * k;
         // 歩いた距離で足を動かす(足が滑って見えないように)。向きを変える間は回った分だけ
         st.phase += speed * dt / (H * tr().step) * std.math.pi + @abs(st.facing - before) * 2.0;
         if (dist < 0.002) {
@@ -1977,8 +2000,8 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         // 横の窓(ファイルマネージャー・エディタ)を操作する間は、窓の方へ体を向ける(顔は見えるくらいに)
         if (st.gest == .operate) face = -0.85 * st.stage_side;
         const before = st.facing;
-        approach(&st.facing, face, if (tr().glide) 1.4 else 2.5, dt);
-        if (!tr().glide) st.phase += @abs(st.facing - before) * 2.0;
+        approach(&st.facing, face, if (st.own_glide) 1.4 else 2.5, dt);
+        if (!st.own_glide) st.phase += @abs(st.facing - before) * 2.0;
     }
     // 浮くしぐさ: 体ごと右回りに回る
     if (st.gest == .float) st.facing = st.float_from + floatSpin(t - st.gest_t);
@@ -2013,17 +2036,19 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
     if (st.motion) |*mt| if (mt.wait) {
         const mid = (xmin + xmax) / 2;
         st.gest_at = t + 5;
-        if (desk or @abs(st.walk_x - mid) <= H * 0.03) {
+        if (desk or (@abs(st.walk_x - mid) <= H * 0.03 and @abs(st.walk_z) <= H * 0.03)) {
             if (desk or (st.stride < 0.05 and st.glide < 0.05 and st.gest == .none)) {
                 st.walking = false;
                 startDance(mt, t, xmin, xmax, H);
             }
-        } else if (!st.walking or st.target_x != mid) {
+        } else if (!st.walking or st.target_x != mid or st.target_z != 0) {
             st.target_x = mid;
             st.walking = true;
             st.walk_from = st.walk_x;
             st.walk_t0 = t;
-            st.walk_dur = @abs(mid - st.walk_x) / (H * 0.13 * tr().walk * speed_k) * 1.57;
+            st.target_z = 0; // 手前へ戻ってから
+            st.walk_zfrom = st.walk_z;
+            st.walk_dur = std.math.hypot(mid - st.walk_x, st.walk_z) / (H * 0.13 * tr().walk * speed_k) * 1.57;
         }
     };
     // 覗き込む(しぐさで選ばれた・戻ってきたユーザーを迎える・ame-ctl から): 画面の真ん中へ歩いてから
@@ -2031,13 +2056,15 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         const mid = (xmin + xmax) / 2;
         if (st.gest == .peek) {
             st.peek_pending = false;
-        } else if (@abs(st.walk_x - mid) > H * 0.03) {
-            if (!st.walking or st.target_x != mid) {
+        } else if (@abs(st.walk_x - mid) > H * 0.03 or @abs(st.walk_z) > H * 0.03) {
+            if (!st.walking or st.target_x != mid or st.target_z != 0) {
                 st.target_x = mid;
                 st.walking = true;
                 st.walk_from = st.walk_x;
                 st.walk_t0 = t;
-                st.walk_dur = @abs(mid - st.walk_x) / (H * 0.13 * tr().walk * speed_k) * 1.57;
+                st.target_z = 0; // 手前へ戻ってから
+                st.walk_zfrom = st.walk_z;
+                st.walk_dur = std.math.hypot(mid - st.walk_x, st.walk_z) / (H * 0.13 * tr().walk * speed_k) * 1.57;
             }
         } else if (st.stride < 0.05 and st.glide < 0.05) {
             st.walking = false;
@@ -2129,6 +2156,7 @@ fn ensureReady(app: *App) bool {
             st.path_len = @min(path.len, st.path.len);
             @memcpy(st.path[0..st.path_len], path[0..st.path_len]);
             st.persona = personaFor(path);
+            st.own_glide = ownGlide(path);
             var tb: [512]u8 = undefined;
             st.thumb_done = if (thumbPath(path, &tb)) |tp| (std.fs.cwd().access(tp, .{}) catch null) != null else true;
             const owned = ca.dupe(u8, path) catch return false;
@@ -2189,7 +2217,7 @@ fn peekZoom(cam: *Cam) void {
     const near = peekNear(st.time - st.gest_t);
     if (near < 0.001) return;
     const H = st.hi[1] - st.lo[1];
-    const q = xform(cam.vp, .{ st.walk_x, st.lo[1] + H * 0.72, 0 });
+    const q = xform(cam.vp, .{ st.walk_x, st.lo[1] + H * 0.72, st.walk_z });
     if (q[3] <= 0.001) return;
     const fx = q[0] / q[3];
     const fy = q[1] / q[3];
@@ -2372,11 +2400,11 @@ pub fn draw(app: *App, out: *Output, pw: c_int, ph: c_int, ptr: ?[2]f32, cv: ?*g
     // 歩ける範囲は画面の端から少し内側まで(画面の x = x / hw + side)
     const xmin = (-0.75 - side) * cam.hw;
     const xmax = (0.75 - side) * cam.hw;
-    const model = mul(translate(st.walk_x, 0, 0), rot(0, st.facing, 0));
+    const model = mul(translate(st.walk_x, 0, st.walk_z), rot(0, st.facing, 0));
     const sc: f32 = @floatFromInt(@max(out.scale, 1));
     const look: ?[2]f32 = if (ptr) |p| (if (app.cfg.char_look) lookAngles(cam.vp, model, pw, ph, .{ p[0] * sc, p[1] * sc }) else null) else null;
     behave(dt, st.time, st.hi[1] - st.lo[1], xmin, xmax, look, app.cfg.char_walk, null);
-    render(app, out, pw, ph, cam, mul(translate(st.walk_x, 0, 0), rot(0, st.facing, 0)), 1);
+    render(app, out, pw, ph, cam, mul(translate(st.walk_x, 0, st.walk_z), rot(0, st.facing, 0)), 1);
     // クリック・ホバーの当たり判定: 体の外枠を画面に写した矩形(論理座標)
     {
         var r = [4]f32{ 1e9, 1e9, -1e9, -1e9 };
@@ -2393,7 +2421,7 @@ pub fn draw(app: *App, out: *Output, pw: c_int, ph: c_int, ptr: ?[2]f32, cv: ?*g
         st.hit_out = out;
     }
     // 横の窓(擬似的なファイルマネージャー・エディタ): 体の横、画面の真ん中の側に。右手の指先から光の線を引く
-    if (cv) |canvas| if (stage.active(st.time)) {
+    if (cv) |canvas| if (stage.active(st.time) and !dancing()) {
         const W = @as(f32, @floatFromInt(pw)) / sc;
         const Hs = @as(f32, @floatFromInt(ph)) / sc;
         const cx = st.hit[0] + st.hit[2] / 2;
@@ -2497,6 +2525,7 @@ fn followWanted(now: u64) bool {
 /// いま手前に出ているべき役目(強い順)
 fn wantFront(app: *App) ?FrontMode {
     if (!hasModel(app)) return null;
+    if (dancing()) return null; // 踊っている間は手前のパネルを片付ける(踊り終えたら onTimer の sync で戻す)
     const now = loop.nowMs();
     if (st.task.active and now -| st.task.start_ms >= SHOW_AFTER_MS and !stage.busy(st.time)) return .task; // 横の窓で操作している間は、手前に出ない
     if (st.task.done_ms != 0 and now -| st.task.done_ms < STAY_AFTER_MS) return .task;
@@ -3035,6 +3064,7 @@ pub fn pointerEvent(app: *App, out: *const Output, kind: surface.PointerKind, x:
         if (b[2] > 0 and x >= b[0] and x <= b[0] + b[2] and y >= b[1] and y <= b[1] + b[3]) {
             stopMotion();
             for (app.outputs.items) |o| if (o.wall) |w| w.characterChanged();
+            sync(app); // 片付けていたパネルを戻す
             return;
         }
     }
@@ -3063,6 +3093,11 @@ pub fn pointerEvent(app: *App, out: *const Output, kind: surface.PointerKind, x:
         },
         else => {},
     }
+}
+
+/// 歩く向き (dx, dz) へ体を向ける角度(0 = こちら向き・-π/2 = 右・±π = 背中)
+fn walkFacing(dx: f32, dz: f32) f32 {
+    return -std.math.atan2(dx, -dz); // - z がこちら(カメラ)の方
 }
 
 fn startGesture(g: Gesture, t: f32) void {
@@ -3126,8 +3161,6 @@ const Traits = struct {
     tilt: f32,
     glance: f32,
     bounce: f32,
-    /// 歩かずに浮いて滑るように動く(地面を蹴らない。足は少し後ろへ流れ、つま先は下を向く)
-    glide: bool = false,
 };
 
 const traits = [_]Traits{
@@ -3140,7 +3173,7 @@ const traits = [_]Traits{
     // 上品: 小さな歩幅でしとやかに。両手を重ねる・指先を見つめる・胸に手
     .{ .walk = 0.85, .step = 0.25, .idle = .{ 4, 8 }, .gest_gap = .{ 8, 11 }, .weights = .{ 2.5, 2, 2.5, 0.8, 0.8, 1, 1.4, 0.6, 1.6, 1.4 }, .chest = 0.035, .head = -0.03, .tilt = 0.4, .glance = 1.0, .bounce = 0.7 },
     // 静か: 騒がない観察者。浮いて滑るように、潮の満ち引きのような加減速で動く。指先を見つめる・両手を重ねる。よくこちらを見ている
-    .{ .walk = 0.62, .step = 0.3, .idle = .{ 7, 9 }, .gest_gap = .{ 9, 10 }, .weights = .{ 3, 1.5, 2, 0.3, 1.2, 2.6, 1.8, 2.4, 1.6, 2.2 }, .chest = 0.02, .head = -0.02, .tilt = 0.45, .glance = 1.3, .bounce = 0.5, .glide = true },
+    .{ .walk = 0.62, .step = 0.3, .idle = .{ 7, 9 }, .gest_gap = .{ 9, 10 }, .weights = .{ 3, 1.5, 2, 0.3, 1.2, 2.6, 1.8, 2.4, 1.6, 2.2 }, .chest = 0.02, .head = -0.02, .tilt = 0.45, .glance = 1.3, .bounce = 0.5 },
 };
 
 fn tr() *const Traits {
@@ -3166,6 +3199,35 @@ fn personaFile(buf: []u8) ?[]const u8 {
 }
 
 /// そのモデルの性格。決めていなければ、名前から決まった 1 つ(キャラクターごとに違う動きになるように)
+/// キャラクターの根のフォルダ(characters/<名前>。.pmx が中の入れ子にあっても)。その外なら .pmx のあるフォルダ
+pub fn charRoot(model: []const u8, buf: []u8) []const u8 {
+    const dir = std.fs.path.dirname(model) orelse return model;
+    const base = lib.paths.dataFile(buf, "characters") orelse return dir;
+    if (!std.mem.startsWith(u8, dir, base) or dir.len <= base.len + 1 or dir[base.len] != (std.fs.path.sep)) return dir;
+    const rest = dir[base.len + 1 ..];
+    return dir[0 .. base.len + 1 + (std.mem.indexOfScalar(u8, rest, std.fs.path.sep) orelse rest.len)];
+}
+
+/// いま出しているキャラクターだけのモーションのフォルダ(characters/<名前>/motions)
+pub fn ownMotions(buf: []u8) ?[]const u8 {
+    if (st.path_len == 0) return null;
+    var rb: [512]u8 = undefined;
+    const root = charRoot(st.path[0..st.path_len], &rb);
+    return std.fmt.bufPrint(buf, "{s}/motions", .{root}) catch null;
+}
+
+/// キャラクター固有の挙動: 根のフォルダの ame-character.conf の行(いまは「glide」= 浮いて滑る)
+fn ownGlide(model: []const u8) bool {
+    var rb: [512]u8 = undefined;
+    var pb: [600]u8 = undefined;
+    const p = std.fmt.bufPrint(&pb, "{s}/ame-character.conf", .{charRoot(model, &rb)}) catch return false;
+    const data = std.fs.cwd().readFileAlloc(ca, p, 1 << 16) catch return false;
+    defer ca.free(data);
+    var it = std.mem.tokenizeAny(u8, data, "\r\n");
+    while (it.next()) |line| if (std.mem.eql(u8, std.mem.trim(u8, line, " \t"), "glide")) return true;
+    return false;
+}
+
 pub fn personaFor(model: []const u8) Persona {
     var pb: [512]u8 = undefined;
     if (personaFile(&pb)) |p| if (std.fs.cwd().readFileAlloc(ca, p, 1 << 20)) |data| {
@@ -3587,7 +3649,7 @@ var fx_key: ?*const anyopaque = null;
 
 fn fxOn(app: *App) [2]bool {
     const lite = fx_cost > FX_HEAVY_MS;
-    return .{ app.cfg.char_companion and !lite, app.cfg.char_ripple and !lite and tr().glide };
+    return .{ app.cfg.char_companion and !lite, app.cfg.char_ripple and !lite };
 }
 
 fn add3(a: [3]f32, b: [3]f32, k: f32) [3]f32 {
@@ -3640,6 +3702,27 @@ fn handTip(model: Mat, k: usize, H: f32) [3]f32 {
 }
 
 /// 伴侶を動かし、伴侶と水紋の三角形を作る。戻り値: 描くものの外枠(ワールド座標)
+/// 足が床に着いた瞬間を見つけて、そこに水紋を置く(1 コマに 1 回。足首の高さが床の近くへ下りたとき)
+fn footfalls(model: Mat, H: f32, t: f32) void {
+    if (t == st.step_t) return; // 画面が 2 つあっても 1 回だけ
+    st.step_t = t;
+    const l = st.loaded orelse return;
+    for (0..2) |k| {
+        const ai = st.bn.ankles[k] orelse continue;
+        const p = bonePos(ai) orelse continue;
+        const rest = l.model.bone_list[ai].pos[1] - st.lo[1]; // 立っているときの足首の高さ
+        const h = p[1] - st.lo[1] - rest;
+        // 上げた・下ろしたは間を空けて決める(床すれすれで何度も出ないように)
+        if (st.foot_down[k] and h > H * 0.03) st.foot_down[k] = false;
+        if (!st.foot_down[k] and h < H * 0.012) {
+            st.foot_down[k] = true;
+            const w = xform(model, .{ p[0], st.lo[1], p[2] });
+            st.steps[st.step_i] = .{ w[0], w[1], w[2], t };
+            st.step_i = (st.step_i + 1) % st.steps.len;
+        }
+    }
+}
+
 fn buildFx(app: *App, key: *const anyopaque, model: Mat, eye: [3]f32) ?[2][3]f32 {
     const on = fxOn(app);
     st.fx.clearRetainingCapacity();
@@ -3663,7 +3746,42 @@ fn buildFx(app: *App, key: *const anyopaque, model: Mat, eye: [3]f32) ?[2][3]f32
         }
     }.put;
     if (on[1]) {
-        // 水紋: 足元の水面に広がって消える 3 つの輪
+        // 足音の水紋: 足が床に着いた所から、細い輪が 2 つ広がって消える(歩く・踊るとき)
+        const RLIFE: f32 = 2.2;
+        const SEG = 32;
+        footfalls(model, H, t);
+        var live: usize = 0;
+        for (st.steps) |sp| {
+            if (t - sp[3] < RLIFE) live += 1;
+        }
+        st.fx.ensureUnusedCapacity(ca, live * 2 * SEG * 6 * 6) catch return null;
+        for (st.steps) |sp| {
+            const age = t - sp[3];
+            if (age < 0 or age >= RLIFE) continue;
+            const cpos = [3]f32{ sp[0], sp[1], sp[2] };
+            var nn = [3]f32{ eye[0] - cpos[0], eye[1] - cpos[1], eye[2] - cpos[2] };
+            const nl = @sqrt(nn[0] * nn[0] + nn[1] * nn[1] + nn[2] * nn[2]);
+            for (&nn) |*v| v.* /= @max(nl, 1e-4);
+            for (0..2) |ri| {
+                const ph = std.math.clamp(age / RLIFE - @as(f32, @floatFromInt(ri)) * 0.18, 0, 1);
+                if (ph <= 0) continue;
+                const r0 = H * (0.02 + 0.24 * (1 - (1 - ph) * (1 - ph))); // 初めは速く、だんだんゆっくり広がる
+                const r1 = r0 + H * (0.003 + 0.012 * (1 - ph)); // 広がるほど細く(消えていく)
+                for (0..SEG) |s| {
+                    const a0 = @as(f32, @floatFromInt(s)) / SEG * std.math.tau;
+                    const a1 = @as(f32, @floatFromInt(s + 1)) / SEG * std.math.tau;
+                    const p00 = [3]f32{ cpos[0] + @cos(a0) * r0, cpos[1], cpos[2] + @sin(a0) * r0 };
+                    const p01 = [3]f32{ cpos[0] + @cos(a0) * r1, cpos[1], cpos[2] + @sin(a0) * r1 };
+                    const p10 = [3]f32{ cpos[0] + @cos(a1) * r0, cpos[1], cpos[2] + @sin(a1) * r0 };
+                    const p11 = [3]f32{ cpos[0] + @cos(a1) * r1, cpos[1], cpos[2] + @sin(a1) * r1 };
+                    for ([_][3]f32{ p00, p01, p11, p00, p11, p10 }) |p| vert(&st.fx, p, nn);
+                }
+            }
+            Grow.by(&lo, &hi, cpos, H * 0.28);
+        }
+    }
+    if (on[1] and st.own_glide) {
+        // 浮いて滑る(足を着かない)性格: 足元の水面にいつも広がって消える 3 つの輪
         const ctr = xform(model, .{ 0, st.lo[1], 0 });
         const cpos = [3]f32{ ctr[0], ctr[1], ctr[2] };
         var nn = [3]f32{ eye[0] - cpos[0], eye[1] - cpos[1], eye[2] - cpos[2] };
@@ -3685,9 +3803,9 @@ fn buildFx(app: *App, key: *const anyopaque, model: Mat, eye: [3]f32) ?[2][3]f32
                 for ([_][3]f32{ p00, p01, p11, p00, p11, p10 }) |p| vert(&st.fx, p, nn);
             }
         }
-        st.fx_ranges[0] = .{ 0, @intCast(st.fx.items.len / 6) };
         Grow.by(&lo, &hi, cpos, H * 0.33);
-    } else st.fx_ranges[0] = .{ 0, 0 };
+    }
+    st.fx_ranges[0] = .{ 0, @intCast(st.fx.items.len / 6) };
     if (on[0]) {
         // 伴侶: 行き先へばねで追う(動いている間は少し遅れてついてくる)
         const target = companionTarget(model, H, t);
@@ -3768,7 +3886,7 @@ fn drawFx(which: u1, vp: Mat, eye: [3]f32) void {
     const acc = if (st.app) |app| theme.accent(app) else anim.Color.hex(0x8ab4ff);
     c.glDepthMask(c.GL_FALSE);
     if (which == 0) {
-        c.glUniform4f(c.glGetUniformLocation(P, "u_col"), 0.55 + acc.r * 0.3, 0.75 + acc.g * 0.2, 0.95, 0.10);
+        c.glUniform4f(c.glGetUniformLocation(P, "u_col"), 0.55 + acc.r * 0.3, 0.75 + acc.g * 0.2, 0.95, 0.25);
         c.glUniform1f(c.glGetUniformLocation(P, "u_emit"), 0.6);
     } else {
         // 明滅: 作業中は経過につれて少しずつ速く。一緒に作業のときは進み具合
