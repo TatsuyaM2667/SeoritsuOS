@@ -371,12 +371,15 @@ pub const Launcher = struct {
     // ---------------------------------------------------------------------
 
     /// クリップボードの履歴: 「>クリップ」(の後ろの語で絞り込む)
-    /// ダンスを置くフォルダ(~/.local/share/ame-shell/dances)と ~/Downloads の、VMD の入ったフォルダ
+    /// ダンスの入ったフォルダを、いまのキャラクターだけのもの(characters/<名前>/motions)→ みんなの(motions)→ 前の置き場(dances)→ ~/Downloads の順に
     fn scanDances(self: *Launcher) void {
         const a = self.arena.allocator();
         const home = std.posix.getenv("HOME") orelse return;
-        for ([_][]const u8{ ".local/share/ame-shell/dances", "Downloads" }) |sub| {
-            const p = std.fmt.allocPrint(a, "{s}/{s}", .{ home, sub }) catch continue;
+        var ob: [512]u8 = undefined;
+        const own = character.ownMotions(&ob) orelse "";
+        for ([_][]const u8{ own, ".local/share/ame-shell/motions", ".local/share/ame-shell/dances", "Downloads" }) |sub| {
+            if (sub.len == 0) continue;
+            const p = if (sub[0] == (std.fs.path.sep)) sub else std.fmt.allocPrint(a, "{s}/{s}", .{ home, sub }) catch continue;
             var dir = std.fs.cwd().openDir(p, .{ .iterate = true }) catch continue;
             defer dir.close();
             var it = dir.iterate();
@@ -385,7 +388,7 @@ pub const Launcher = struct {
                 const full = std.fmt.allocPrint(a, "{s}/{s}", .{ p, e.name }) catch continue;
                 var vb: [1024]u8 = undefined;
                 var ab: [1024]u8 = undefined;
-                // 同じ名前は先に見つけた方だけ(曲を付けて dances へ写したものを、Downloads の元より先に)
+                // 同じ名前は先に見つけた方だけ(そのキャラクターのもの・曲を付けて motions へ写したものを、Downloads の元より先に)
                 var dup = false;
                 for (self.dances.items) |o| dup = dup or std.mem.eql(u8, std.fs.path.basename(o), e.name);
                 if (!dup and character.danceFiles(full, &vb, &ab) != null) self.dances.append(full) catch {};
@@ -393,12 +396,12 @@ pub const Launcher = struct {
         }
     }
 
-    /// ダンスを追加: VMD をファイル選択の画面から選び、同じフォルダの曲といっしょに ~/.local/share/ame-shell/dances/<フォルダ名> へ写して踊る
+    /// ダンスを追加: VMD をファイル選択の画面から選び、同じフォルダの曲といっしょに ~/.local/share/ame-shell/motions/<フォルダ名> へ写して踊る
     /// 曲を付けるダンス(ファイル選択の画面の結果を受け取るまで持っておく)
     var song_for: [1024]u8 = undefined;
     var song_for_len: usize = 0;
 
-    /// ダンスに曲を付ける: 曲をファイル選択の画面から選び、モーションといっしょに ~/.local/share/ame-shell/dances/<名前> へ写して踊る
+    /// ダンスに曲を付ける: 曲をファイル選択の画面から選び、モーションといっしょに ~/.local/share/ame-shell/motions/<名前> へ写して踊る
     fn addSong(app: *App, dance_dir: []const u8) void {
         song_for_len = @min(dance_dir.len, song_for.len);
         @memcpy(song_for[0..song_for_len], dance_dir[0..song_for_len]);
@@ -415,8 +418,8 @@ pub const Launcher = struct {
                 const p = std.fmt.bufPrintZ(&pb, "{s}", .{df.vmd}) catch return;
                 const n = std.fmt.bufPrintZ(&nb, "{s}", .{std.fs.path.basename(dir)}) catch return;
                 const q = std.fmt.bufPrintZ(&qb, "{s}", .{path}) catch return;
-                // dances の中のものなら曲だけ写す
-                sys.spawnDetachedArgs("d=\"$HOME/.local/share/ame-shell/dances/$2\"; mkdir -p \"$d\" && { [ \"${1%/*}\" = \"$d\" ] || cp \"$1\" \"$d/\"; } && cp \"$3\" \"$d/\" && ame-ctl character motion \"$d\" >/dev/null || ame-ctl notify \"曲を付けられませんでした\"", &.{ p.ptr, n.ptr, q.ptr });
+                // motions の中のものなら曲だけ写す
+                sys.spawnDetachedArgs("d=\"$HOME/.local/share/ame-shell/motions/$2\"; mkdir -p \"$d\" && { [ \"${1%/*}\" = \"$d\" ] || cp \"$1\" \"$d/\"; } && cp \"$3\" \"$d/\" && ame-ctl character motion \"$d\" >/dev/null || ame-ctl notify \"曲を付けられませんでした\"", &.{ p.ptr, n.ptr, q.ptr });
             }
         }.done);
     }
@@ -438,7 +441,7 @@ pub const Launcher = struct {
                 const p = std.fmt.bufPrintZ(&pb, "{s}", .{path}) catch return;
                 const n = std.fmt.bufPrintZ(&nb, "{s}", .{name}) catch return;
                 const q = std.fmt.bufPrintZ(&qb, "{s}", .{audio}) catch return;
-                sys.spawnDetachedArgs("d=\"$HOME/.local/share/ame-shell/dances/$2\"; mkdir -p \"$d\" && cp \"$1\" \"$d/\" && { [ -z \"$3\" ] || cp \"$3\" \"$d/\"; } && ame-ctl character motion \"$d\" >/dev/null || ame-ctl notify \"ダンスを追加できませんでした\"", &.{ p.ptr, n.ptr, q.ptr });
+                sys.spawnDetachedArgs("d=\"$HOME/.local/share/ame-shell/motions/$2\"; mkdir -p \"$d\" && cp \"$1\" \"$d/\" && { [ -z \"$3\" ] || cp \"$3\" \"$d/\"; } && ame-ctl character motion \"$d\" >/dev/null || ame-ctl notify \"ダンスを追加できませんでした\"", &.{ p.ptr, n.ptr, q.ptr });
             }
         }.done);
     }

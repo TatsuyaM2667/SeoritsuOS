@@ -1,7 +1,7 @@
 #!/bin/sh
 # ame-character: SeoritsuOS のキャラクター(MikuMikuDance の PMX モデル)を入れる・切り替える。POSIX sh。
 #
-#   ame-character add <xxx.zip | フォルダ | xxx.pmx> [名前]   入れて、そのキャラクターにする
+#   ame-character add <xxx.zip | xxx.rar | xxx.7z | フォルダ | xxx.pmx> [名前]   入れて、そのキャラクターにする
 #   ame-character list                                     入っているキャラクター(* が今のもの)
 #   ame-character use <名前 | 番号>                         切り替える
 #   ame-character next                                     次のキャラクターへ
@@ -10,7 +10,9 @@
 #   ame-character claude-hooks [install]                   Claude Code と連動するフックの設定を出す(install で ~/.claude/settings.json に足す)
 #
 # 置き場: ${XDG_DATA_HOME:-~/.local/share}/ame-shell/characters/<名前>
-#   zip はそこへ展開する(日本のモデルに多い Shift_JIS のファイル名も読む。bsdtar が無ければ unzip)。
+#   zip・rar・7z はそこへ展開する(bsdtar。zip だけなら unzip でも)。ファイル名は変換しない: 中国のモデルの UTF-8・GBK、
+#   日本のモデルの Shift_JIS の名前はそのままのバイトで置き、テクスチャを探すときに ame-shell が読み替える
+#   (前は Shift_JIS に変換していたが、Shift_JIS に無い漢字(莫・宁 など)の .pmx が展開されなかった)。
 #   フォルダ・.pmx は、そのフォルダへのリンクを置く(コピーしない)。
 # 1 つのキャラクターに .pmx がいくつかあるときは、いちばん浅い所の、いちばん大きいものを使う。
 set -u
@@ -25,7 +27,7 @@ pmx_of() {
     find -L "$1" -iname '*.pmx' -type f 2>/dev/null | while IFS= read -r f; do
         d=$(printf '%s' "$f" | LC_ALL=C tr -cd '/' | wc -c | tr -d ' ')
         printf '%s\t%s\t%s\n' "$d" "$(wc -c < "$f" | tr -d ' ')" "$f"
-    done | sort -t "$TAB" -k1,1n -k2,2nr | head -n 1 | cut -f3-
+    done | LC_ALL=C sort -t "$TAB" -k1,1n -k2,2nr | head -n 1 | LC_ALL=C cut -f3-  # 名前が Shift_JIS・GBK のバイトのままでも崩さない
 }
 
 names() { [ -d "$DIR" ] && ls -1 "$DIR" 2>/dev/null; }
@@ -46,7 +48,7 @@ cmd=${1:-list}
 case "$cmd" in
 add)
     src=${1:-}
-    [ -n "$src" ] || die "使い方: ame-character add <xxx.zip | フォルダ | xxx.pmx> [名前]"
+    [ -n "$src" ] || die "使い方: ame-character add <xxx.zip | xxx.rar | xxx.7z | フォルダ | xxx.pmx> [名前]"
     [ -e "$src" ] || die "$src がありません"
     src=$(cd "$(dirname "$src")" && printf '%s/%s' "$(pwd)" "$(basename "$src")")
     base=$(basename "$src")
@@ -56,20 +58,29 @@ add)
     [ -e "$dest" ] && die "$name はもう入っています(ame-character remove $name で外せます)"
     mkdir -p "$DIR"
     case "$src" in
-    *.zip|*.ZIP)
+    *.zip|*.ZIP|*.rar|*.RAR|*.7z|*.7Z)
         mkdir "$dest" || exit 1
+        # 名前は変換せずに書く(テクスチャを探すときに ame-shell が Shift_JIS・GBK として読み替える)。
+        # UTF-8 の印の無い名前(日本の Shift_JIS・中国の GBK)は C ロケールなら元のバイトのまま書けるが、
+        # UTF-8 の印の付いた名前(と rar)は C ロケールでは読めずに飛ばされるので、そのときだけ UTF-8 のロケールで。
+        # (unzip や UTF-8 のロケールの bsdtar は、印の無い名前を西欧の文字として読み替えてしまい、元に戻せない)
         # 展開は置き場の中だけ(bsdtar は ../ や / で始まる名前を書かない)
         if command -v bsdtar >/dev/null 2>&1; then
-            bsdtar --options hdrcharset=CP932 -xf "$src" -C "$dest" 2>/dev/null || bsdtar -xf "$src" -C "$dest" ||
-                { rm -rf "${dest:?}"; die "$base を展開できません"; }
-        elif command -v unzip >/dev/null 2>&1; then
-            unzip -q -O CP932 "$src" -d "$dest" 2>/dev/null || unzip -q "$src" -d "$dest" ||
-                { rm -rf "${dest:?}"; die "$base を展開できません"; }
+            loc=C
+            LC_ALL=C bsdtar -tf "$src" 2>&1 >/dev/null | grep -q unreadable && loc=C.UTF-8
+            LC_ALL=$loc bsdtar -xf "$src" -C "$dest" ||
+                { chmod -R u+w "$dest"; rm -rf "${dest:?}"; die "$base を展開できません(パスワード付きなら、先に展開してフォルダを入れてください)"; }
+        elif command -v unzip >/dev/null 2>&1 && case "$src" in *.zip|*.ZIP) true ;; *) false ;; esac; then
+            # 終了コード 1 は警告だけ(展開はできている)
+            unzip -q "$src" -d "$dest" </dev/null; [ $? -le 1 ] ||
+                { chmod -R u+w "$dest"; rm -rf "${dest:?}"; die "$base を展開できません"; }
         else
-            rmdir "$dest"; die "zip を展開するには bsdtar(libarchive)か unzip が要ります"
-        fi ;;
+            rmdir "$dest"; die "展開するには bsdtar(libarchive)が要ります(zip だけなら unzip でも)"
+        fi
+        # 読み取り専用のフォルダが入っていることがある(そのままだと remove で消せない)
+        chmod -R u+w "$dest" ;;
     *.pmx|*.PMX) ln -s "$(dirname "$src")" "$dest" ;;
-    *) [ -d "$src" ] || die "zip・フォルダ・.pmx のどれかを渡してください"; ln -s "$src" "$dest" ;;
+    *) [ -d "$src" ] || die "zip・rar・7z・フォルダ・.pmx のどれかを渡してください"; ln -s "$src" "$dest" ;;
     esac
     p=$(pmx_of "$dest")
     if [ -z "$p" ]; then
@@ -127,7 +138,7 @@ remove)
     [ -n "$n" ] && [ -e "$DIR/$n" ] || die "$n がありません(ame-character list)"
     case "$n" in */*|.|..) die "名前に使えない文字があります" ;; esac
     p=$(pmx_of "$DIR/$n")
-    if [ -L "$DIR/$n" ]; then rm -f "$DIR/$n"; else rm -rf "${DIR:?}/$n"; fi
+    if [ -L "$DIR/$n" ]; then rm -f "$DIR/$n"; else chmod -R u+w "${DIR:?}/$n"; rm -rf "${DIR:?}/$n"; fi
     [ -n "$p" ] && [ "$(current)" = "$p" ] && { command -v ame-ctl >/dev/null 2>&1 && ame-ctl character off >/dev/null 2>&1; rm -f "$STATE"; }
     echo "外しました: $n"
     ;;

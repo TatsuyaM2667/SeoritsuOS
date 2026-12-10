@@ -2,7 +2,7 @@
 //
 // 全画面のオーバーレイに、入っているキャラクター(~/.local/share/ame-shell/characters、ame-character で入れたもの)の
 // カードを横一列に並べる。カードにはサムネイル(壁紙の上に立っていたときに撮ったもの)・名前・性格。
-// 先頭は「出さない」、最後は「＋ 追加」(zip・.pmx をファイル選択の画面から選び、ame-character add で入れる)。
+// 先頭は「出さない」、最後は「＋ 追加」(zip・rar・7z・.pmx をファイル選択の画面から選び、ame-character add で入れる)。
 // 性格(おっとり・元気・クール・上品)はカードの下の札をクリックするか P キーで切り替える(動き方が変わる)。
 const std = @import("std");
 const c = @import("../c.zig");
@@ -232,7 +232,7 @@ pub const CharPick = struct {
 
     /// zip・フォルダの .pmx をファイル選択の画面から選んで、ame-character add で入れる(入れたら、そのキャラクターになる)
     fn addFromFile(app: *App) void {
-        @import("portal.zig").openFile(app, "キャラクターを追加(zip・.pmx)", "キャラクター(zip・PMX)", &.{ "*.zip", "*.ZIP", "*.pmx", "*.PMX" }, "Downloads", struct {
+        @import("portal.zig").openFile(app, "キャラクターを追加(zip・rar・7z・.pmx)", "キャラクター(zip・rar・7z・PMX)", &.{ "*.zip", "*.ZIP", "*.rar", "*.RAR", "*.7z", "*.7Z", "*.pmx", "*.PMX" }, "Downloads", struct {
             fn done(a: *App, path: []const u8) void {
                 var pb: [1024]u8 = undefined;
                 const p = std.fmt.bufPrintZ(&pb, "{s}", .{path}) catch return;
@@ -409,7 +409,7 @@ pub const CharPick = struct {
             } else {
                 // 「出さない」・「追加」
                 const icon = if (i == 0) "\u{F0209}" else "\u{F0415}";
-                const label = if (i == 0) "出さない" else "追加(zip・.pmx)";
+                const label = if (i == 0) "出さない" else "追加(zip・rar・.pmx)";
                 _ = cv.text(cx, y + h * 0.45, 64 * sc, acc.alpha(0.85), icon, .{ .alignment = .center });
                 _ = cv.text(cx, name_y + 4, 16 * sc, txt, label, .{ .bold = true, .alignment = .center, .max_w = w - 24 });
             }
