@@ -1,7 +1,7 @@
 #!/bin/sh
 # ame-character: SeoritsuOS のキャラクター(MikuMikuDance の PMX モデル)を入れる・切り替える。POSIX sh。
 #
-#   ame-character add <xxx.zip | xxx.rar | xxx.7z | フォルダ | xxx.pmx> [名前]   入れて、そのキャラクターにする
+#   ame-character add <xxx.zip | xxx.rar | xxx.7z | フォルダ | xxx.pmx | xxx.vrm | xxx.glb> [名前]   入れて、そのキャラクターにする
 #   ame-character list                                     入っているキャラクター(* が今のもの)
 #   ame-character use <名前 | 番号>                         切り替える
 #   ame-character next                                     次のキャラクターへ
@@ -21,10 +21,10 @@ STATE="${XDG_STATE_HOME:-$HOME/.local/state}/ame-shell/character"
 
 die() { printf 'ame-character: %s\n' "$*" >&2; exit 1; }
 
-# そのキャラクターの .pmx(浅い順・大きい順の最初)
+# そのキャラクターのモデル(.pmx・.vrm・.glb。浅い順・大きい順の最初)
 TAB=$(printf '\t')
 pmx_of() {
-    find -L "$1" -iname '*.pmx' -type f 2>/dev/null | while IFS= read -r f; do
+    find -L "$1" -type f \( -iname '*.pmx' -o -iname '*.vrm' -o -iname '*.glb' \) 2>/dev/null | while IFS= read -r f; do
         d=$(printf '%s' "$f" | LC_ALL=C tr -cd '/' | wc -c | tr -d ' ')
         printf '%s\t%s\t%s\n' "$d" "$(wc -c < "$f" | tr -d ' ')" "$f"
     done | LC_ALL=C sort -t "$TAB" -k1,1n -k2,2nr | head -n 1 | LC_ALL=C cut -f3-  # 名前が Shift_JIS・GBK のバイトのままでも崩さない
@@ -48,7 +48,7 @@ cmd=${1:-list}
 case "$cmd" in
 add)
     src=${1:-}
-    [ -n "$src" ] || die "使い方: ame-character add <xxx.zip | xxx.rar | xxx.7z | フォルダ | xxx.pmx> [名前]"
+    [ -n "$src" ] || die "使い方: ame-character add <xxx.zip | xxx.rar | xxx.7z | フォルダ | xxx.pmx | xxx.vrm | xxx.glb> [名前]"
     [ -e "$src" ] || die "$src がありません"
     src=$(cd "$(dirname "$src")" && printf '%s/%s' "$(pwd)" "$(basename "$src")")
     base=$(basename "$src")
@@ -80,12 +80,14 @@ add)
         # 読み取り専用のフォルダが入っていることがある(そのままだと remove で消せない)
         chmod -R u+w "$dest" ;;
     *.pmx|*.PMX) ln -s "$(dirname "$src")" "$dest" ;;
-    *) [ -d "$src" ] || die "zip・rar・7z・フォルダ・.pmx のどれかを渡してください"; ln -s "$src" "$dest" ;;
+    # VRM・glTF のバイナリはテクスチャも中にあるので、ファイルだけ写す
+    *.vrm|*.VRM|*.glb|*.GLB) mkdir "$dest" && cp "$src" "$dest/" || exit 1 ;;
+    *) [ -d "$src" ] || die "zip・rar・7z・フォルダ・.pmx・.vrm・.glb のどれかを渡してください"; ln -s "$src" "$dest" ;;
     esac
     p=$(pmx_of "$dest")
     if [ -z "$p" ]; then
         [ -L "$dest" ] && rm -f "$dest" || rm -rf "${dest:?}"
-        die "$base の中に .pmx がありません"
+        die "$base の中に .pmx・.vrm・.glb がありません(.blend などは Blender で glTF(.glb)に書き出してから入れてください)"
     fi
     use_path "$p"
     echo "入れました: $name($p)"
@@ -112,7 +114,7 @@ use)
     esac
     [ -n "$n" ] || die "$want がありません(ame-character list)"
     p=$(pmx_of "$DIR/$n")
-    [ -n "$p" ] || die "$n の .pmx が見つかりません"
+    [ -n "$p" ] || die "$n のモデル(.pmx・.vrm・.glb)が見つかりません"
     use_path "$p"
     echo "$n にしました"
     ;;

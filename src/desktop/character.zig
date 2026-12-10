@@ -19,6 +19,7 @@ const sys = @import("../platform/sys.zig");
 const sjis = @import("../platform/sjis.zig");
 const ach = @import("ame-character");
 const pmx = ach.pmx;
+const vrm = @import("vrm.zig");
 const dir3 = ach.rot.dir3;
 const dir3T = ach.rot.dir3T;
 const rotFromTo = ach.rot.rotFromTo;
@@ -160,20 +161,44 @@ fn loadThread(path: []u8) void {
 fn loadAll(path: []const u8) !*Loaded {
     const data = try std.fs.cwd().readFileAlloc(ca, path, 512 << 20);
     defer ca.free(data);
-    var model = try pmx.parse(ca, data);
+    // VRM・glTF のバイナリ(.vrm・.glb)は、PMX と同じ形に直して読む。テクスチャはファイルの中に埋め込まれている
+    const gltf = std.ascii.endsWithIgnoreCase(path, ".vrm") or std.ascii.endsWithIgnoreCase(path, ".glb");
+    var embedded: []const []const u8 = &.{};
+    var alpha_cut: []const f32 = &.{};
+    var model = if (gltf) blk: {
+        const r = try vrm.parse(ca, data);
+        embedded = r.images;
+        alpha_cut = r.alpha_cut;
+        break :blk r.model;
+    } else try pmx.parse(ca, data);
     errdefer model.deinit();
+    if (model.name.len == 0) model.name = try model.arena.allocator().dupe(u8, std.fs.path.stem(path)); // path は読み終えたら手放される
     const dir = std.fs.path.dirname(path) orelse ".";
     const images = try ca.alloc(Image, model.textures.len);
-    for (images, model.textures) |*img, rel| {
+    for (images, model.textures, 0..) |*img, rel, ti| {
         img.* = .{};
+        var w: c_int = 0;
+        var h: c_int = 0;
+        var n: c_int = 0;
+        if (ti < embedded.len and embedded[ti].len > 0) {
+            const px = c.stbi_load_from_memory(embedded[ti].ptr, @intCast(embedded[ti].len), &w, &h, &n, 4) orelse {
+                log.info("テクスチャを読めません: {s}", .{rel});
+                continue;
+            };
+            while (w > MAX_TEX or h > MAX_TEX) lib.pixels.halveInPlace(px, &w, &h);
+            if (ti < alpha_cut.len and alpha_cut[ti] >= 0) {
+                const cut: u8 = @intFromFloat(std.math.clamp(alpha_cut[ti] * 255, 0, 255));
+                var k: usize = 3;
+                while (k < @as(usize, @intCast(w * h)) * 4) : (k += 4) px[k] = if (cut == 0 or px[k] >= cut) 255 else 0;
+            }
+            img.* = .{ .px = px, .w = w, .h = h };
+            continue;
+        }
         var pb: [1024]u8 = undefined;
         const p = resolve(dir, rel, &pb) orelse {
             log.info("テクスチャが見つかりません: {s}", .{rel});
             continue;
         };
-        var w: c_int = 0;
-        var h: c_int = 0;
-        var n: c_int = 0;
         const px = c.stbi_load(p.ptr, &w, &h, &n, 4) orelse {
             log.info("テクスチャを読めません: {s}", .{rel});
             continue;
