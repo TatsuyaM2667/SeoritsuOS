@@ -20,6 +20,7 @@ const sjis = @import("../platform/sjis.zig");
 const ach = @import("ame-character");
 const pmx = ach.pmx;
 const vrm = @import("vrm.zig");
+const scene = @import("scene.zig");
 const dir3 = ach.rot.dir3;
 const dir3T = ach.rot.dir3T;
 const rotFromTo = ach.rot.rotFromTo;
@@ -119,7 +120,7 @@ const Loaded = struct {
 };
 
 /// Windows 流のテクスチャの道(\ 区切り・大文字小文字を区別しない)を、このモデルのフォルダから探す
-fn resolve(dir: []const u8, rel: []const u8, buf: []u8) ?[:0]const u8 {
+pub fn resolve(dir: []const u8, rel: []const u8, buf: []u8) ?[:0]const u8 {
     var cur = std.fmt.bufPrint(buf, "{s}", .{dir}) catch return null;
     var it = std.mem.tokenizeAny(u8, rel, "\\/");
     while (it.next()) |part| {
@@ -437,6 +438,8 @@ const State = struct {
     walk_x: f32 = 0,
     /// 奥行き(+ が奥。遠いほど小さく写る)と、その行き先・歩き始めた所
     walk_z: f32 = 0,
+    /// 足元の高さ(ステージの地面の起伏。ステージが無ければ 0)
+    walk_y: f32 = 0,
     target_z: f32 = 0,
     walk_zfrom: f32 = 0,
     target_x: f32 = 0,
@@ -668,8 +671,13 @@ const fs_src =
     \\uniform sampler2D u_tex; uniform int u_has_tex;
     \\uniform vec4 u_diffuse; uniform vec3 u_ambient; uniform vec3 u_light; uniform vec3 u_eye;
     \\uniform float u_outline; uniform vec4 u_edge;
+    \\uniform highp sampler2D u_sdepth; uniform int u_occl; uniform vec4 u_sub; uniform vec2 u_size;
     \\out vec4 o;
     \\void main(){
+    \\  if (u_occl == 1) {                                 // ステージの木などより奥の所は描かない(同じカメラの深度と比べる)
+    \\    vec2 ndc = mix(u_sub.xy, u_sub.zw, gl_FragCoord.xy / u_size);
+    \\    if (gl_FragCoord.z > texture(u_sdepth, ndc * 0.5 + 0.5).r + 0.00002) discard;
+    \\  }
     \\  if (u_outline > 0.0) { o = vec4(u_edge.rgb * u_edge.a, u_edge.a); return; }
     \\  vec4 t = u_has_tex == 1 ? texture(u_tex, v_uv) : vec4(1.0);
     \\  float a = t.a * u_diffuse.a;
@@ -1699,7 +1707,7 @@ fn freePhys() void {
 /// 揺らす骨の、このコマの回転(親から見た)。g: 親の変換に、この骨の根元への移動を掛けたもの
 fn physRot(m: *const pmx.Model, i: usize, pi: usize, g: Mat, t: f32) Mat {
     const ph = &st.phys[pi];
-    const W = mul(translate(st.walk_x, 0, st.walk_z), rot(0, st.facing, 0));
+    const W = mul(translate(st.walk_x, st.walk_y, st.walk_z), rot(0, st.facing, 0));
     const hw = xform(W, .{ g[12], g[13], g[14] });
     const head = [3]f32{ hw[0], hw[1], hw[2] };
     const dw = dir3(W, dir3(animGlobal(m, i, t), ph.rest)); // 揺れ物を無しにしたときの向き(親の揺れは含めない)
@@ -1967,7 +1975,7 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         if (@abs(tx - st.walk_x) < (xmax - xmin) * 0.2) tx = if (st.walk_x > (xmin + xmax) / 2) xmin + (xmax - xmin) * 0.15 else xmax - (xmax - xmin) * 0.15;
         st.target_x = tx;
         // 奥行き: 半分は手前へ戻り、半分は奥へ(遠くでは小さく写る。身長の 2 倍まで = 半分ほどの大きさ)
-        st.target_z = if (r.boolean()) 0 else r.float(f32) * H * 2.0; // カメラは - の側にいるので + が奥
+        st.target_z = if (r.boolean()) 0 else r.float(f32) * H * @as(f32, if (on_stage) 5 else 2); // ステージの上では、ずっと奥まで
         st.walk_zfrom = st.walk_z;
         st.walking = true;
         st.walk_from = st.walk_x;
@@ -2222,6 +2230,11 @@ const Cam = struct { vp: Mat, eye: [3]f32, hw: f32, side: f32 };
 /// カメラ: scale 1 で全身が高さの 9 割。足はいつも下の方。side: 横の位置(-1 … 1)
 /// foot: 足元を置く高さ(NDC。-1 が画面の下端)
 fn camera(pw: c_int, ph: c_int, scale: f32, side: f32, foot_y: f32) Cam {
+    return cameraFar(pw, ph, scale, side, foot_y, if (on_stage) STAGE_FAR else 4); // ステージの深度と同じ範囲に
+}
+
+/// far_k: 遠くの面(カメラからの距離の何倍まで写すか)。ステージの空は遠いので大きく
+fn cameraFar(pw: c_int, ph: c_int, scale: f32, side: f32, foot_y: f32, far_k: f32) Cam {
     const H = @max(st.hi[1] - st.lo[1], 0.1);
     const cy = st.lo[1] + H * 0.5;
     const fov: f32 = std.math.degreesToRadians(28);
@@ -2230,7 +2243,7 @@ fn camera(pw: c_int, ph: c_int, scale: f32, side: f32, foot_y: f32) Cam {
     const aspect = @as(f32, @floatFromInt(pw)) / @as(f32, @floatFromInt(@max(ph, 1)));
     // MMD は左手系。右手系のカメラで写すと左右が逆になるので、X を反転して見た目を合わせる
     const view = mul(scale3(-1, 1, 1), lookAt(eye, .{ 0, cy, 0 }, .{ 0, 1, 0 }));
-    const persp = perspective(fov, aspect, dist * 0.1, dist * 4);
+    const persp = perspective(fov, aspect, dist * 0.1, dist * far_k);
     const foot = xform(mul(persp, view), .{ 0, st.lo[1], 0 });
     const lift = foot_y - foot[1] / foot[3];
     return .{ .vp = mul(mul(translate(side, lift, 0), persp), view), .eye = eye, .hw = dist * @tan(fov / 2) * aspect, .side = side };
@@ -2355,6 +2368,16 @@ fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, mode
     c.glUniform3f(c.glGetUniformLocation(P, "u_eye"), cam.eye[0], cam.eye[1], cam.eye[2]);
     c.glUniform1i(c.glGetUniformLocation(P, "u_bones"), 1);
     c.glUniform1i(c.glGetUniformLocation(P, "u_tex"), 0);
+    // ステージの上(壁紙に描くときだけ): ステージの深度で隠す
+    const occl = occl_now and stage_depth != 0;
+    c.glUniform1i(c.glGetUniformLocation(P, "u_occl"), @intFromBool(occl));
+    if (occl) {
+        c.glUniform4f(c.glGetUniformLocation(P, "u_sub"), x0, y0, x1, y1);
+        c.glUniform2f(c.glGetUniformLocation(P, "u_size"), @floatFromInt(fw), @floatFromInt(fh));
+        c.glUniform1i(c.glGetUniformLocation(P, "u_sdepth"), 3);
+        c.glActiveTexture(c.GL_TEXTURE3);
+        c.glBindTexture(c.GL_TEXTURE_2D, stage_depth);
+    }
     c.glActiveTexture(c.GL_TEXTURE1);
     c.glBindTexture(c.GL_TEXTURE_2D, st.bone_tex);
     c.glActiveTexture(c.GL_TEXTURE0);
@@ -2410,26 +2433,72 @@ fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, mode
 }
 
 /// 壁紙のサーフェスの描画の中から(壁紙はもう描いてある)。pw, ph: 画素の大きさ。ptr: カーソル(出力の中の論理座標)
-pub fn draw(app: *App, out: *Output, pw: c_int, ph: c_int, ptr: ?[2]f32, cv: ?*gfx.Canvas) bool {
-    if (!ensureReady(app)) return st.state.load(.acquire) != .failed; // 読み終わるまで描き続けて待つ
-    const dt = tick();
-    const side: f32 = switch (app.cfg.char_side) {
+fn screenSide(app: *App) f32 {
+    return switch (app.cfg.char_side) {
         .left => -0.55,
         .center => 0,
         .right => 0.55,
     };
-    // 足元は画面の下の枠より少し上に(枠に隠れないように)
+}
+
+/// 足元は画面の下の枠より少し上に(枠に隠れないように)
+fn footY(app: *App, out: *Output, ph: c_int) f32 {
     const sc_px: f32 = @floatFromInt(@max(out.scale, 1));
-    var cam = camera(pw, ph, app.cfg.char_scale, side, -1 + 2 * (app.cfg.frame_thickness + 30) * sc_px / @as(f32, @floatFromInt(@max(ph, 1))));
-    peekZoom(&cam);
+    return -1 + 2 * (app.cfg.frame_thickness + 30) * sc_px / @as(f32, @floatFromInt(@max(ph, 1)));
+}
+
+/// ステージ(scene.zig)を壁紙にするときのカメラ: キャラクターと同じ写し方なので、床が足元にそろう。
+/// キャラクターをまだ読んでいなければ、MMD の標準の背丈(20)とみなす
+pub fn stageCamera(app: *App, out: *Output, pw: c_int, ph: c_int) [16]f32 {
+    const keep = .{ st.lo, st.hi };
+    defer {
+        st.lo = keep[0];
+        st.hi = keep[1];
+    }
+    if (!st.ready) {
+        st.lo = .{ -4, 0, -2 };
+        st.hi = .{ 4, 20, 2 };
+    }
+    return cameraFar(pw, ph, camScale(app), screenSide(app), footY(app, out, ph), STAGE_FAR).vp;
+}
+
+/// カメラが変わったか(キャラクター・大きさ・寄せる側が変わったら、ステージを描き直す)
+pub fn cameraKey(app: *App) u64 {
+    const v = [_]f32{ if (st.ready) st.lo[1] else 0, if (st.ready) st.hi[1] else 20, if (st.ready) st.lo[2] else -2, app.cfg.char_scale, screenSide(app), app.cfg.frame_thickness };
+    return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(&v));
+}
+
+/// ステージの上にいる(壁紙がステージ): 奥行きを広く歩き回る
+pub var on_stage: bool = false;
+/// ステージの深度(scene.zig が同じカメラで描いたもの。0 = 無し)
+pub var stage_depth: c.GLuint = 0;
+/// いま壁紙の上に描いている(手前のパネルではステージで隠さない)
+var occl_now = false;
+/// ステージの空は遠いので、写す奥行きを広く(カメラの距離の倍)
+const STAGE_FAR: f32 = 400;
+
+/// ステージの上では、カメラを引いてキャラクターを小さめに(背景の中の一人に見えるように。奥へ歩くと遠近でさらに小さく)
+fn camScale(app: *App) f32 {
+    return app.cfg.char_scale * @as(f32, if (on_stage) 0.6 else 1);
+}
+
+pub fn draw(app: *App, out: *Output, pw: c_int, ph: c_int, ptr: ?[2]f32, cv: ?*gfx.Canvas) bool {
+    if (!ensureReady(app)) return st.state.load(.acquire) != .failed; // 読み終わるまで描き続けて待つ
+    const dt = tick();
+    const side = screenSide(app);
+    var cam = camera(pw, ph, camScale(app), side, footY(app, out, ph));
+    if (!on_stage) peekZoom(&cam); // ステージの上では寄らない(背景は寄らないので合わなくなる)
     // 歩ける範囲は画面の端から少し内側まで(画面の x = x / hw + side)
     const xmin = (-0.75 - side) * cam.hw;
     const xmax = (0.75 - side) * cam.hw;
-    const model = mul(translate(st.walk_x, 0, st.walk_z), rot(0, st.facing, 0));
+    const model = mul(translate(st.walk_x, st.walk_y, st.walk_z), rot(0, st.facing, 0));
     const sc: f32 = @floatFromInt(@max(out.scale, 1));
     const look: ?[2]f32 = if (ptr) |p| (if (app.cfg.char_look) lookAngles(cam.vp, model, pw, ph, .{ p[0] * sc, p[1] * sc }) else null) else null;
     behave(dt, st.time, st.hi[1] - st.lo[1], xmin, xmax, look, app.cfg.char_walk, null);
-    render(app, out, pw, ph, cam, mul(translate(st.walk_x, 0, st.walk_z), rot(0, st.facing, 0)), 1);
+    st.walk_y = if (on_stage) scene.groundY(st.walk_x, st.walk_z) else 0; // 地面の起伏に足を合わせる
+    occl_now = on_stage;
+    render(app, out, pw, ph, cam, mul(translate(st.walk_x, st.walk_y, st.walk_z), rot(0, st.facing, 0)), 1);
+    occl_now = false;
     // クリック・ホバーの当たり判定: 体の外枠を画面に写した矩形(論理座標)
     {
         var r = [4]f32{ 1e9, 1e9, -1e9, -1e9 };

@@ -15,6 +15,7 @@ const gfx = @import("../gfx/gfx.zig");
 const pixels = @import("ame_lib").pixels;
 const theme = @import("../gfx/theme.zig");
 const character = @import("character.zig");
+const scene = @import("scene.zig");
 const appmod = @import("../core/app.zig");
 const App = appmod.App;
 const Output = appmod.Output;
@@ -61,6 +62,8 @@ pub const Wallpaper = struct {
     /// 表示中の画像のパス(ピッカーで「いまの壁紙」を選ぶため)
     img_path: [512]u8 = undefined,
     img_path_len: usize = 0,
+    /// 壁紙が MMD のステージ(scene.zig)のとき: 描いたときのカメラと大きさ(変わったら描き直す)
+    stage_key: ?u64 = null,
     fx_origin: [2]f32 = .{ 0.5, 0.5 },
     /// タイル・全画面の窓で覆われている(WM が決める)。覆われている間は動画・オーロラを止める(GPU を窓に回す)
     covered: bool = false,
@@ -129,7 +132,12 @@ pub const Wallpaper = struct {
     }
 
     fn animated(self: *Wallpaper) bool {
-        return self.wallAnimated() or self.charVisible();
+        // ステージの雲などが動く間も描き続ける(止まっている所の絵とぼかしは使い回す)
+        return self.wallAnimated() or self.charVisible() or self.stageMoving();
+    }
+
+    fn stageMoving(self: *Wallpaper) bool {
+        return self.stage_key != null and scene.hasMotion() and self.app.cfg.wall_animate and !self.covered;
     }
 
     /// この出力でキャラクター(character.zig)を描くか。全画面の窓で覆われている間は描かない
@@ -385,6 +393,16 @@ pub const Wallpaper = struct {
             std.fmt.bufPrintZ(&buf, "{s}", .{path_in}) catch return;
         self.img_path_len = @min(path_in.len, self.img_path.len);
         @memcpy(self.img_path[0..self.img_path_len], path_in[0..self.img_path_len]);
+        self.stage_key = null;
+        if (character.stage_depth != 0 or scene.hasMotion()) {
+            self.app.gpu.makeCurrent(self.surf.egl_surf);
+            scene.release();
+            if (character.stage_depth != 0) c.glDeleteTextures(1, &character.stage_depth);
+            character.stage_depth = 0;
+        }
+        character.on_stage = false;
+        scene.clearGround();
+        if (scene.isStage(path)) return self.loadStage(path);
         var w: c_int = 0;
         var h: c_int = 0;
         var n: c_int = 0;
@@ -402,6 +420,30 @@ pub const Wallpaper = struct {
         self.img = .{ .tex = gfx.uploadImage(px, w, h), .w = @floatFromInt(w), .h = @floatFromInt(h) };
         // 壁紙の色から配色を作る(アクセント・ガラス・文字色が壁紙に合わせて滑らかに変わる)
         theme.setWallScheme(self.app, theme.schemeFromPixels(px, w, h));
+    }
+
+    /// MMD のステージ: キャラクターと同じカメラで描いた絵を、画像の壁紙として使う
+    fn loadStage(self: *Wallpaper, path: []const u8) void {
+        const sz = self.out.logicalSize();
+        const sc: c_int = @max(self.out.scale, 1);
+        const w: c_int = @as(c_int, @intCast(sz[0])) * sc;
+        const h: c_int = @as(c_int, @intCast(sz[1])) * sc;
+        self.app.gpu.makeCurrent(self.surf.egl_surf);
+        if (character.stage_depth != 0) c.glDeleteTextures(1, &character.stage_depth);
+        const px = scene.render(path, w, h, character.stageCamera(self.app, self.out, w, h), &character.stage_depth) orelse {
+            std.log.warn("ステージを描けません: {s}(オーロラにフォールバック)", .{path});
+            self.mode = .aurora;
+            return;
+        };
+        defer c.stbi_image_free(px);
+        self.img = .{ .tex = gfx.uploadImage(px, w, h), .w = @floatFromInt(w), .h = @floatFromInt(h) };
+        theme.setWallScheme(self.app, theme.schemeFromPixels(px, w, h));
+        self.stage_key = stageKey(self.app, w, h);
+        character.on_stage = true;
+    }
+
+    fn stageKey(app: *App, w: c_int, h: c_int) u64 {
+        return character.cameraKey(app) +% @as(u64, @intCast(w)) *% 65537 +% @as(u64, @intCast(h));
     }
 
     fn onTimer(ctx: *anyopaque, _: c_int, _: u32) void {
@@ -435,6 +477,20 @@ pub const Wallpaper = struct {
         }
         self.last_ms = now;
         const transitioning = self.trans.step(dt);
+        // ステージ: キャラクター・大きさ・画面の大きさが変わってカメラが変わったら、描き直す(床を足元に合わせる)
+        if (to_screen and !transitioning) if (self.stage_key) |k| {
+            const w: c_int = @intCast(s.width * @as(u32, @intCast(s.scale)));
+            const h: c_int = @intCast(s.height * @as(u32, @intCast(s.scale)));
+            if (k != stageKey(app, w, h)) {
+                if (self.img.tex != 0) c.glDeleteTextures(1, &self.img.tex);
+                self.img = .{};
+                var pb: [600]u8 = undefined;
+                const p = pb[0..self.img_path_len];
+                @memcpy(p, self.img_path[0..self.img_path_len]);
+                self.loadImage(p);
+                self.first_frames = 0;
+            }
+        };
 
         var scale = cfg.wall_scale;
         if (!app.sys.battery.on_ac) scale *= 0.75;
@@ -484,6 +540,7 @@ pub const Wallpaper = struct {
             .cc = Color.hex(cfg.aurora_c),
         }, cfg.blur);
         if (to_screen) self.out.backdrop.blitTo(&app.gpu, @intCast(s.width * @as(u32, @intCast(s.scale))), @intCast(s.height * @as(u32, @intCast(s.scale))));
+        if (to_screen and self.stageMoving()) scene.drawMotion(self.scene_time, @intCast(s.width * @as(u32, @intCast(s.scale))), @intCast(s.height * @as(u32, @intCast(s.scale))), character.stage_depth);
         // キャラクターのワークスペース: 壁紙の上にキャラクターを描く(窓はその上に並ぶ)
         if (char_on) {
             const ptr = if (app.wm) |w| w.pointerOn(self.out) else null;

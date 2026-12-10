@@ -72,6 +72,19 @@ pub const WallPick = struct {
         self.open();
     }
 
+    /// MMD のステージ(zip・rar・7z・.pmx)をファイル選択の画面から選び、ame-character stage で入れて壁紙にする
+    pub fn openStageFile(self: *WallPick) void {
+        if (self.is_open) self.close();
+        @import("portal.zig").openFile(self.app, "3D ステージを追加(zip・.pmx)", "MMD のステージ(zip・rar・7z・PMX)", &.{ "*.zip", "*.ZIP", "*.rar", "*.RAR", "*.7z", "*.7Z", "*.pmx", "*.PMX" }, "Downloads", struct {
+            fn done(app: *App, path: []const u8) void {
+                _ = app;
+                var pb: [1024]u8 = undefined;
+                const p = std.fmt.bufPrintZ(&pb, "{s}", .{path}) catch return;
+                @import("../platform/sys.zig").spawnDetachedArgs("e=$(ame-character stage \"$1\" 2>&1 >/dev/null) || ame-ctl notify \"ステージを入れられませんでした: $e\"", &.{p.ptr});
+            }
+        }.done);
+    }
+
     /// ほかの場所の写真をファイル選択の画面から選ぶ
     pub fn openAvatarFile(self: *WallPick) void {
         if (self.is_open) self.close();
@@ -201,7 +214,7 @@ pub const WallPick = struct {
             c.XKB_KEY_Return, c.XKB_KEY_KP_Enter, c.XKB_KEY_space => self.apply(),
             c.XKB_KEY_Right, c.XKB_KEY_l, c.XKB_KEY_Tab, c.XKB_KEY_Down => if (self.sel + 1 < n) self.select(self.sel + 1),
             c.XKB_KEY_Left, c.XKB_KEY_h, c.XKB_KEY_ISO_Left_Tab, c.XKB_KEY_Up => if (self.sel > 0) self.select(self.sel - 1),
-            c.XKB_KEY_o, c.XKB_KEY_f => if (self.kind == .avatar) self.openAvatarFile(),
+            c.XKB_KEY_o, c.XKB_KEY_f => if (self.kind == .avatar) self.openAvatarFile() else self.openStageFile(),
             c.XKB_KEY_Home => self.select(0),
             c.XKB_KEY_End => self.select(n - 1),
             else => {},
@@ -225,13 +238,13 @@ pub const WallPick = struct {
         if (!self.is_open) return;
         const hit = if (ev.kind == .leave) null else self.cardAt(ev.x, ev.y);
         const b = self.file_btn;
-        const on_btn = self.kind == .avatar and ev.kind != .leave and ev.x >= b[0] and ev.x <= b[0] + b[2] and ev.y >= b[1] and ev.y <= b[1] + b[3];
+        const on_btn = ev.kind != .leave and ev.x >= b[0] and ev.x <= b[0] + b[2] and ev.y >= b[1] and ev.y <= b[1] + b[3];
         if (on_btn != self.file_hover) {
             self.file_hover = on_btn;
             s.schedule();
         }
         if (on_btn and ev.kind == .press) {
-            self.openAvatarFile();
+            if (self.kind == .avatar) self.openAvatarFile() else self.openStageFile();
             return;
         }
         if (hit != self.hover) {
@@ -404,19 +417,17 @@ pub const WallPick = struct {
         var buf: [32]u8 = undefined;
         _ = cv.text(W / 2, ny + 28, 13, sub, std.fmt.bufPrint(&buf, "{d} / {d}", .{ self.sel + 1, n }) catch "", .{ .alignment = .center });
         _ = cv.text(W / 2, cy - 40, 30, txt, if (self.kind == .avatar) "ユーザーの写真" else "壁紙", .{ .bold = true, .alignment = .center });
-        if (self.kind == .avatar) {
-            // ~/Pictures 以外の写真は、ファイル選択の画面(xdg-desktop-portal)から
-            const label = "\u{F0256}  ファイルから選ぶ…";
+        {
+            // ~/Pictures 以外の写真・MMD のステージは、ファイル選択の画面(xdg-desktop-portal)から
+            const label = if (self.kind == .avatar) "\u{F0256}  ファイルから選ぶ…" else "\u{F0256}  3D ステージを追加…";
             const bw: f32 = 220;
             const bh: f32 = 40;
-            const bx = W / 2 - bw / 2;
-            const by = H - 104;
+            const bx = W - bw - 32; // 右上(下はカードの名前・番号と重なる)
+            const by: f32 = 32;
             self.file_btn = .{ bx, by, bw, bh };
             cv.rect(bx, by, bw, bh, bh / 2, if (self.file_hover) acc.alpha(0.35) else Color.hex(0xffffff).alpha(0.10));
-            _ = cv.text(W / 2, by + bh / 2 + 5, 15, txt, label, .{ .alignment = .center });
-            _ = cv.text(W / 2, H - 36, 13, sub, "← → / ホイールで選択   Enter・クリックで適用   O でファイルから選ぶ   Esc で閉じる", .{ .alignment = .center });
-        } else {
-            _ = cv.text(W / 2, H - 36, 13, sub, "← → / ホイールで選択   Enter・クリックで適用   Esc で閉じる", .{ .alignment = .center });
+            _ = cv.text(bx + bw / 2, by + bh / 2 + 5, 15, txt, label, .{ .alignment = .center });
+            _ = cv.text(W / 2, H - 36, 13, sub, if (self.kind == .avatar) "← → / ホイールで選択   Enter・クリックで適用   O でファイルから選ぶ   Esc で閉じる" else "← → / ホイールで選択   Enter・クリックで適用   O で 3D ステージを追加   Esc で閉じる", .{ .alignment = .center });
         }
         cv.restore();
 

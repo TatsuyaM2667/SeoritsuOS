@@ -7,6 +7,7 @@
 #   ame-character next                                     次のキャラクターへ
 #   ame-character remove <名前>                             外す(zip から入れたものは消す。フォルダは元のまま)
 #   ame-character off                                      出さない
+#   ame-character stage <xxx.zip | フォルダ | xxx.pmx> [名前]  MMD のステージを入れて壁紙にする(キャラクターがその床を歩く。置き場は …/ame-shell/stages)
 #   ame-character claude-hooks [install]                   Claude Code と連動するフックの設定を出す(install で ~/.claude/settings.json に足す)
 #
 # 置き場: ${XDG_DATA_HOME:-~/.local/share}/ame-shell/characters/<名前>
@@ -46,7 +47,9 @@ use_path() {
 cmd=${1:-list}
 [ $# -gt 0 ] && shift
 case "$cmd" in
-add)
+add | stage)
+    # ステージは別の置き場に入れて、キャラクターにはせず壁紙にする
+    [ "$cmd" = stage ] && DIR="${XDG_DATA_HOME:-$HOME/.local/share}/ame-shell/stages"
     src=${1:-}
     [ -n "$src" ] || die "使い方: ame-character add <xxx.zip | xxx.rar | xxx.7z | フォルダ | xxx.pmx | xxx.vrm | xxx.glb> [名前]"
     [ -e "$src" ] || die "$src がありません"
@@ -55,6 +58,7 @@ add)
     name=${2:-${base%.*}}
     case "$name" in */*|.|..|"") die "名前に使えない文字があります: $name" ;; esac
     dest="$DIR/$name"
+    if [ "$cmd" = stage ] && [ -e "$dest" ]; then ame-ctl wallpaper "$dest" >/dev/null && echo "壁紙にしました: $name"; exit; fi
     [ -e "$dest" ] && die "$name はもう入っています(ame-character remove $name で外せます)"
     mkdir -p "$DIR"
     case "$src" in
@@ -88,6 +92,11 @@ add)
     if [ -z "$p" ]; then
         [ -L "$dest" ] && rm -f "$dest" || rm -rf "${dest:?}"
         die "$base の中に .pmx・.vrm・.glb がありません(.blend などは Blender で glTF(.glb)に書き出してから入れてください)"
+    fi
+    if [ "$cmd" = stage ]; then
+        ame-ctl wallpaper "$dest" >/dev/null || die "壁紙にできません(ame-shell が動いているか確かめてください)"
+        echo "入れて壁紙にしました: $name"
+        exit
     fi
     use_path "$p"
     echo "入れました: $name($p)"
