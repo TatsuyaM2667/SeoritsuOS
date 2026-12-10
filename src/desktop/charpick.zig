@@ -2,7 +2,7 @@
 //
 // 全画面のオーバーレイに、入っているキャラクター(~/.local/share/ame-shell/characters、ame-character で入れたもの)の
 // カードを横一列に並べる。カードにはサムネイル(壁紙の上に立っていたときに撮ったもの)・名前・性格。
-// 先頭は「出さない」、最後は「＋ 追加」(zip・rar・7z・.pmx をファイル選択の画面から選び、ame-character add で入れる)。
+// 先頭は「出さない」、最後は「＋ 追加」(zip・rar・7z・.pmx・.vrm・.glb をファイル選択の画面から選び、ame-character add で入れる)。
 // 性格(おっとり・元気・クール・上品)はカードの下の札をクリックするか P キーで切り替える(動き方が変わる)。
 const std = @import("std");
 const c = @import("../c.zig");
@@ -63,7 +63,7 @@ pub const CharPick = struct {
         return std.fmt.bufPrint(buf, "{s}/.local/share/ame-shell/characters", .{home}) catch null;
     }
 
-    /// そのキャラクターの .pmx: いちばん浅い所の、いちばん大きいもの(ame-character と同じ決め方)
+    /// そのキャラクターのモデル(.pmx・.vrm・.glb): いちばん浅い所の、いちばん大きいもの(ame-character と同じ決め方)
     fn findPmx(dir_path: []const u8) ?[]u8 {
         var dir = std.fs.cwd().openDir(dir_path, .{ .iterate = true }) catch return null;
         defer dir.close();
@@ -74,7 +74,7 @@ pub const CharPick = struct {
         var best_size: u64 = 0;
         while (walker.next() catch null) |e| {
             if (e.kind != .file and e.kind != .sym_link) continue;
-            if (!std.ascii.endsWithIgnoreCase(e.basename, ".pmx")) continue;
+            if (!std.ascii.endsWithIgnoreCase(e.basename, ".pmx") and !std.ascii.endsWithIgnoreCase(e.basename, ".vrm") and !std.ascii.endsWithIgnoreCase(e.basename, ".glb")) continue;
             const depth = std.mem.count(u8, e.path, "/");
             const size = (dir.statFile(e.path) catch continue).size;
             if (best != null and (depth > best_depth or (depth == best_depth and size <= best_size))) continue;
@@ -232,7 +232,7 @@ pub const CharPick = struct {
 
     /// zip・フォルダの .pmx をファイル選択の画面から選んで、ame-character add で入れる(入れたら、そのキャラクターになる)
     fn addFromFile(app: *App) void {
-        @import("portal.zig").openFile(app, "キャラクターを追加(zip・rar・7z・.pmx)", "キャラクター(zip・rar・7z・PMX)", &.{ "*.zip", "*.ZIP", "*.rar", "*.RAR", "*.7z", "*.7Z", "*.pmx", "*.PMX" }, "Downloads", struct {
+        @import("portal.zig").openFile(app, "キャラクターを追加(zip・rar・7z・.pmx・.vrm)", "キャラクター(zip・rar・7z・PMX・VRM・glb)", &.{ "*.zip", "*.ZIP", "*.rar", "*.RAR", "*.7z", "*.7Z", "*.pmx", "*.PMX", "*.vrm", "*.VRM", "*.glb", "*.GLB" }, "Downloads", struct {
             fn done(a: *App, path: []const u8) void {
                 var pb: [1024]u8 = undefined;
                 const p = std.fmt.bufPrintZ(&pb, "{s}", .{path}) catch return;
@@ -409,7 +409,7 @@ pub const CharPick = struct {
             } else {
                 // 「出さない」・「追加」
                 const icon = if (i == 0) "\u{F0209}" else "\u{F0415}";
-                const label = if (i == 0) "出さない" else "追加(zip・rar・.pmx)";
+                const label = if (i == 0) "出さない" else "追加(zip・.pmx・.vrm)";
                 _ = cv.text(cx, y + h * 0.45, 64 * sc, acc.alpha(0.85), icon, .{ .alignment = .center });
                 _ = cv.text(cx, name_y + 4, 16 * sc, txt, label, .{ .bold = true, .alignment = .center, .max_w = w - 24 });
             }

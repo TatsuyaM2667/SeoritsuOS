@@ -28,6 +28,7 @@ test {
     _ = @import("auth_helper.zig");
     _ = @import("desktop/cliphist.zig");
     _ = @import("desktop/fm1.zig");
+    _ = @import("desktop/vrm.zig");
     _ = @import("desktop/stage.zig");
     _ = @import("core/events.zig");
 }
