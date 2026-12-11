@@ -148,15 +148,15 @@ pub fn resolve(dir: []const u8, rel: []const u8, buf: []u8) ?[:0]const u8 {
     return buf[0..cur.len :0];
 }
 
-fn loadThread(path: []u8) void {
+fn loadThread(s: *State, path: []u8) void {
     defer ca.free(path);
     const res = loadAll(path) catch |e| {
         log.warn("{s} を読めません: {s}", .{ path, @errorName(e) });
-        st.state.store(.failed, .release);
+        s.state.store(.failed, .release);
         return;
     };
-    st.loaded = res;
-    st.state.store(.loaded, .release);
+    s.loaded = res;
+    s.state.store(.loaded, .release);
 }
 
 fn loadAll(path: []const u8) !*Loaded {
@@ -390,6 +390,9 @@ const State = struct {
     app: ?*App = null,
     path: [512]u8 = undefined,
     path_len: usize = 0,
+    /// 設定とは別に、このモデルを使う(2 人で踊るときの相手)
+    model_ovr: [512]u8 = undefined,
+    model_ovr_len: usize = 0,
     state: std.atomic.Value(LoadState) = std.atomic.Value(LoadState).init(.none),
     thread: ?std.Thread = null,
     loaded: ?*Loaded = null,
@@ -582,10 +585,14 @@ const State = struct {
     step_t: f32 = -1,
     fbos: [4]Fbo = [_]Fbo{.{}} ** 4,
 };
-var st: State = .{};
+/// いま扱っているキャラクターの状態。ふだんは本人(st_main)。2 人で踊るときは、相手(st_partner)を描く間だけ切り替える
+var st_main: State = .{};
+var st_partner: State = .{};
+var st: *State = &st_main;
 
 /// 使うモデルの道: 設定の character { model … } → ame-ctl character で選んだもの(状態ファイル)
 fn modelPath(app: *App, buf: []u8) ?[]const u8 {
+    if (st == &st_partner) return if (st.model_ovr_len > 0) st.model_ovr[0..st.model_ovr_len] else null; // 相手は選んだモデルだけ
     const cfg = app.cfg.char_model.get();
     if (cfg.len > 0) return expandHome(cfg, buf);
     var pb: [512]u8 = undefined;
@@ -908,7 +915,7 @@ fn unload(app: *App) void {
     const keep_task = st.task;
     const keep_timer = st.timer;
     const keep = .{ st.ai, st.pomo, st.talk, st.act };
-    st = .{};
+    st.* = .{};
     st.app = keep_app;
     st.task = keep_task;
     st.timer = keep_timer;
@@ -1518,6 +1525,8 @@ pub const DanceFiles = struct { vmd: []const u8, audio: ?[]const u8 };
 
 /// フォルダの中のダンスのモーションと曲(ランチャーの一覧もこれで探す)
 pub fn danceFiles(dir: []const u8, vbuf: []u8, abuf: []u8) ?DanceFiles {
+    var pb: [1024]u8 = undefined;
+    const partner = if (partnerVmd(dir, &pb)) |p| std.fs.path.basename(p) else "";
     var d = std.fs.openDirAbsolute(dir, .{ .iterate = true }) catch return null;
     defer d.close();
     var best: u64 = 0;
@@ -1528,6 +1537,7 @@ pub fn danceFiles(dir: []const u8, vbuf: []u8, abuf: []u8) ?DanceFiles {
         if (e.kind != .file and e.kind != .sym_link) continue;
         const n = e.name;
         const lower_cam = std.ascii.indexOfIgnoreCase(n, "camera") != null or std.ascii.indexOfIgnoreCase(n, "カメラ") != null;
+        if (std.mem.eql(u8, n, partner)) continue; // 2 人で踊るときの相手のモーション
         if (std.ascii.endsWithIgnoreCase(n, ".vmd") and !lower_cam) {
             const size = (d.statFile(n) catch continue).size;
             if (size <= best) continue;
@@ -1546,6 +1556,82 @@ pub fn danceFiles(dir: []const u8, vbuf: []u8, abuf: []u8) ?DanceFiles {
 
 pub fn dancing() bool {
     return if (st.motion) |mt| !mt.loop else false;
+}
+
+// ---------------------------------------------------------------------------
+// 2 人で踊る: ダンスのフォルダの ame-dance.conf に「partner <相手の VMD>」があれば、踊る前に相手のキャラクターを選ぶ。
+// 相手は st_partner に読み、本人の右に並べて、本人と同じ時刻のフレームを流す(本人が踊り終えたら帰る)
+// ---------------------------------------------------------------------------
+
+/// 2 人の間(背丈に対する割合)
+const DUET_GAP: f32 = 0.55;
+var duet_vmd: [1024]u8 = undefined;
+var duet_vmd_len: usize = 0;
+
+/// 2 人で踊るダンスなら、相手のモーションの道
+pub fn partnerVmd(dir: []const u8, buf: []u8) ?[]const u8 {
+    var cb: [1024]u8 = undefined;
+    const cp = std.fmt.bufPrint(&cb, "{s}/ame-dance.conf", .{dir}) catch return null;
+    var tb: [512]u8 = undefined;
+    const text = std.fs.cwd().readFile(cp, &tb) catch return null;
+    var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+    while (lines.next()) |ln| {
+        const l = std.mem.trim(u8, ln, " \t");
+        if (!std.mem.startsWith(u8, l, "partner ")) continue;
+        const name = std.mem.trim(u8, l["partner ".len..], " \t");
+        if (name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null) return null; // フォルダの外は見ない
+        return std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, name }) catch null;
+    }
+    return null;
+}
+
+/// 相手(model。null なら 1 人)と踊る
+pub fn duet(app: *App, model: ?[]const u8, dir: []const u8) ?[]const u8 {
+    if (motion(app, dir)) |e| return e;
+    const mp = model orelse return null;
+    duet_vmd_len = (partnerVmd(dir, &duet_vmd) orelse return null).len;
+    const n = @min(mp.len, st_partner.model_ovr.len);
+    @memcpy(st_partner.model_ovr[0..n], mp[0..n]);
+    st_partner.model_ovr_len = n;
+    return null;
+}
+
+/// 本人は真ん中から左へずれて踊る(右に相手が並ぶ)
+fn duetShift(H: f32) f32 {
+    return if (st == &st_main and st_partner.model_ovr_len > 0) H * DUET_GAP / 2 else 0;
+}
+
+fn endPartner(app: *App) void {
+    if (st_partner.model_ovr_len == 0 and st_partner.state.load(.acquire) == .none) return;
+    const keep = st;
+    st = &st_partner;
+    defer st = keep;
+    unload(app);
+}
+
+/// 本人を描いたあとに、相手を同じカメラで(本人が踊っている間だけ)
+fn drawPartner(app: *App, out: *Output, pw: c_int, ph: c_int, cam: Cam, xmin: f32, xmax: f32, H: f32) void {
+    const mm = st_main.motion orelse return endPartner(app);
+    if (mm.loop or st_partner.model_ovr_len == 0) return endPartner(app);
+    st = &st_partner;
+    defer st = &st_main;
+    if (!ensureReady(app)) return; // 読み終わるまでは本人だけ
+    const dt = tick();
+    if (st.motion == null) {
+        var err: []const u8 = "";
+        st.motion = buildMotion(&st.loaded.?.model, duet_vmd[0..duet_vmd_len], &err) orelse {
+            log.warn("相手のモーションを使えません: {s}", .{err});
+            st.model_ovr_len = 0; // 次のコマで帰る
+            return;
+        };
+    }
+    // 本人と同じフレーム(本人が真ん中へ歩いている間は最初の形で待つ)。繰り返しにしておけば、自分では止まらない
+    st.motion.?.t0 = st.time - (if (mm.wait) 0 else st_main.time - mm.t0);
+    st.walk_x = (xmin + xmax) / 2 + H * DUET_GAP / 2;
+    st.walk_z = 0;
+    st.walk_y = if (on_stage) scene.groundY(st.walk_x, st.walk_z) else 0;
+    behave(dt, st.time, st.hi[1] - st.lo[1], xmin, xmax, null, false, null);
+    render(app, out, pw, ph, cam, mul(translate(st.walk_x, st.walk_y, st.walk_z), rot(0, st.facing, 0)), 1);
 }
 
 fn decodeSjis(a: std.mem.Allocator, s: []const u8) anyerror![]u8 {
@@ -1599,6 +1685,7 @@ fn buildMotion(m: *const pmx.Model, p: []const u8, err: *[]const u8) ?Motion {
 pub fn motion(app: *App, path: ?[]const u8) ?[]const u8 {
     st.app = app;
     stopMotion();
+    endPartner(app); // 次に踊るのが 1 人のダンスでも、前の相手は帰る
     const p = path orelse {
         sync(app);
         return null;
@@ -2174,7 +2261,7 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
     }
     // ダンス: 画面の真ん中へ歩いて、正面を向いてから踊り始める(しぐさは始めない)
     if (st.motion) |*mt| if (mt.wait) {
-        const mid = (xmin + xmax) / 2;
+        const mid = (xmin + xmax) / 2 - duetShift(H);
         st.gest_at = t + 5;
         if (desk or (@abs(st.walk_x - mid) <= H * 0.03 and @abs(st.walk_z) <= H * 0.03)) {
             if (desk or (st.stride < 0.05 and st.glide < 0.05 and st.gest == .none)) {
@@ -2301,7 +2388,7 @@ fn ensureReady(app: *App) bool {
             st.thumb_done = if (thumbPath(path, &tb)) |tp| (std.fs.cwd().access(tp, .{}) catch null) != null else true;
             const owned = ca.dupe(u8, path) catch return false;
             st.state.store(.loading, .release);
-            st.thread = std.Thread.spawn(.{}, loadThread, .{owned}) catch {
+            st.thread = std.Thread.spawn(.{}, loadThread, .{ st, owned }) catch {
                 ca.free(owned);
                 st.state.store(.failed, .release);
                 return false;
@@ -2605,6 +2692,7 @@ pub fn draw(app: *App, out: *Output, pw: c_int, ph: c_int, ptr: ?[2]f32, cv: ?*g
     st.walk_y = if (on_stage) scene.groundY(st.walk_x, st.walk_z) else 0; // 地面の起伏に足を合わせる
     occl_now = on_stage;
     render(app, out, pw, ph, cam, mul(translate(st.walk_x, st.walk_y, st.walk_z), rot(0, st.facing, 0)), 1);
+    drawPartner(app, out, pw, ph, cam, xmin, xmax, st.hi[1] - st.lo[1]);
     occl_now = false;
     // クリック・ホバーの当たり判定: 体の外枠を画面に写した矩形(論理座標)
     {
@@ -3100,7 +3188,7 @@ fn openFront(app: *App, m: FrontMode) void {
             st.follow_margin = pos;
         }
     }
-    const s = Surface.createLayer(app, .{ .ctx = &st, .draw = frontDraw }, .{
+    const s = Surface.createLayer(app, .{ .ctx = st, .draw = frontDraw }, .{
         .layer = c.ZWLR_LAYER_SHELL_V1_LAYER_TOP,
         .anchor = anchor,
         .width = w,
@@ -3937,7 +4025,7 @@ var fx_key: ?*const anyopaque = null;
 
 fn fxOn(app: *App) [2]bool {
     const lite = fx_cost > FX_HEAVY_MS;
-    return .{ app.cfg.char_companion and !lite, app.cfg.char_ripple and !lite };
+    return .{ app.cfg.char_companion and !lite and st == &st_main, app.cfg.char_ripple and !lite }; // 伴侶は本人にだけ
 }
 
 fn add3(a: [3]f32, b: [3]f32, k: f32) [3]f32 {

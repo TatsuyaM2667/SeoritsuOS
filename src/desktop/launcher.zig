@@ -854,8 +854,12 @@ pub const Launcher = struct {
                     addDance(self.app);
                     return;
                 }
+                var pb: [1024]u8 = undefined;
                 if (r.idx >= self.dances.items.len) {
                     _ = character.motion(self.app, null);
+                } else if (character.partnerVmd(self.dances.items[r.idx], &pb) != null) {
+                    self.app.charpick.openPartner(self.dances.items[r.idx]); // 2 人で踊る: 先に相手を選ぶ
+                    self.close();
                 } else if (character.motion(self.app, self.dances.items[r.idx])) |err| {
                     self.app.notifs.post("SeoritsuOS", "踊れませんでした", err, 0);
                 }
