@@ -84,7 +84,9 @@ add | stage)
             rmdir "$dest"; die "展開するには bsdtar(libarchive)が要ります(zip だけなら unzip でも)"
         fi
         # 読み取り専用のフォルダが入っていることがある(そのままだと remove で消せない)
-        chmod -R u+w "$dest" ;;
+        chmod -R u+w "$dest"
+        # macOS で作った zip の付録(._名前 は中身の無い別物。モデルやテクスチャと取り違えないように)
+        rm -rf "${dest:?}/__MACOSX" ;;
     *.pmx|*.PMX) ln -s "$(dirname "$src")" "$dest" ;;
     # VRM・glTF のバイナリはテクスチャも中にあるので、ファイルだけ写す
     *.vrm|*.VRM|*.glb|*.GLB) mkdir "$dest" && cp "$src" "$dest/" || exit 1 ;;
