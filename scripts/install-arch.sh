@@ -56,6 +56,10 @@ RUN_CMDS="foot zsh greetd dbus-run-session rfkill nmcli bluetoothctl"
 JA="fcitx5 fcitx5-mozc fcitx5-gtk fcitx5-qt fcitx5-configtool"
 
 say "1/3 パッケージ(pacman)"
+# 前の pacman が途中で止まると鍵(db.lck)が残り、すべてのパッケージが「飛ばしました」になる
+if [ -e /var/lib/pacman/db.lck ] && ! pgrep -x pacman >/dev/null 2>&1; then
+    die "pacman の鍵が残っています(前の pacman が途中で止まった)。消してから再実行してください: sudo rm /var/lib/pacman/db.lck"
+fi
 want="$BUILD $RIVER $RUN"
 case "${LANG:-}" in ja_*) want="$want $JA" ;; esac
 missing=""
