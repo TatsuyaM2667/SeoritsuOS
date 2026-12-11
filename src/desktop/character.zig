@@ -1480,6 +1480,8 @@ const Motion = struct {
     /// ダンス: 真ん中へ歩いている間(まだ踊らない)と、そのあと鳴らす曲
     wait: bool = false,
     audio: ?[:0]const u8 = null,
+    /// 踊り始めた時刻(実時間)。ダンスはこれで進める(描かない間も曲は進むので、コマを数えるとずれる)
+    start_ms: u64 = 0,
 };
 
 /// ダンス: フォルダの中のモーション(VMD。camera の付くものは除いて、いちばん大きいもの)と曲(wav・flac・ogg・mp3 など)を
@@ -1502,6 +1504,7 @@ pub fn dance(app: *App, dir: []const u8) ?[]const u8 {
 fn startDance(mt: *Motion, t: f32, xmin: f32, xmax: f32, H: f32) void {
     mt.wait = false;
     mt.t0 = t;
+    mt.start_ms = loop.nowMs();
     // 画面の端まで(体の幅の分は残す)しか動かさない
     st.dance_room = @max(0, @min(st.walk_x - xmin, xmax - st.walk_x) - H * 0.12);
     const au = mt.audio orelse return;
@@ -1563,8 +1566,8 @@ pub fn dancing() bool {
 // 相手は st_partner に読み、本人の右に並べて、本人と同じ時刻のフレームを流す(本人が踊り終えたら帰る)
 // ---------------------------------------------------------------------------
 
-/// 2 人の間(背丈に対する割合)
-const DUET_GAP: f32 = 0.55;
+/// 2 人で踊るとき、画面の左右の端からどれだけ内側に立つか(背丈に対する割合。重ならないように端と端へ)
+const DUET_EDGE: f32 = 0.3;
 var duet_vmd: [1024]u8 = undefined;
 var duet_vmd_len: usize = 0;
 
@@ -1596,9 +1599,9 @@ pub fn duet(app: *App, model: ?[]const u8, dir: []const u8) ?[]const u8 {
     return null;
 }
 
-/// 本人は真ん中から左へずれて踊る(右に相手が並ぶ)
-fn duetShift(H: f32) f32 {
-    return if (st == &st_main and st_partner.model_ovr_len > 0) H * DUET_GAP / 2 else 0;
+/// 踊る所: ふだんは真ん中、2 人なら本人は左端(相手は右端)
+fn danceX(xmin: f32, xmax: f32, H: f32) f32 {
+    return if (st == &st_main and st_partner.model_ovr_len > 0) @min(xmin + H * DUET_EDGE, (xmin + xmax) / 2) else (xmin + xmax) / 2;
 }
 
 fn endPartner(app: *App) void {
@@ -1626,8 +1629,8 @@ fn drawPartner(app: *App, out: *Output, pw: c_int, ph: c_int, cam: Cam, xmin: f3
         };
     }
     // 本人と同じフレーム(本人が真ん中へ歩いている間は最初の形で待つ)。繰り返しにしておけば、自分では止まらない
-    st.motion.?.t0 = st.time - (if (mm.wait) 0 else st_main.time - mm.t0);
-    st.walk_x = (xmin + xmax) / 2 + H * DUET_GAP / 2;
+    st.motion.?.t0 = st.time - (if (mm.wait) 0 else @as(f32, @floatFromInt(loop.nowMs() -| mm.start_ms)) / 1000);
+    st.walk_x = @max(xmax - H * DUET_EDGE, (xmin + xmax) / 2);
     st.walk_z = 0;
     st.walk_y = if (on_stage) scene.groundY(st.walk_x, st.walk_z) else 0;
     behave(dt, st.time, st.hi[1] - st.lo[1], xmin, xmax, null, false, null);
@@ -1726,13 +1729,14 @@ pub fn motionOn() bool {
 fn sampleMotion(m: *const pmx.Model, t: f32) void {
     const mt = &(st.motion orelse return);
     const last: f32 = @floatFromInt(@max(mt.mo.last, 1));
+    const el: f32 = if (!mt.loop and mt.start_ms != 0) @as(f32, @floatFromInt(loop.nowMs() -| mt.start_ms)) / 1000 else t - mt.t0;
     // ダンスは最後まで踊ったら止める(曲も)
-    if (!mt.loop and (t - mt.t0) * 30 > last + 15) {
+    if (!mt.loop and el * 30 > last + 15) {
         stopMotion();
         if (st.app) |a| if (ensureTimer(a)) |tm| tm.arm(1, 0); // 片付けていたパネルを戻す(描画の外で sync)
         return;
     }
-    const f = if (mt.loop) @mod((t - mt.t0) * 30, last) else @min((t - mt.t0) * 30, last);
+    const f = if (mt.loop) @mod(el * 30, last) else @min(el * 30, last);
     sampleKeys(mt, f, 1);
     if (mt.blink) |b| st.eyes = std.math.clamp(ach.vmd.sampleMorph(b.keys, f), 0, 1);
     if (mt.smile) |s| st.smile = std.math.clamp(ach.vmd.sampleMorph(s.keys, f), 0, 1);
@@ -2261,7 +2265,7 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
     }
     // ダンス: 画面の真ん中へ歩いて、正面を向いてから踊り始める(しぐさは始めない)
     if (st.motion) |*mt| if (mt.wait) {
-        const mid = (xmin + xmax) / 2 - duetShift(H);
+        const mid = danceX(xmin, xmax, H);
         st.gest_at = t + 5;
         if (desk or (@abs(st.walk_x - mid) <= H * 0.03 and @abs(st.walk_z) <= H * 0.03)) {
             if (desk or (st.stride < 0.05 and st.glide < 0.05 and st.gest == .none)) {
