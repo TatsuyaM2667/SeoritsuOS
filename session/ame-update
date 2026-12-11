@@ -10,6 +10,7 @@
 #   ame-update --debug     デバッグ情報つきでビルド(--debug で入れた場合の更新はこちら)
 #   ame-update --yes       確認しない
 #
+# ame-shell を更新するときは、新しい版で増えた依存パッケージも入れる(install.sh --deps-only。FreeBSD は下の一覧)。
 # 対応: FreeBSD(pkg)・Chimera Linux(apk)・Arch 系(pacman)・Fedora 系(dnf)。ほかのディストリはパッケージの更新だけ飛ばす。
 # root が必要な作業は doas → sudo → su の順に使える方で行う(パスワードを聞かれる)。
 
@@ -169,6 +170,10 @@ if [ "$DO_SELF" = 1 ]; then
                     die "git pull に失敗しました(手元にしか無いコミットがあります: git -C $SRC cherry -v '@{u}')"
                 fi
             fi
+        fi
+        # 後から増えた依存パッケージ(新しいソースの一覧で確かめ、足りないものだけ入れる)
+        if [ "$DO_PKG" = 1 ] && [ "$OS" = Linux ]; then
+            sh "$SRC/install.sh" --deps-only --yes | grep -v "^$" | sed "s/^/  /" || true
         fi
         # ツールチェイン: インストール時に用意したもの(FreeBSD は /usr/local/ame-toolchain、Linux は PATH か ~/.cache)
         ZIG=""

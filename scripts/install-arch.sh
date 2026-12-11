@@ -17,10 +17,12 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
 FWD=""
 USER_MODE=0
+DEPS_ONLY=0
 for a in "$@"; do
     case "$a" in
         --user) USER_MODE=1; FWD="$FWD --user" ;;
         --yes|-y|--debug|--no-river|--mozc|--cleanup|--no-apps) FWD="$FWD $a" ;;
+        --deps-only) DEPS_ONLY=1 ;;  # パッケージだけ(ame-update が、後から増えた依存を入れるのに使う)
         -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
         *) die "不明なオプション: $a" ;;
     esac
@@ -82,6 +84,8 @@ lack=""
 for c in $RUN_CMDS; do command -v "$c" >/dev/null 2>&1 || lack="$lack $c"; done
 [ -n "$lack" ] && die "次のコマンドが見つかりません(pacman -S で入れてから再実行してください):$lack"
 info "river: $(river -version 2>&1 || echo なし) / odin: $(odin version 2>&1 | head -n 1)"
+
+[ "$DEPS_ONLY" = 1 ] && exit 0
 
 say "2/3 サービス"
 if [ "$USER_MODE" = 1 ] || [ "$SU" = none ]; then
