@@ -69,10 +69,12 @@ add | stage)
         # UTF-8 の印の付いた名前(と rar)は C ロケールでは読めずに飛ばされるので、そのときだけ UTF-8 のロケールで。
         # (unzip や UTF-8 のロケールの bsdtar は、印の無い名前を西欧の文字として読み替えてしまい、元に戻せない)
         # 展開は置き場の中だけ(bsdtar は ../ や / で始まる名前を書かない)
-        if command -v bsdtar >/dev/null 2>&1; then
+        # FreeBSD・macOS は標準の tar が bsdtar(bsdtar の名前が無い環境もある)
+        tar=bsdtar; command -v bsdtar >/dev/null 2>&1 || { tar --version 2>/dev/null | grep -q bsdtar && tar=tar; }
+        if command -v "$tar" >/dev/null 2>&1 && "$tar" --version 2>/dev/null | grep -q bsdtar; then
             loc=C
-            LC_ALL=C bsdtar -tf "$src" 2>&1 >/dev/null | grep -q unreadable && loc=C.UTF-8
-            LC_ALL=$loc bsdtar -xf "$src" -C "$dest" ||
+            LC_ALL=C "$tar" -tf "$src" 2>&1 >/dev/null | grep -q unreadable && loc=C.UTF-8
+            LC_ALL=$loc "$tar" -xf "$src" -C "$dest" ||
                 { chmod -R u+w "$dest"; rm -rf "${dest:?}"; die "$base を展開できません(パスワード付きなら、先に展開してフォルダを入れてください)"; }
         elif command -v unzip >/dev/null 2>&1 && case "$src" in *.zip|*.ZIP) true ;; *) false ;; esac; then
             # 終了コード 1 は警告だけ(展開はできている)
