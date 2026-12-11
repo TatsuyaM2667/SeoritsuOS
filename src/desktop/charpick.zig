@@ -38,6 +38,8 @@ pub const CharPick = struct {
     /// 0 = 出さない、1…n = キャラクター、n+1 = 追加
     sel: usize = 0,
     hover: ?usize = null,
+    /// 2 人で踊るダンスの相手を選んでいる間: そのダンスのフォルダ
+    partner_dir: ?[]u8 = null,
     items: std.ArrayListUnmanaged(Item) = .{},
     open_s: Spring = Spring.init(0, 0.5, 0.82),
     scroll: Spring = Spring.init(0, 0.42, 0.86),
@@ -176,7 +178,16 @@ pub const CharPick = struct {
         self.surf.?.schedule();
     }
 
+    /// 2 人で踊るダンス(dir)の相手を選ぶ
+    pub fn openPartner(self: *CharPick, dir: []const u8) void {
+        if (self.partner_dir) |d| ca.free(d);
+        self.partner_dir = ca.dupe(u8, dir) catch null;
+        self.open();
+    }
+
     pub fn close(self: *CharPick) void {
+        if (self.partner_dir) |d| ca.free(d);
+        self.partner_dir = null;
         if (!self.is_open) return;
         self.is_open = false;
         self.open_s.set(0);
@@ -218,6 +229,11 @@ pub const CharPick = struct {
 
     fn apply(self: *CharPick) void {
         const n = self.items.items.len;
+        if (self.partner_dir) |d| if (self.sel <= n) {
+            if (character.duet(self.app, if (self.sel == 0) null else self.items.items[self.sel - 1].model, d)) |e| self.app.notifs.post("SeoritsuOS", "踊れませんでした", e, 0);
+            self.close();
+            return;
+        };
         if (self.sel == 0) {
             _ = character.choose(self.app, null);
         } else if (self.sel <= n) {
@@ -345,7 +361,7 @@ pub const CharPick = struct {
         const gap: f32 = 26;
         const cy = H / 2 - ch / 2 + (1 - t) * 60;
         const focus = self.scroll.x * (cw + gap);
-        _ = cv.text(W / 2, cy - 54, 30, txt, "キャラクター", .{ .bold = true, .alignment = .center });
+        _ = cv.text(W / 2, cy - 54, 30, txt, if (self.partner_dir != null) "一緒に踊る相手" else "キャラクター", .{ .bold = true, .alignment = .center });
 
         for (0..n) |i| {
             const g = self.grow[i].x;
@@ -409,7 +425,7 @@ pub const CharPick = struct {
             } else {
                 // 「出さない」・「追加」
                 const icon = if (i == 0) "\u{F0209}" else "\u{F0415}";
-                const label = if (i == 0) "出さない" else "追加(zip・.pmx・.vrm)";
+                const label = if (i == 0) (if (self.partner_dir != null) "ひとりで踊る" else "出さない") else "追加(zip・.pmx・.vrm)";
                 _ = cv.text(cx, y + h * 0.45, 64 * sc, acc.alpha(0.85), icon, .{ .alignment = .center });
                 _ = cv.text(cx, name_y + 4, 16 * sc, txt, label, .{ .bold = true, .alignment = .center, .max_w = w - 24 });
             }
