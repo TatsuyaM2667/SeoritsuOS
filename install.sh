@@ -34,6 +34,7 @@ NO_APPS=0
 MOZC=0
 CLEANUP=0
 ASSUME_YES=0
+DEPS_ONLY=0
 BUILD_OPTS="-Doptimize=ReleaseFast"
 FWD=""
 for a in "$@"; do
@@ -41,6 +42,7 @@ for a in "$@"; do
         --user) USER_MODE=1 ;;
         --uninstall) UNINSTALL=1 ;;
         --no-deps) NO_DEPS=1 ;;
+        --deps-only) DEPS_ONLY=1; FWD="$FWD --deps-only" ;;  # パッケージだけ(ame-update が使う)
         --no-river) NO_RIVER=1 ;;
         --no-ghostty) ;;  # 以前のオプション(今は ghostty を作らないのが既定)
         --ghostty) WITH_GHOSTTY=1 ;;
@@ -211,6 +213,8 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+[ "$DEPS_ONLY" = 1 ] && exit 0
+
 say "2/7 ツールチェイン(Zig $ZIG_VER・Odin)"
 ZIG=""
 if command -v zig >/dev/null 2>&1 && [ "$(zig version)" = "$ZIG_VER" ]; then
