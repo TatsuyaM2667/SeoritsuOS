@@ -13,6 +13,7 @@ pub const paths = @import("paths.zig");
 pub const pixels = @import("pixels.zig");
 pub const dwindle = @import("dwindle.zig");
 pub const stl = @import("stl.zig");
+pub const id3 = @import("id3.zig");
 
 test {
     _ = lrc;
@@ -28,4 +29,5 @@ test {
     _ = pixels;
     _ = dwindle;
     _ = stl;
+    _ = id3;
 }

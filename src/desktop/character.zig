@@ -446,6 +446,14 @@ const State = struct {
     walking: bool = false,
     /// 体の向き(Y 回り。0 = 正面。+ で -X を向く)と、その目標
     facing: f32 = 0,
+    /// 歩きのモーション(~/.local/share/ame-shell/walk・characters/<名前>/walk の VMD。その場で足踏みするもの)。
+    /// gait_f: 再生中のフレーム(進んだ距離で進める)、gait_w: 自前の歩きとの混ぜ具合、
+    /// gait_step: 1 フレームに進む距離(モデルの単位。ファイル名の【-33】= 100 フレームで 33)、gait_sc: モデルの脚の長さに合わせる倍率
+    gait: ?Motion = null,
+    gait_f: f32 = 0,
+    gait_w: f32 = 0,
+    gait_step: f32 = 0.33,
+    gait_sc: f32 = 1,
     /// 歩きの強さ(0 = 立っている … 1 = 歩いている)と、足の周期
     stride: f32 = 0,
     phase: f32 = 0,
@@ -835,6 +843,7 @@ fn upload() bool {
     };
     measureBody(m);
     setupPhys(m);
+    loadGait(m);
     log.info("揺れ物: 骨 {d}・当たり判定 {d}", .{ st.phys.len, st.colliders.len });
     log.info("{s}: 頂点 {d}・材質 {d}・ボーン {d}・まばたき {s}", .{ m.name, nv, m.materials.len, m.bone_list.len, if (st.has_blink) "あり" else "なし" });
     st.ready = true;
@@ -869,6 +878,7 @@ fn unload(app: *App) void {
         st.cloth_t = &.{};
         st.prof_ok = false;
         freePhys();
+        stopGait();
         stopMotion();
     }
     if (st.loaded) |l| {
@@ -1346,6 +1356,59 @@ fn basePose(t: f32) Pose {
 
 fn localRot(i: usize, t: f32) Mat {
     if (motionLive()) if (st.motion) |*mt| if (i < mt.rot.len) return mt.rot[i];
+    const own = procRot(i, t);
+    if (gaitUses(i)) |g| return blendRot(own, g.rot[i], st.gait_w);
+    return own;
+}
+
+/// 歩きのモーションをこの骨に使うなら、そのモーション
+fn gaitUses(i: usize) ?*Motion {
+    if (st.gait_w < 0.001) return null;
+    const g = &(st.gait orelse return null);
+    return if (i < g.use.len and g.use[i]) g else null;
+}
+
+/// 回転の行列 → 四元数(x y z w。ach.vmd.quatMat の逆)
+fn matQuat(m: Mat) [4]f32 {
+    const tr0 = m[0] + m[5] + m[10];
+    var q: [4]f32 = undefined;
+    if (tr0 > 0) {
+        const s = @sqrt(tr0 + 1) * 2;
+        q = .{ (m[6] - m[9]) / s, (m[8] - m[2]) / s, (m[1] - m[4]) / s, s / 4 };
+    } else if (m[0] > m[5] and m[0] > m[10]) {
+        const s = @sqrt(1 + m[0] - m[5] - m[10]) * 2;
+        q = .{ s / 4, (m[1] + m[4]) / s, (m[8] + m[2]) / s, (m[6] - m[9]) / s };
+    } else if (m[5] > m[10]) {
+        const s = @sqrt(1 + m[5] - m[0] - m[10]) * 2;
+        q = .{ (m[1] + m[4]) / s, s / 4, (m[6] + m[9]) / s, (m[8] - m[2]) / s };
+    } else {
+        const s = @sqrt(1 + m[10] - m[0] - m[5]) * 2;
+        q = .{ (m[8] + m[2]) / s, (m[6] + m[9]) / s, s / 4, (m[1] - m[4]) / s };
+    }
+    return q;
+}
+
+/// 2 つの回転を w の割合で混ぜる(歩き出し・止まるときに、自前の歩きとモーションをつなぐ)
+fn blendRot(a: Mat, b: Mat, w: f32) Mat {
+    if (w >= 0.999) return b;
+    const qa = matQuat(a);
+    var qb = matQuat(b);
+    if (qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3] < 0) for (&qb) |*v| {
+        v.* = -v.*;
+    };
+    var q: [4]f32 = undefined;
+    var l: f32 = 0;
+    for (0..4) |k| {
+        q[k] = qa[k] * (1 - w) + qb[k] * w;
+        l += q[k] * q[k];
+    }
+    l = @sqrt(@max(l, 1e-12));
+    for (&q) |*v| v.* /= l;
+    return ach.vmd.quatMat(q);
+}
+
+/// 自前の姿勢(歩く・立つ・しぐさ)の骨の回転
+fn procRot(i: usize, t: f32) Mat {
     const p = &st.pose;
     const b = st.bn;
     if (b.center == i) return rot(p.body[0], p.body[1], p.body[2]);
@@ -1400,6 +1463,8 @@ const Motion = struct {
     blink: ?*const ach.vmd.MorphTrack,
     smile: ?*const ach.vmd.MorphTrack,
     t0: f32,
+    /// 歩きのモーション: この骨にモーションの値を使うか(首・頭は視線のため、自前のまま)
+    use: []bool = &.{},
     /// 繰り返す(ダンスは曲が終わったら止める)
     loop: bool = true,
     /// 曲を鳴らしているプレイヤー
@@ -1487,6 +1552,49 @@ fn decodeSjis(a: std.mem.Allocator, s: []const u8) anyerror![]u8 {
     return @import("../platform/sjis.zig").toUtf8(a, s);
 }
 
+/// VMD を読み、このモデルの骨に結び付ける。読めなければ null と err にエラーの文
+fn buildMotion(m: *const pmx.Model, p: []const u8, err: *[]const u8) ?Motion {
+    var arena = std.heap.ArenaAllocator.init(ca);
+    const a = arena.allocator();
+    const fail = struct {
+        fn f(ar: *std.heap.ArenaAllocator, e: *[]const u8, msg: []const u8) ?Motion {
+            ar.deinit();
+            e.* = msg;
+            return null;
+        }
+    }.f;
+    const data = std.fs.cwd().readFileAlloc(a, p, 64 << 20) catch return fail(&arena, err, "VMD を開けません");
+    const mo = ach.vmd.parse(a, data, decodeSjis) catch {
+        // パスワード付きの zip を、パスワードを聞かない道具で展開すると、中身が 0 ばかりのファイルになる
+        return fail(&arena, err, if (std.mem.allEqual(u8, data, 0)) "中身が空(0 ばかり)です。パスワード付きの zip を、パスワード無しで展開していませんか" else "VMD として読めません");
+    };
+    const nb = m.bone_list.len;
+    const track = a.alloc(i32, nb) catch return fail(&arena, err, "メモリが足りません");
+    var hit: usize = 0;
+    for (m.bone_list, track) |b, *tk| {
+        tk.* = -1;
+        for (mo.bones, 0..) |trk, j| if (std.mem.eql(u8, trk.name, b.name)) {
+            tk.* = @intCast(j);
+            hit += 1;
+            break;
+        };
+    }
+    if (hit == 0) return fail(&arena, err, "このモデルの骨に合うキーがありません(別のモデル用の VMD かもしれません)");
+    const rots = a.alloc(Mat, nb) catch return fail(&arena, err, "メモリが足りません");
+    const poss = a.alloc([3]f32, nb) catch return fail(&arena, err, "メモリが足りません");
+    log.info("モーション: {s}(骨 {d}/{d}・{d} フレーム)", .{ std.fs.path.basename(p), hit, mo.bones.len, mo.last });
+    return .{
+        .arena = arena,
+        .mo = mo,
+        .track = track,
+        .rot = rots,
+        .pos = poss,
+        .blink = mo.morph("まばたき"),
+        .smile = mo.morph("笑い") orelse mo.morph("にこり"),
+        .t0 = 0,
+    };
+}
+
 /// VMD を読み込んで流し始める(繰り返す)。null で止める。読めなかったらエラーの文
 pub fn motion(app: *App, path: ?[]const u8) ?[]const u8 {
     st.app = app;
@@ -1502,46 +1610,9 @@ pub fn motion(app: *App, path: ?[]const u8) ?[]const u8 {
         return dance(app, p);
     } else |_| {}
     const l = st.loaded orelse return "キャラクターが読み込まれていません";
-    const m = &l.model;
-    var arena = std.heap.ArenaAllocator.init(ca);
-    errdefer arena.deinit();
-    const a = arena.allocator();
-    const data = std.fs.cwd().readFileAlloc(a, p, 64 << 20) catch {
-        arena.deinit();
-        return "VMD を開けません";
-    };
-    const mo = ach.vmd.parse(a, data, decodeSjis) catch {
-        // パスワード付きの zip を、パスワードを聞かない道具で展開すると、中身が 0 ばかりのファイルになる
-        const zero = std.mem.allEqual(u8, data, 0);
-        arena.deinit();
-        return if (zero) "中身が空(0 ばかり)です。パスワード付きの zip を、パスワード無しで展開していませんか" else "VMD として読めません";
-    };
-    const nb = m.bone_list.len;
-    const track = a.alloc(i32, nb) catch return "メモリが足りません";
-    var hit: usize = 0;
-    for (m.bone_list, track) |b, *tk| {
-        tk.* = -1;
-        for (mo.bones, 0..) |trk, j| if (std.mem.eql(u8, trk.name, b.name)) {
-            tk.* = @intCast(j);
-            hit += 1;
-            break;
-        };
-    }
-    if (hit == 0) {
-        arena.deinit();
-        return "このモデルの骨に合うキーがありません(別のモデル用の VMD かもしれません)";
-    }
-    st.motion = .{
-        .arena = arena,
-        .mo = mo,
-        .track = track,
-        .rot = a.alloc(Mat, nb) catch return "メモリが足りません",
-        .pos = a.alloc([3]f32, nb) catch return "メモリが足りません",
-        .blink = mo.morph("まばたき"),
-        .smile = mo.morph("笑い") orelse mo.morph("にこり"),
-        .t0 = st.time,
-    };
-    log.info("モーション: {s}(骨 {d}/{d}・{d} フレーム)", .{ std.fs.path.basename(p), hit, mo.bones.len, mo.last });
+    var err: []const u8 = "";
+    st.motion = buildMotion(&l.model, p, &err) orelse return err;
+    st.motion.?.t0 = st.time;
     st.walking = false;
     st.stride = 0;
     st.gest = .none;
@@ -1575,6 +1646,14 @@ fn sampleMotion(m: *const pmx.Model, t: f32) void {
         return;
     }
     const f = if (mt.loop) @mod((t - mt.t0) * 30, last) else @min((t - mt.t0) * 30, last);
+    sampleKeys(mt, f, 1);
+    if (mt.blink) |b| st.eyes = std.math.clamp(ach.vmd.sampleMorph(b.keys, f), 0, 1);
+    if (mt.smile) |s| st.smile = std.math.clamp(ach.vmd.sampleMorph(s.keys, f), 0, 1);
+    solveIk(mt, m, t);
+}
+
+/// フレーム f の骨の回転と位置(位置は sc 倍: 歩きのモーションを脚の長さに合わせる)
+fn sampleKeys(mt: *Motion, f: f32, sc: f32) void {
     for (mt.track, mt.rot, mt.pos) |tk, *r, *p| {
         if (tk < 0) {
             r.* = ident();
@@ -1583,14 +1662,24 @@ fn sampleMotion(m: *const pmx.Model, t: f32) void {
         }
         const s = ach.vmd.sampleBone(mt.mo.bones[@intCast(tk)].keys, f);
         r.* = ach.vmd.quatMat(s.rot);
-        p.* = s.pos;
+        p.* = .{ s.pos[0] * sc, s.pos[1] * sc, s.pos[2] * sc };
     }
-    if (mt.blink) |b| st.eyes = std.math.clamp(ach.vmd.sampleMorph(b.keys, f), 0, 1);
-    if (mt.smile) |s| st.smile = std.math.clamp(ach.vmd.sampleMorph(s.keys, f), 0, 1);
-    // IK(足ＩＫ → つま先ＩＫ の順。骨の番号の順)
+}
+
+/// 歩いている間: 歩きのモーションの今のフレームを取り、足ＩＫ を解く(自前の歩きと混ぜるのは localRot・centerOff)
+fn sampleGait(m: *const pmx.Model, t: f32) void {
+    if (st.gait_w < 0.001) return;
+    const g = &(st.gait orelse return);
+    sampleKeys(g, @mod(st.gait_f, @as(f32, @floatFromInt(@max(g.mo.last, 1)))), st.gait_sc);
+    solveIk(g, m, t);
+}
+
+/// IK(足ＩＫ → つま先ＩＫ の順。骨の番号の順)。歩きのモーションは、使う骨(use)の IK だけ
+fn solveIk(mt: *Motion, m: *const pmx.Model, t: f32) void {
     const nb = m.bone_list.len;
     for (m.bone_list, 0..) |b, i| {
         const ik = b.ik orelse continue;
+        if (mt.use.len > 0 and !mt.use[i]) continue;
         const n = ik.links.len;
         if (n == 0 or n > 8 or ik.target < 0 or ik.target >= nb) continue;
         // 鎖がつながっているもの(先端の親が links[0]、links[k] の親が links[k+1])だけ
@@ -1773,6 +1862,16 @@ fn centerOff(i: usize, t: f32) [3]f32 {
         const Hm = st.hi[1] - st.lo[1];
         return if (mt.loop) p else .{ std.math.clamp(p[0], -st.dance_room, st.dance_room), p[1], std.math.clamp(p[2], -Hm * 0.25, Hm * 0.25) };
     };
+    const own = procOff(i, t);
+    if (gaitUses(i)) |g| {
+        const w = st.gait_w;
+        const p = g.pos[i];
+        return .{ own[0] * (1 - w) + p[0] * w, own[1] * (1 - w) + p[1] * w, own[2] * (1 - w) + p[2] * w };
+    }
+    return own;
+}
+
+fn procOff(i: usize, t: f32) [3]f32 {
     if (st.bn.center != i) return .{ 0, 0, 0 };
     const H = st.hi[1] - st.lo[1];
     return .{ st.pose.hip[0] * H, st.pose.hip[1] * H + @sin(t * std.math.tau / 4.2) * 0.03 * (1 - st.stride), st.pose.hip[2] * H };
@@ -1875,7 +1974,10 @@ fn invRigid(s: Mat, p: [3]f32) [3]f32 {
 }
 
 fn pose(m: *const pmx.Model, t: f32) void {
-    if (motionLive()) sampleMotion(m, t) else resolveArms(m, t);
+    if (motionLive()) sampleMotion(m, t) else {
+        resolveArms(m, t);
+        sampleGait(m, t);
+    }
     @memset(st.done, false);
     @memset(st.adone, false);
     for (m.bone_list, 0..) |b, i| {
@@ -2006,7 +2108,11 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         // 歩き出しはだんだん速く、着く手前でゆっくりに
         const target_stride: f32 = if (turning) 0.25 else std.math.clamp(dist / (H * 0.3), 0.35, 1);
         approach(&st.stride, target_stride, 3, dt);
-        const speed: f32 = if (turning) 0 else H * 0.13 * tr().walk * speed_k * st.stride;
+        // 歩きのモーションがあれば、その一歩の長さで進む(足が滑らないように、進んだ距離だけフレームを進める)
+        const step = st.gait_step * st.gait_sc;
+        const gait = st.gait != null;
+        const speed: f32 = if (turning) 0 else if (gait) step * 30 * speed_k * st.stride else H * 0.13 * tr().walk * speed_k * st.stride;
+        if (gait) st.gait_f += if (turning) dt * 15 else speed * dt / step; // 向きを変える間は、その場で足踏み
         const k = @min(speed * dt, dist) / @max(dist, 1e-6);
         st.walk_x += dx * k;
         st.walk_z += dz * k;
@@ -2045,6 +2151,7 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         st.shift_at = t + (4 + r.float(f32) * 6) * slow;
     }
     approach(&st.shift, if (st.stride > 0.2 or st.glide > 0.2) 0 else st.shift_to, 1.2, dt);
+    approach(&st.gait_w, if (st.gait != null and st.walking and st.stride > 0.02) 1 else 0, 6, dt); // 歩きのモーションへ、なめらかに切り替える
     if (t > st.glance_at) {
         st.glance = .{ (r.float(f32) - 0.5) * 1.0, (r.float(f32) - 0.4) * 0.25 };
         st.glance_until = t + 0.8 + r.float(f32) * 1.4;
@@ -3308,6 +3415,93 @@ pub fn ownMotions(buf: []u8) ?[]const u8 {
     var rb: [512]u8 = undefined;
     const root = charRoot(st.path[0..st.path_len], &rb);
     return std.fmt.bufPrint(buf, "{s}/motions", .{root}) catch null;
+}
+
+/// 歩きのモーション: そのキャラクターの walk フォルダ → みんなの walk(~/.local/share/ame-shell/walk)の、名前の順で最初の VMD。
+/// 「全ての親」を動かさない、その場で足踏みする歩き(ファイル名の【-33】が 100 フレームで進む距離)を前提にする
+fn loadGait(m: *const pmx.Model) void {
+    stopGait();
+    if (st.own_glide) return; // 浮いて滑るキャラクターは歩かない
+    var rb: [512]u8 = undefined;
+    var ob: [600]u8 = undefined;
+    var sb: [512]u8 = undefined;
+    var nb: [256]u8 = undefined;
+    const own = std.fmt.bufPrint(&ob, "{s}/walk", .{charRoot(st.path[0..st.path_len], &rb)}) catch "";
+    for ([_][]const u8{ own, lib.paths.dataFile(&sb, "walk") orelse "" }) |dir| {
+        if (dir.len == 0) continue;
+        const name = firstVmd(dir, &nb) orelse continue;
+        var pb: [1024]u8 = undefined;
+        const p = std.fmt.bufPrint(&pb, "{s}/{s}", .{ dir, name }) catch continue;
+        var err: []const u8 = "";
+        var g = buildMotion(m, p, &err) orelse {
+            log.warn("歩きのモーション {s}: {s}", .{ p, err });
+            continue;
+        };
+        const use = g.arena.allocator().alloc(bool, m.bone_list.len) catch {
+            g.arena.deinit();
+            return;
+        };
+        // 首・頭・目は視線のために自前のまま。足ＩＫ の下のつま先ＩＫ と、IK の鎖の骨も使う
+        for (m.bone_list, use, g.track) |b, *u, tk| {
+            const keep = std.mem.eql(u8, b.name, "首") or std.mem.eql(u8, b.name, "頭") or std.mem.indexOf(u8, b.name, "目") != null;
+            u.* = tk >= 0 and !keep;
+        }
+        for (m.bone_list, 0..) |b, i| {
+            const ik = b.ik orelse continue;
+            if (!use[i] and b.parent >= 0 and b.parent < use.len and use[@intCast(b.parent)]) use[i] = true;
+            if (use[i]) for (ik.links) |lk| if (lk.bone >= 0 and lk.bone < use.len) {
+                use[@intCast(lk.bone)] = true;
+            };
+        }
+        g.use = use;
+        st.gait = g;
+        st.gait_step = stepOf(name) / 100;
+        // 脚の長さ(足の付け根の高さ)を、MMD の標準のモデル(およそ 10)に合わせる
+        st.gait_sc = if (st.bn.legs[0]) |lg| std.math.clamp((m.bone_list[lg].pos[1] - st.lo[1]) / 10.0, 0.3, 3) else 1;
+        log.info("歩きのモーション: {s}(100 フレームで {d:.0}・脚の倍率 {d:.2})", .{ name, st.gait_step * 100, st.gait_sc });
+        return;
+    }
+}
+
+fn stopGait() void {
+    if (st.gait) |*g| g.arena.deinit();
+    st.gait = null;
+    st.gait_w = 0;
+}
+
+/// フォルダの中の VMD のうち、名前の順で最初のもの
+fn firstVmd(dir: []const u8, buf: []u8) ?[]const u8 {
+    var d = std.fs.openDirAbsolute(dir, .{ .iterate = true }) catch return null;
+    defer d.close();
+    var len: usize = 0;
+    var it = d.iterate();
+    while (it.next() catch null) |e| {
+        if (e.kind == .directory or !std.ascii.endsWithIgnoreCase(e.name, ".vmd") or e.name.len > buf.len) continue;
+        if (len > 0 and std.mem.order(u8, e.name, buf[0..len]) != .lt) continue;
+        @memcpy(buf[0..e.name.len], e.name);
+        len = e.name.len;
+    }
+    return if (len > 0) buf[0..len] else null;
+}
+
+/// ファイル名の【-33】(Shift_JIS のまま・UTF-8 のどちらでも)から、100 フレームで進む距離。無ければ普通の歩きの 33
+fn stepOf(name: []const u8) f32 {
+    const at = std.mem.indexOf(u8, name, "\x81\x79") orelse std.mem.indexOf(u8, name, "【") orelse return 33;
+    var i = at + (if (name[at] == 0x81) @as(usize, 2) else "【".len);
+    if (i < name.len and name[i] == '-') i += 1;
+    var v: f32 = 0;
+    var n: usize = 0;
+    while (i < name.len and std.ascii.isDigit(name[i])) : (i += 1) {
+        v = v * 10 + @as(f32, @floatFromInt(name[i] - '0'));
+        n += 1;
+    }
+    return if (n > 0 and v > 0) v else 33;
+}
+
+test "歩きのモーションの一歩の長さをファイル名から読む" {
+    try std.testing.expectEqual(@as(f32, 33), stepOf("01_\x95\x81\x92\xca\x95\xe0\x82\xab\x81\x79-33\x81\x7a.vmd"));
+    try std.testing.expectEqual(@as(f32, 130), stepOf("01_普通走り【-130】.vmd"));
+    try std.testing.expectEqual(@as(f32, 33), stepOf("walk.vmd"));
 }
 
 /// キャラクター固有の挙動: 根のフォルダの ame-character.conf の行(いまは「glide」= 浮いて滑る)

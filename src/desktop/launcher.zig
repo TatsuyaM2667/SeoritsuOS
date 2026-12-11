@@ -78,6 +78,58 @@ pub const Wall = struct {
     px: ?[*]u8 = null,
 };
 
+/// ダンスの曲のタグ(mp3 の ID3: 曲名・アーティスト・アルバムアート)。曲のファイルの道ごとに 1 回だけ読んで覚えておく
+const DanceMeta = struct {
+    title: ?[]u8 = null,
+    artist: ?[]u8 = null,
+    /// アルバムアート: 読んだ画素(初めて描くときに GPU へ送って手放す)と、そのテクスチャ
+    px: ?[*]u8 = null,
+    w: c_int = 0,
+    h: c_int = 0,
+    tex: c.GLuint = 0,
+};
+var dance_meta: std.StringHashMapUnmanaged(DanceMeta) = .{};
+
+fn decodeSjis(a: std.mem.Allocator, s: []const u8) anyerror![]u8 {
+    return @import("../platform/sjis.zig").toUtf8(a, s);
+}
+
+/// ダンスのフォルダの曲のタグ(曲が無い・タグが無ければ null)
+fn danceMeta(dir: []const u8) ?*DanceMeta {
+    const ca = std.heap.c_allocator;
+    var vb: [1024]u8 = undefined;
+    var ab: [1024]u8 = undefined;
+    const au = (character.danceFiles(dir, &vb, &ab) orelse return null).audio orelse return null;
+    if (dance_meta.getPtr(au)) |m| return if (m.title != null or m.tex != 0 or m.px != null) m else null;
+    const key = ca.dupe(u8, au) catch return null;
+    const g = dance_meta.getOrPut(ca, key) catch return null;
+    g.value_ptr.* = .{};
+    const m = g.value_ptr;
+    const f = std.fs.cwd().openFile(au, .{}) catch return null;
+    defer f.close();
+    var head: [10]u8 = undefined;
+    if ((f.readAll(&head) catch 0) < 10) return null;
+    const size = lib.id3.tagSize(&head) orelse return null;
+    if (size > 32 << 20) return null; // 大きすぎるタグは読まない
+    const data = ca.alloc(u8, size) catch return null;
+    defer ca.free(data);
+    @memcpy(data[0..10], &head);
+    _ = f.readAll(data[10..]) catch return null;
+    const t = lib.id3.parse(ca, data, decodeSjis);
+    m.title = t.title;
+    m.artist = t.artist;
+    if (t.picture) |pic| {
+        var w: c_int = 0;
+        var h: c_int = 0;
+        var n: c_int = 0;
+        if (c.stbi_load_from_memory(pic.ptr, @intCast(pic.len), &w, &h, &n, 4)) |px| {
+            while (w > 128 or h > 128) lib.pixels.halveInPlace(px, &w, &h); // 行のアイコンは 38px
+            m.* = .{ .title = m.title, .artist = m.artist, .px = px, .w = w, .h = h };
+        }
+    }
+    return if (m.title != null or m.px != null) m else null;
+}
+
 const Action = enum { ai_chat, wallpaper, character, pomodoro, dance, clipboard, update, lock, face_enroll, hand_poses, hand_windows, hand_poses_only, logout, sleep, reboot, poweroff };
 const actions = [_]struct { a: Action, icon: []const u8, name: []const u8, desc: []const u8, keys: []const u8 }{
     .{ .a = .ai_chat, .icon = "\u{F0674}", .name = "AI チャット", .desc = "右から出るパネルで AI と話す(OpenAI・Claude・Gemini・DeepSeek・OpenRouter など。Super+C)", .keys = "ai chat gpt claude gemini mistral deepseek openrouter kimi chatto" },
@@ -506,7 +558,12 @@ pub const Launcher = struct {
             // 最後に「＋ ダンスを追加」(idx = len + 1)
             self.results.append(.{ .kind = .dance, .idx = @intCast(self.dances.items.len + 1), .score = -1000 }) catch {};
             for (self.dances.items, 0..) |d, i| {
-                const sc = if (filt.len == 0) 0 else anim.fuzzy(filt, std.fs.path.basename(d));
+                // フォルダの名前と、曲のタグの曲名・アーティストで絞り込む
+                const mm = danceMeta(d);
+                const sc = if (filt.len == 0) 0 else @max(anim.fuzzy(filt, std.fs.path.basename(d)), @max(
+                    if (mm) |x| if (x.title) |s| anim.fuzzy(filt, s) else -1 else -1,
+                    if (mm) |x| if (x.artist) |s| anim.fuzzy(filt, s) else -1 else -1,
+                ));
                 if (sc >= 0) self.results.append(.{ .kind = .dance, .idx = @intCast(i), .score = sc }) catch {};
                 // 曲が無いダンス(モーションだけ配られていることが多い): 自分の持っている曲を付ける行も
                 var vb: [1024]u8 = undefined;
@@ -959,14 +1016,29 @@ pub const Launcher = struct {
                     return;
                 }
                 const stop = res.idx >= self.dances.items.len;
-                cv.rect(ix, iy, 38, 38, 11, acc.alpha(0.25));
-                _ = cv.text(ix + 19, iy + 27, 20, txt, if (stop) "\u{F04DB}" else "\u{F075A}", .{ .alignment = .center });
                 const d = if (stop) "" else self.dances.items[res.idx];
-                _ = cv.text(ix + 54, ry + 26, 16, txt, if (stop) "踊るのをやめる" else std.fs.path.basename(d), .{ .bold = true, .max_w = w - 100 });
+                // 曲のタグがあれば、アルバムアート・曲名・アーティスト(とフォルダの名前)で
+                const mm = if (stop) null else danceMeta(d);
+                if (mm) |dm| if (dm.tex == 0) if (dm.px) |px| {
+                    dm.tex = gfx.uploadImage(px, dm.w, dm.h);
+                    c.stbi_image_free(px);
+                    dm.px = null;
+                };
+                if (mm != null and mm.?.tex != 0) {
+                    cv.image(mm.?.tex, ix, iy, 38, 38, 11);
+                } else {
+                    cv.rect(ix, iy, 38, 38, 11, acc.alpha(0.25));
+                    _ = cv.text(ix + 19, iy + 27, 20, txt, if (stop) "\u{F04DB}" else "\u{F075A}", .{ .alignment = .center });
+                }
+                const title = if (stop) "踊るのをやめる" else if (mm) |dm| dm.title orelse std.fs.path.basename(d) else std.fs.path.basename(d);
+                _ = cv.text(ix + 54, ry + 26, 16, txt, title, .{ .bold = true, .max_w = w - 100 });
                 var vb: [1024]u8 = undefined;
                 var ab: [1024]u8 = undefined;
+                var db: [600]u8 = undefined;
                 const fl = if (stop) null else character.danceFiles(d, &vb, &ab);
-                const desc = if (stop) "モーションと曲を止める" else if (fl) |df| (if (df.audio) |au| std.fs.path.basename(au) else "曲なし(モーションだけ)") else "";
+                const desc = if (stop) "モーションと曲を止める" else if (mm != null and mm.?.title != null)
+                    (std.fmt.bufPrint(&db, "{s}{s}ダンス: {s}", .{ mm.?.artist orelse "", if (mm.?.artist != null) "・" else "", std.fs.path.basename(d) }) catch "")
+                else if (fl) |df| (if (df.audio) |au| std.fs.path.basename(au) else "曲なし(モーションだけ)") else "";
                 _ = cv.text(ix + 54, ry + 46, 12.5, sub, desc, .{ .max_w = w - 100 });
             },
         }
