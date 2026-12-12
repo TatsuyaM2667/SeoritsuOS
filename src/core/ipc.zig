@@ -438,7 +438,7 @@ fn handle(app: *App, line: []const u8, out: []u8) []const u8 {
         // 3D のキャラクター(PMX)を常駐させるワークスペース: character <モデルの .pmx> / off
         // (設定の character { model … } があればそちらが優先)
         const character = @import("../desktop/character.zig");
-        if (arg.len == 0) return "error: character <xxx.pmx | xxx.vrm> | off | pick | motion <xxx.vmd>|off | act <コマンド行> | task begin <何を> | task end <終了コード> | ai begin|think|ask|done|end | pomodoro start|stop";
+        if (arg.len == 0) return "error: character <xxx.pmx | xxx.vrm> | off | pick | motion <xxx.vmd>|off | camera on|off|toggle | act <コマンド行> | task begin <何を> | task end <終了コード> | ai begin|think|ask|done|end | pomodoro start|stop";
         // 秘書: 長く走る仕事の始まりと終わり(ターミナルの zsh が送る。ほかの道具からも使える)
         if (eq(u8, arg, "pick")) {
             app.charpick.toggle();
@@ -454,6 +454,12 @@ fn handle(app: *App, line: []const u8, out: []u8) []const u8 {
             if (p.len == 0) return "error: character motion <xxx.vmd> | off";
             if (character.motion(app, if (eq(u8, p, "off")) null else p)) |e| return e;
             return "ok";
+        }
+        // ダンスのカメラの VMD を使うか
+        if (eq(u8, arg, "camera")) {
+            const p = std.mem.trim(u8, rest[6..], " ");
+            if (eq(u8, p, "on") or eq(u8, p, "off")) character.setCamera(eq(u8, p, "on")) else if (eq(u8, p, "toggle")) character.setCamera(!character.cameraOn()) else return "error: character camera on|off|toggle";
+            return if (character.cameraOn()) "on" else "off";
         }
         // 端末の今のフォルダはタブで区切って前に付ける(zsh が送る。無ければ窓は出さない): act [<フォルダ>\t]<コマンド行>
         if (eq(u8, arg, "act")) {

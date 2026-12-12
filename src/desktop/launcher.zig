@@ -150,7 +150,7 @@ const actions = [_]struct { a: Action, icon: []const u8, name: []const u8, desc:
     .{ .a = .poweroff, .icon = "\u{F0425}", .name = "電源オフ", .desc = "コンピュータの電源を切る", .keys = "shutdown poweroff" },
 };
 
-const Kind = enum { app, action, command, wallpaper, clip, dance, dance_song };
+const Kind = enum { app, action, command, wallpaper, clip, dance, dance_song, dance_camera };
 const Result = struct { kind: Kind, idx: u32, score: i32 };
 
 pub const Launcher = struct {
@@ -570,6 +570,9 @@ pub const Launcher = struct {
             if (character.dancing()) self.results.append(.{ .kind = .dance, .idx = @intCast(self.dances.items.len), .score = 1000 }) catch {};
             // 最後に「＋ ダンスを追加」(idx = len + 1)
             self.results.append(.{ .kind = .dance, .idx = @intCast(self.dances.items.len + 1), .score = -1000 }) catch {};
+            // 「カメラの動き: オン / オフ」。踊っている間は「踊るのをやめる」のすぐ下に
+            if (filt.len == 0 or anim.fuzzy(filt, "カメラ") >= 0 or anim.fuzzy(filt, "camera") >= 0)
+                self.results.append(.{ .kind = .dance_camera, .idx = 0, .score = if (character.dancing()) 999 else -1001 }) catch {};
             for (self.dances.items, 0..) |d, i| {
                 // フォルダの名前と、曲のタグの曲名・アーティストで絞り込む
                 const mm = danceMeta(d);
@@ -856,6 +859,11 @@ pub const Launcher = struct {
                 return;
             },
             .clip => self.app.cliphist.copy(r.idx),
+            .dance_camera => {
+                character.setCamera(!character.cameraOn());
+                self.redraw(); // 一覧は開いたまま、行の表示だけ変える
+                return;
+            },
             .dance_song => {
                 self.close();
                 addSong(self.app, self.dances.items[r.idx]);
@@ -1015,6 +1023,13 @@ pub const Launcher = struct {
                 _ = cv.text(ix + 54, ry + 46, 12.5, sub, desc, .{ .max_w = w - 100 });
             },
             .wallpaper => {},
+            .dance_camera => {
+                const on = character.cameraOn();
+                cv.rect(ix, iy, 38, 38, 11, acc.alpha(if (on) 0.25 else 0.1));
+                _ = cv.text(ix + 19, iy + 27, 20, if (on) txt else sub, if (on) "\u{F0567}" else "\u{F0568}", .{ .alignment = .center });
+                _ = cv.text(ix + 54, ry + 26, 16, txt, if (on) "カメラの動き: オン" else "カメラの動き: オフ", .{ .bold = true });
+                _ = cv.text(ix + 54, ry + 46, 12.5, sub, if (on) "カメラの VMD があれば、視点と背景をそれに合わせる" else "カメラの VMD があっても、いつもの視点のまま踊る", .{ .max_w = w - 100 });
+            },
             .dance_song => {
                 cv.rect(ix, iy, 38, 38, 11, acc.alpha(0.18));
                 _ = cv.text(ix + 19, iy + 27, 20, txt, "\u{F0388}", .{ .alignment = .center });
