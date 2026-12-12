@@ -150,7 +150,7 @@ const actions = [_]struct { a: Action, icon: []const u8, name: []const u8, desc:
     .{ .a = .poweroff, .icon = "\u{F0425}", .name = "電源オフ", .desc = "コンピュータの電源を切る", .keys = "shutdown poweroff" },
 };
 
-const Kind = enum { app, action, command, wallpaper, clip, dance, dance_song, dance_camera };
+const Kind = enum { app, action, command, wallpaper, clip, dance, dance_song, dance_camera, dance_pv };
 const Result = struct { kind: Kind, idx: u32, score: i32 };
 
 pub const Launcher = struct {
@@ -506,6 +506,34 @@ pub const Launcher = struct {
         return buf[0..p.len :0];
     }
 
+    /// PV キット(AviUtl のプロジェクト)を選んで、ダンスに重ねる動画を作る(1 分ほど)。もう付いていれば外す
+    fn togglePv(app: *App, dance_dir: []const u8) void {
+        var pb: [1024]u8 = undefined;
+        if (pvFile(dance_dir, &pb)) |p| {
+            std.fs.cwd().deleteFile(p) catch return app.notifs.post("SeoritsuOS", "PV を外せませんでした", p, 0);
+            return;
+        }
+        song_for_len = @min(dance_dir.len, song_for.len);
+        @memcpy(song_for[0..song_for_len], dance_dir[0..song_for_len]);
+        @import("portal.zig").openFile(app, "PV キットを重ねる", "AviUtl のプロジェクト(.aup)", &.{ "*.aup", "*.AUP" }, "Downloads", struct {
+            fn done(_: *App, path: []const u8) void {
+                var kb: [1024]u8 = undefined;
+                var ob: [1100]u8 = undefined;
+                const kit = std.fmt.bufPrintZ(&kb, "{s}", .{path}) catch return;
+                const out = std.fmt.bufPrintZ(&ob, "{s}/{s}", .{ song_for[0..song_for_len], PV_FILE }) catch return;
+                sys.spawnDetachedArgs("ame-ctl notify 'PV を準備しています(1 分ほどかかります)'; if e=$(ame-pvkit \"$1\" \"$2\" 2>&1); then ame-ctl notify 'PV を重ねられます。ダンスを選んでください'; else ame-ctl notify 'PV を重ねられませんでした' \"$e\"; fi", &.{ kit.ptr, out.ptr });
+            }
+        }.done);
+    }
+
+    const PV_FILE = @import("pv.zig").FILE;
+
+    fn pvFile(dir: []const u8, buf: []u8) ?[]const u8 {
+        const p = std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, PV_FILE }) catch return null;
+        std.fs.cwd().access(p, .{}) catch return null;
+        return p;
+    }
+
     fn addDance(app: *App) void {
         @import("portal.zig").openFile(app, "ダンスを追加(VMD)", "モーション(VMD)", &.{ "*.vmd", "*.VMD" }, "Downloads", struct {
             fn done(a: *App, path: []const u8) void {
@@ -585,6 +613,8 @@ pub const Launcher = struct {
                 var vb: [1024]u8 = undefined;
                 var ab: [1024]u8 = undefined;
                 if (sc >= 0) if (character.danceFiles(d, &vb, &ab)) |df| if (df.audio == null) self.results.append(.{ .kind = .dance_song, .idx = @intCast(i), .score = sc }) catch {};
+                // ダンスの名前か「PV」で絞り込んだときだけ(全部に出すと一覧が倍になる)
+                if (filt.len > 0 and (sc >= 0 or anim.fuzzy(filt, "PV") >= 0)) self.results.append(.{ .kind = .dance_pv, .idx = @intCast(i), .score = @max(sc - 1, 0) }) catch {};
             }
         } else if (isClipQuery(q)) {
             const sp = std.mem.indexOfScalar(u8, q, ' ');
@@ -864,6 +894,11 @@ pub const Launcher = struct {
                 self.redraw(); // 一覧は開いたまま、行の表示だけ変える
                 return;
             },
+            .dance_pv => {
+                self.close();
+                togglePv(self.app, self.dances.items[r.idx]);
+                return;
+            },
             .dance_song => {
                 self.close();
                 addSong(self.app, self.dances.items[r.idx]);
@@ -1029,6 +1064,17 @@ pub const Launcher = struct {
                 _ = cv.text(ix + 19, iy + 27, 20, if (on) txt else sub, if (on) "\u{F0567}" else "\u{F0568}", .{ .alignment = .center });
                 _ = cv.text(ix + 54, ry + 26, 16, txt, if (on) "カメラの動き: オン" else "カメラの動き: オフ", .{ .bold = true });
                 _ = cv.text(ix + 54, ry + 46, 12.5, sub, if (on) "カメラの VMD があれば、視点と背景をそれに合わせる" else "カメラの VMD があっても、いつもの視点のまま踊る", .{ .max_w = w - 100 });
+            },
+            .dance_pv => {
+                const d = self.dances.items[res.idx];
+                var pb: [1024]u8 = undefined;
+                const on = pvFile(d, &pb) != null;
+                cv.rect(ix, iy, 38, 38, 11, acc.alpha(if (on) 0.25 else 0.1));
+                _ = cv.text(ix + 19, iy + 27, 20, if (on) txt else sub, "\u{F0567}", .{ .alignment = .center });
+                var nb: [300]u8 = undefined;
+                const nm = std.fmt.bufPrint(&nb, "{s} {s}", .{ std.fs.path.basename(d), if (on) "の PV を外す" else "に PV キットを重ねる" }) catch "PV キット";
+                _ = cv.text(ix + 54, ry + 26, 16, txt, nm, .{ .bold = true, .max_w = w - 100 });
+                _ = cv.text(ix + 54, ry + 46, 12.5, sub, if (on) "歌詞と飾りの動画を消す(キットはそのまま)" else "AviUtl の .aup を選ぶと、歌詞と飾りを踊りに重ねる", .{ .max_w = w - 100 });
             },
             .dance_song => {
                 cv.rect(ix, iy, 38, 38, 11, acc.alpha(0.18));

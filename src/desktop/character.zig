@@ -15,6 +15,7 @@ const App = appmod.App;
 const Output = appmod.Output;
 const lib = @import("ame_lib");
 const stage = @import("stage.zig");
+const pv = @import("pv.zig");
 const sys = @import("../platform/sys.zig");
 const sjis = @import("../platform/sjis.zig");
 const ach = @import("ame-character");
@@ -1491,6 +1492,8 @@ const Motion = struct {
     /// ダンスのカメラ(無ければ空)と、それを合わせたモデルの身長(cm)
     cam: []const vmdcam.Key = &.{},
     cam_cm: f32 = MIKU_CM,
+    /// PV キットの重ねる動画(pv.zig。無ければ空)
+    pv: []const u8 = "",
 };
 
 /// ダンス: フォルダの中のモーション(VMD。カメラだけのものは除いて、いちばん大きいもの)と曲(wav・flac・ogg・mp3 など)を
@@ -1511,6 +1514,10 @@ pub fn dance(app: *App, dir: []const u8) ?[]const u8 {
         mt.cam_cm = vmdcam.heightOf(std.fs.path.basename(cp)) orelse MIKU_CM;
         log.info("ダンスのカメラ: {s}(キー {d}・背丈 {d:.0}cm / {d:.0}cm)", .{ std.fs.path.basename(cp), mt.cam.len, bodyCm(), mt.cam_cm });
     }
+    var ob: [1024]u8 = undefined;
+    if (std.fmt.bufPrint(&ob, "{s}/{s}", .{ dir, pv.FILE })) |p| {
+        if (std.fs.cwd().access(p, .{})) |_| mt.pv = mt.arena.allocator().dupe(u8, p) catch "" else |_| {}
+    } else |_| {}
     log.info("ダンス: {s}(曲: {s})", .{ std.fs.path.basename(dir), if (files.audio) |a| std.fs.path.basename(a) else "なし" });
     sync(app);
     return null;
@@ -1571,6 +1578,13 @@ pub fn danceFiles(dir: []const u8, vbuf: []u8, abuf: []u8) ?DanceFiles {
     }
     if (vlen == 0) return null;
     return .{ .vmd = vbuf[0..vlen], .audio = if (alen > 0) abuf[0..alen] else null };
+}
+
+/// いまのダンスに重ねる動画と、踊り始めてからの秒(真ん中へ歩いている間は null)
+pub fn pvNow() ?struct { path: []const u8, sec: ?f64 } {
+    const mt = st_main.motion orelse return null;
+    if (mt.loop or mt.pv.len == 0) return null;
+    return .{ .path = mt.pv, .sec = if (mt.start_ms == 0) null else @as(f64, @floatFromInt(loop.nowMs() -| mt.start_ms)) / 1000 };
 }
 
 pub fn dancing() bool {
@@ -2954,9 +2968,10 @@ pub fn draw(app: *App, out: *Output, pw: c_int, ph: c_int, ptr: ?[2]f32, cv: ?*g
         const Hs = @as(f32, @floatFromInt(ph)) / sc;
         const bw: f32 = 168;
         const bh: f32 = 40;
-        const bx = if (cam.full) (W - bw) / 2 else std.math.clamp(st.hit[0] + st.hit[2] / 2 - bw / 2, 8, W - bw - 8);
+        const corner = pvNow() != null; // PV の歌詞は下の真ん中に出るので、右下の隅へ
+        const bx = if (corner) W - bw - app.cfg.frame_thickness - 16 else if (cam.full) (W - bw) / 2 else std.math.clamp(st.hit[0] + st.hit[2] / 2 - bw / 2, 8, W - bw - 8);
         const low = Hs - bh - app.cfg.frame_thickness - 8; // 画面の枠に隠れない所
-        const by = if (cam.full) low else std.math.clamp(st.hit[1] + st.hit[3] + 14, 8, low);
+        const by = if (cam.full or corner) low else std.math.clamp(st.hit[1] + st.hit[3] + 14, 8, low);
         st.stop_btn = .{ bx, by, bw, bh };
         canvas.rect(bx, by, bw, bh, bh / 2, anim.Color.hex(0x10131c).alpha(0.82));
         canvas.rectBorder(bx, by, bw, bh, bh / 2, .{ .a = 0 }, theme.accent(app).alpha(0.7), 1.5);
@@ -4245,7 +4260,7 @@ var fx_key: ?*const anyopaque = null;
 
 fn fxOn(app: *App) [2]bool {
     const lite = fx_cost > FX_HEAVY_MS;
-    return .{ app.cfg.char_companion and !lite and st == &st_main, app.cfg.char_ripple and !lite }; // 伴侶は本人にだけ
+    return .{ app.cfg.char_companion and !lite and st == &st_main and !dancing(), app.cfg.char_ripple and !lite }; // 伴侶は本人にだけ。踊っている間は視点の邪魔になるので出さない
 }
 
 fn dist3(a: [3]f32, b: [3]f32) f32 {

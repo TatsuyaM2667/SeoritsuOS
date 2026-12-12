@@ -52,6 +52,7 @@ fn renderNode() c_int {
 }
 const UPDATE_FRAME: u64 = 1;
 const FORMAT_INT64 = 4;
+const FORMAT_DOUBLE = 5;
 const EVENT_NONE = 0;
 const EVENT_VIDEO_RECONFIG = 17;
 const EVENT_END_FILE = 7;
@@ -197,6 +198,9 @@ pub const Player = struct {
     frame_ready: bool = false,
     /// 再生できなかった(形式やデコーダの問題)
     failed: bool = false,
+    /// follow: 最後に位置を見た時刻と、動画の長さ(秒)
+    followed_ms: u64 = 0,
+    length: f64 = 0,
     max_w: c_int,
     max_h: c_int,
 
@@ -467,6 +471,26 @@ pub const Player = struct {
         const a = api.?;
         const cmd = [_]?[*:0]const u8{ "set", "pause", if (paused) "yes" else "no", null };
         _ = a.command(self.mpv, &cmd);
+    }
+
+    /// 再生の位置を sec(秒)に合わせる。普段は mpv の時計に任せ、0.5 秒ごとに見て、ずれていたら移る。
+    /// 動画がその時刻に絵を持っていれば true(libmpv のときだけ使える)
+    pub fn follow(self: *Player, sec: f64) bool {
+        const a = api orelse return false;
+        const now = loop.nowMs();
+        if (now -| self.followed_ms >= 500) {
+            var pos: f64 = 0;
+            if (a.get_property(self.mpv, "time-pos", FORMAT_DOUBLE, &pos) < 0 or a.get_property(self.mpv, "duration", FORMAT_DOUBLE, &self.length) < 0) return false;
+            self.followed_ms = now;
+            if (@abs(pos - sec) > 0.08 and sec < self.length) {
+                var b: [32]u8 = undefined;
+                const s = std.fmt.bufPrintZ(&b, "{d:.3}", .{sec}) catch return false;
+                const cmd = [_]?[*:0]const u8{ "seek", s.ptr, "absolute+exact", null };
+                _ = a.command(self.mpv, &cmd);
+                log.debug("位置を合わせます: {d:.3} → {d:.3}", .{ pos, sec });
+            }
+        }
+        return sec < self.length;
     }
 };
 
