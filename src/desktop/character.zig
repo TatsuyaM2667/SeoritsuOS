@@ -19,6 +19,7 @@ const sys = @import("../platform/sys.zig");
 const sjis = @import("../platform/sjis.zig");
 const ach = @import("ame-character");
 const pmx = ach.pmx;
+const vmdcam = lib.vmdcam;
 const vrm = @import("vrm.zig");
 const scene = @import("scene.zig");
 const dir3 = ach.rot.dir3;
@@ -1482,9 +1483,12 @@ const Motion = struct {
     audio: ?[:0]const u8 = null,
     /// 踊り始めた時刻(実時間)。ダンスはこれで進める(描かない間も曲は進むので、コマを数えるとずれる)
     start_ms: u64 = 0,
+    /// ダンスのカメラ(無ければ空)と、それを合わせたモデルの身長(cm)
+    cam: []const vmdcam.Key = &.{},
+    cam_cm: f32 = MIKU_CM,
 };
 
-/// ダンス: フォルダの中のモーション(VMD。camera の付くものは除いて、いちばん大きいもの)と曲(wav・flac・ogg・mp3 など)を
+/// ダンス: フォルダの中のモーション(VMD。カメラだけのものは除いて、いちばん大きいもの)と曲(wav・flac・ogg・mp3 など)を
 /// いっしょに流す(繰り返さない。曲が無ければモーションだけ)。読めなかったらエラーの文
 pub fn dance(app: *App, dir: []const u8) ?[]const u8 {
     var vb: [1024]u8 = undefined;
@@ -1495,6 +1499,13 @@ pub fn dance(app: *App, dir: []const u8) ?[]const u8 {
     mt.loop = false;
     mt.wait = true; // 真ん中へ歩いてから(behave)
     if (files.audio) |au| mt.audio = mt.arena.allocator().dupeZ(u8, au) catch null;
+    var cb: [1024]u8 = undefined;
+    if (cameraVmd(dir, &cb)) |cp| {
+        const a = mt.arena.allocator();
+        if (std.fs.cwd().readFileAlloc(a, cp, 64 << 20)) |data| mt.cam = vmdcam.parse(a, data) catch &.{} else |_| {}
+        mt.cam_cm = vmdcam.heightOf(std.fs.path.basename(cp)) orelse MIKU_CM;
+        log.info("ダンスのカメラ: {s}(キー {d}・背丈 {d:.0}cm / {d:.0}cm)", .{ std.fs.path.basename(cp), mt.cam.len, bodyCm(), mt.cam_cm });
+    }
     log.info("ダンス: {s}(曲: {s})", .{ std.fs.path.basename(dir), if (files.audio) |a| std.fs.path.basename(a) else "なし" });
     sync(app);
     return null;
@@ -1539,9 +1550,9 @@ pub fn danceFiles(dir: []const u8, vbuf: []u8, abuf: []u8) ?DanceFiles {
     while (it.next() catch null) |e| {
         if (e.kind != .file and e.kind != .sym_link) continue;
         const n = e.name;
-        const lower_cam = std.ascii.indexOfIgnoreCase(n, "camera") != null or std.ascii.indexOfIgnoreCase(n, "カメラ") != null;
         if (std.mem.eql(u8, n, partner)) continue; // 2 人で踊るときの相手のモーション
-        if (std.ascii.endsWithIgnoreCase(n, ".vmd") and !lower_cam) {
+        if (std.ascii.endsWithIgnoreCase(n, ".vmd")) {
+            if (!hasBones(d, n)) continue;
             const size = (d.statFile(n) catch continue).size;
             if (size <= best) continue;
             best = size;
@@ -1951,7 +1962,7 @@ fn centerOff(i: usize, t: f32) [3]f32 {
         // 画面の外へ出ないように、横は真ん中から画面の端まで・前後は控えめに
         const p = mt.pos[i];
         const Hm = st.hi[1] - st.lo[1];
-        return if (mt.loop) p else .{ std.math.clamp(p[0], -st.dance_room, st.dance_room), p[1], std.math.clamp(p[2], -Hm * 0.25, Hm * 0.25) };
+        return if (mt.loop or mt.cam.len > 0) p else .{ std.math.clamp(p[0], -st.dance_room, st.dance_room), p[1], std.math.clamp(p[2], -Hm * 0.25, Hm * 0.25) }; // カメラが追うなら元の動きのまま
     };
     const own = procOff(i, t);
     if (gaitUses(i)) |g| {
@@ -2423,7 +2434,9 @@ fn tick() f32 {
     return dt;
 }
 
-const Cam = struct { vp: Mat, eye: [3]f32, hw: f32, side: f32 };
+const REST_FOV: f32 = 28;
+/// lift: 足元を置く高さに合わせて上下にずらした量。full: カメラのモーション(体が画面のどこに写るか決まらないので、全面に描く)
+const Cam = struct { vp: Mat, eye: [3]f32, hw: f32, side: f32, lift: f32 = 0, full: bool = false };
 
 /// カメラ: scale 1 で全身が高さの 9 割。足はいつも下の方。side: 横の位置(-1 … 1)
 /// foot: 足元を置く高さ(NDC。-1 が画面の下端)
@@ -2435,7 +2448,7 @@ fn camera(pw: c_int, ph: c_int, scale: f32, side: f32, foot_y: f32) Cam {
 fn cameraFar(pw: c_int, ph: c_int, scale: f32, side: f32, foot_y: f32, far_k: f32) Cam {
     const H = @max(st.hi[1] - st.lo[1], 0.1);
     const cy = st.lo[1] + H * 0.5;
-    const fov: f32 = std.math.degreesToRadians(28);
+    const fov: f32 = std.math.degreesToRadians(REST_FOV);
     const dist = H * 0.55 / @tan(fov / 2) / @max(scale, 0.1);
     const eye = [3]f32{ 0, cy, st.lo[2] - dist };
     const aspect = @as(f32, @floatFromInt(pw)) / @as(f32, @floatFromInt(@max(ph, 1)));
@@ -2444,7 +2457,137 @@ fn cameraFar(pw: c_int, ph: c_int, scale: f32, side: f32, foot_y: f32, far_k: f3
     const persp = perspective(fov, aspect, dist * 0.1, dist * far_k);
     const foot = xform(mul(persp, view), .{ 0, st.lo[1], 0 });
     const lift = foot_y - foot[1] / foot[3];
-    return .{ .vp = mul(mul(translate(side, lift, 0), persp), view), .eye = eye, .hw = dist * @tan(fov / 2) * aspect, .side = side };
+    return .{ .vp = mul(mul(translate(side, lift, 0), persp), view), .eye = eye, .hw = dist * @tan(fov / 2) * aspect, .side = side, .lift = lift };
+}
+
+// ---------------------------------------------------------------------------
+// ダンスのカメラ: カメラの VMD があれば、踊っている間は視点をそれに任せる(無ければいつものカメラ)。
+// 壁紙(wallpaper.zig)が背景を描く前に cameraView を呼び、背景も 3D のステージも同じカメラで描く
+// ---------------------------------------------------------------------------
+
+/// カメラのモーションの多くが合わせているモデル(初音ミク)の身長と、その頭の骨の高さ(MMD の単位)
+const MIKU_CM: f32 = 158;
+const MIKU_HEAD: f32 = 17;
+/// いつものカメラとの行き来にかける秒数
+const CAM_EASE: f32 = 0.9;
+
+var shot: struct {
+    /// このコマはカメラのモーションで描く
+    on: bool = false,
+    cam: Cam = undefined,
+    /// 0 = いつものカメラ、1 = カメラのモーション
+    w: f32 = 0,
+    last_ms: u64 = 0,
+    /// 最後のコマの視点(踊り終えたら、ここからいつものカメラへ戻る)
+    pose: vmdcam.Pose = .{},
+} = .{};
+
+/// いまのモデルのおよその身長(頭の骨の高さから)
+fn bodyCm() f32 {
+    const l = st.loaded orelse return MIKU_CM;
+    const y = if (st.bn.head) |h| l.model.bone_list[h].pos[1] else (st.hi[1] - st.lo[1]) * 0.85;
+    return std.math.clamp(y / MIKU_HEAD, 0.3, 3) * MIKU_CM;
+}
+
+/// フォルダの中のカメラの VMD。身長別にいくつかあれば、いまのモデルに近いもの
+pub fn cameraVmd(dir: []const u8, buf: []u8) ?[]const u8 {
+    var d = std.fs.openDirAbsolute(dir, .{ .iterate = true }) catch return null;
+    defer d.close();
+    var best: f32 = 1e9;
+    var len: usize = 0;
+    var it = d.iterate();
+    while (it.next() catch null) |e| {
+        if (e.kind != .file and e.kind != .sym_link) continue;
+        if (!std.ascii.endsWithIgnoreCase(e.name, ".vmd")) continue;
+        const f = d.openFile(e.name, .{}) catch continue;
+        defer f.close();
+        var head: [58]u8 = undefined;
+        if ((f.readAll(&head) catch continue) < head.len) continue;
+        var n: [4]u8 = undefined;
+        if ((f.preadAll(&n, vmdcam.countPos(&head) orelse continue) catch continue) < 4 or std.mem.readInt(u32, &n, .little) == 0) continue;
+        const diff = @abs((vmdcam.heightOf(e.name) orelse MIKU_CM) - bodyCm());
+        if (diff >= best) continue;
+        len = (std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, e.name }) catch continue).len;
+        best = diff;
+    }
+    return if (len > 0) buf[0..len] else null;
+}
+
+/// 骨のキーがある VMD か(カメラ・表情だけのものは踊りに使わない。camera.vmd という名前の踊りもあるので中身で見る)
+fn hasBones(d: std.fs.Dir, name: []const u8) bool {
+    const f = d.openFile(name, .{}) catch return false;
+    defer f.close();
+    var head: [54]u8 = undefined;
+    if ((f.readAll(&head) catch return false) < head.len) return false;
+    return std.mem.readInt(u32, head[50..54], .little) > 0;
+}
+
+/// カメラのモーションを使う(これから使う・まだ戻りきっていない)か。壁紙はこの間だけステージを GPU に載せる
+pub fn cameraWanted() bool {
+    return shot.w > 0 or (if (st.motion) |mt| mt.cam.len > 0 else false);
+}
+
+/// このコマのカメラを決める。カメラのモーションが無い・戻りきったなら null(いつもの壁紙とカメラ)
+pub fn cameraView(app: *App, out: *Output, pw: c_int, ph: c_int) ?gfx.View {
+    shot.on = false;
+    const now = loop.nowMs();
+    const dt: f32 = if (shot.last_ms == 0) 0 else @min(@as(f32, @floatFromInt(now - shot.last_ms)) / 1000, 0.1);
+    shot.last_ms = now;
+    if (!st.ready) {
+        shot.w = 0;
+        return null;
+    }
+    const side = screenSide(app);
+    const rest = camera(pw, ph, camScale(app), side, footY(app, out, ph));
+    const live = if (st.motion) |mt| !mt.wait and mt.cam.len > 0 else false;
+    shot.w = std.math.clamp(shot.w + (if (live) dt else -dt) / CAM_EASE, 0, 1);
+    if (live) {
+        const mt = &st.motion.?;
+        const p = vmdcam.sample(mt.cam, @as(f32, @floatFromInt(now -| mt.start_ms)) * 0.03);
+        // モーションは原点で踊るモデル用なので、踊っている所へ移し、背丈に合わせて伸び縮みさせる
+        const k = bodyCm() / mt.cam_cm;
+        const x = if (st_partner.model_ovr_len > 0) -side * rest.hw else st.walk_x;
+        shot.pose = .{
+            .target = .{ x + p.target[0] * k, st.walk_y + p.target[1] * k, st.walk_z + p.target[2] * k },
+            .rot = p.rot,
+            .dist = p.dist * k,
+            .fov = p.fov,
+        };
+    }
+    if (shot.w <= 0) return null;
+
+    const e = shot.w * shot.w * (3 - 2 * shot.w);
+    const at = [3]f32{ 0, rest.eye[1], st.lo[2] };
+    var tgt: [3]f32 = undefined;
+    var ang: [3]f32 = undefined;
+    for (0..3) |i| {
+        tgt[i] = at[i] + (shot.pose.target[i] - at[i]) * e;
+        const r = shot.pose.rot[i];
+        ang[i] = -std.math.atan2(@sin(r), @cos(r)) * e; // 何回転もしていたら、近い方から戻る
+    }
+    const rest_dist = at[2] - rest.eye[2];
+    const dist = rest_dist + (shot.pose.dist - rest_dist) * e;
+    const fov = std.math.degreesToRadians(REST_FOV + (shot.pose.fov - REST_FOV) * e);
+    const r = rot(ang[0], ang[1], ang[2]);
+    const fwd = [3]f32{ r[8], r[9], r[10] };
+    var eye = add3(tgt, fwd, -dist);
+    // ステージの地面にもぐらない(低い所から見上げる視点は、平らな床の MMD では床の下から写すことがある)
+    if (on_stage) eye[1] = @max(eye[1], scene.groundY(eye[0], eye[2]) + 1);
+    const seen = mul(scale3(-1, 1, 1), lookAt(eye, add3(eye, fwd, 1), .{ r[4], r[5], r[6] }));
+    const aspect = @as(f32, @floatFromInt(pw)) / @as(f32, @floatFromInt(@max(ph, 1)));
+    const persp = perspective(fov, aspect, 0.5, rest_dist * STAGE_FAR);
+    const vp = mul(mul(translate(side * (1 - e), rest.lift * (1 - e), 0), persp), seen);
+    shot.cam = .{ .vp = vp, .eye = eye, .hw = rest.hw, .side = side, .lift = rest.lift, .full = true };
+    shot.on = true;
+    return .{
+        .vp = vp,
+        .rot = .{ r[0], r[1], r[2], r[4], r[5], r[6], r[8], r[9], r[10] },
+        // 平面の壁紙は、ふだんのカメラの 8 倍の遠さにある景色とみなす(寄る・回り込むと少し動いて見える)
+        .off = .{ (eye[0] - rest.eye[0]) / (rest_dist * 8), (eye[1] - rest.eye[1]) / (rest_dist * 8), (eye[2] - rest.eye[2]) / (rest_dist * 8) },
+        .tan = @tan(fov / 2),
+        .rest_tan = @tan(std.math.degreesToRadians(REST_FOV) / 2),
+        .mix = e,
+    };
 }
 
 /// 覗き込むしぐさの間、カメラを胸元へ寄せる(上半身が大きく写るように。胸が画面の少し下に来るまで)
@@ -2533,6 +2676,10 @@ fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, mode
     const mx = (x1 - x0) * 0.15;
     x0 = std.math.clamp(x0 - mx, -1, 1);
     x1 = std.math.clamp(x1 + mx, -1, 1);
+    if (cam.full) {
+        x0 = -1;
+        x1 = 1;
+    }
     y0 = -1;
     y1 = 1;
     if (x1 - x0 < 0.01 or y1 - y0 < 0.01) return;
@@ -2685,8 +2832,8 @@ pub fn draw(app: *App, out: *Output, pw: c_int, ph: c_int, ptr: ?[2]f32, cv: ?*g
     const dt = tick();
     const side = screenSide(app);
     var cam = camera(pw, ph, camScale(app), side, footY(app, out, ph));
-    if (!on_stage) peekZoom(&cam); // ステージの上では寄らない(背景は寄らないので合わなくなる)
-    // 歩ける範囲は画面の端から少し内側まで(画面の x = x / hw + side)
+    // 歩ける範囲は、いつものカメラの画面の端から少し内側まで(画面の x = x / hw + side)
+    if (shot.on) cam = shot.cam else if (!on_stage) peekZoom(&cam); // ステージの上では寄らない(背景は寄らないので合わなくなる)
     const xmin = (-0.75 - side) * cam.hw;
     const xmax = (0.75 - side) * cam.hw;
     const model = mul(translate(st.walk_x, st.walk_y, st.walk_z), rot(0, st.facing, 0));
@@ -2695,8 +2842,12 @@ pub fn draw(app: *App, out: *Output, pw: c_int, ph: c_int, ptr: ?[2]f32, cv: ?*g
     behave(dt, st.time, st.hi[1] - st.lo[1], xmin, xmax, look, app.cfg.char_walk, null);
     st.walk_y = if (on_stage) scene.groundY(st.walk_x, st.walk_z) else 0; // 地面の起伏に足を合わせる
     occl_now = on_stage;
+    // 2 人は別々に重ねるので、視点が回り込むときは遠い方から
+    const partner_first = cam.full and dist3(cam.eye, .{ st_partner.walk_x, st_partner.walk_y, st_partner.walk_z }) > dist3(cam.eye, .{ st.walk_x, st.walk_y, st.walk_z });
+    const height = st.hi[1] - st.lo[1];
+    if (partner_first) drawPartner(app, out, pw, ph, cam, xmin, xmax, height);
     render(app, out, pw, ph, cam, mul(translate(st.walk_x, st.walk_y, st.walk_z), rot(0, st.facing, 0)), 1);
-    drawPartner(app, out, pw, ph, cam, xmin, xmax, st.hi[1] - st.lo[1]);
+    if (!partner_first) drawPartner(app, out, pw, ph, cam, xmin, xmax, height);
     occl_now = false;
     // クリック・ホバーの当たり判定: 体の外枠を画面に写した矩形(論理座標)
     {
@@ -2710,7 +2861,7 @@ pub fn draw(app: *App, out: *Output, pw: c_int, ph: c_int, ptr: ?[2]f32, cv: ?*g
         }
         // 横は体の芯の辺りだけ(腕を広げた外枠では広すぎる)
         const wd = (r[2] - r[0]) * 0.5;
-        st.hit = .{ r[0] + wd * 0.5, r[1], wd, r[3] - r[1] };
+        st.hit = if (cam.full) .{ 0, 0, 0, 0 } else .{ r[0] + wd * 0.5, r[1], wd, r[3] - r[1] }; // 視点が動く間は体を押せない
         st.hit_out = out;
     }
     // 横の窓(擬似的なファイルマネージャー・エディタ): 体の横、画面の真ん中の側に。右手の指先から光の線を引く
@@ -2739,15 +2890,16 @@ pub fn draw(app: *App, out: *Output, pw: c_int, ph: c_int, ptr: ?[2]f32, cv: ?*g
         const Hs = @as(f32, @floatFromInt(ph)) / sc;
         const bw: f32 = 168;
         const bh: f32 = 40;
-        const bx = std.math.clamp(st.hit[0] + st.hit[2] / 2 - bw / 2, 8, W - bw - 8);
-        const by = std.math.clamp(st.hit[1] + st.hit[3] + 14, 8, Hs - bh - 8);
+        const bx = if (cam.full) (W - bw) / 2 else std.math.clamp(st.hit[0] + st.hit[2] / 2 - bw / 2, 8, W - bw - 8);
+        const low = Hs - bh - app.cfg.frame_thickness - 8; // 画面の枠に隠れない所
+        const by = if (cam.full) low else std.math.clamp(st.hit[1] + st.hit[3] + 14, 8, low);
         st.stop_btn = .{ bx, by, bw, bh };
         canvas.rect(bx, by, bw, bh, bh / 2, anim.Color.hex(0x10131c).alpha(0.82));
         canvas.rectBorder(bx, by, bw, bh, bh / 2, .{ .a = 0 }, theme.accent(app).alpha(0.7), 1.5);
         _ = canvas.text(bx + bw / 2, by + 26, 15, theme.text(app), "\u{F04DB}  踊るのをやめる", .{ .alignment = .center, .bold = true });
     };
     // キャラクターを選ぶ画面のサムネイル: 正面を向いて静かに立っているときに 1 回だけ
-    if (!st.thumb_done and st.time > 3 and st.stride < 0.01 and st.gest == .none and @abs(st.facing) < 0.5 and st.work < 0.01 and st.piano < 0.01) captureThumb(out);
+    if (!st.thumb_done and !cam.full and st.motion == null and st.time > 3 and st.stride < 0.01 and st.gest == .none and @abs(st.facing) < 0.5 and st.work < 0.01 and st.piano < 0.01) captureThumb(out);
     return true;
 }
 
@@ -4030,6 +4182,10 @@ var fx_key: ?*const anyopaque = null;
 fn fxOn(app: *App) [2]bool {
     const lite = fx_cost > FX_HEAVY_MS;
     return .{ app.cfg.char_companion and !lite and st == &st_main, app.cfg.char_ripple and !lite }; // 伴侶は本人にだけ
+}
+
+fn dist3(a: [3]f32, b: [3]f32) f32 {
+    return @sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
 }
 
 fn add3(a: [3]f32, b: [3]f32, k: f32) [3]f32 {
