@@ -20,6 +20,7 @@ const sjis = @import("../platform/sjis.zig");
 const ach = @import("ame-character");
 const pmx = ach.pmx;
 const vmdcam = lib.vmdcam;
+const vmdik = lib.vmdik;
 const vrm = @import("vrm.zig");
 const scene = @import("scene.zig");
 const dir3 = ach.rot.dir3;
@@ -1483,6 +1484,10 @@ const Motion = struct {
     audio: ?[:0]const u8 = null,
     /// 踊り始めた時刻(実時間)。ダンスはこれで進める(描かない間も曲は進むので、コマを数えるとずれる)
     start_ms: u64 = 0,
+    /// IK のオン・オフの切り替え(フレームの順。骨はモデルの番号)。空ならいつもオン
+    ik: []const IkKey = &.{},
+    /// いま rot・pos に入っているフレーム
+    frame: f32 = 0,
     /// ダンスのカメラ(無ければ空)と、それを合わせたモデルの身長(cm)
     cam: []const vmdcam.Key = &.{},
     cam_cm: f32 = MIKU_CM,
@@ -1680,6 +1685,19 @@ fn buildMotion(m: *const pmx.Model, p: []const u8, err: *[]const u8) ?Motion {
         };
     }
     if (hit == 0) return fail(&arena, err, "このモデルの骨に合うキーがありません(別のモデル用の VMD かもしれません)");
+    var iks = std.ArrayListUnmanaged(IkKey){};
+    for (vmdik.parse(a, data) catch return fail(&arena, err, "メモリが足りません")) |k| {
+        const name = decodeSjis(a, k.name) catch continue;
+        const bi = m.findBone(name) orelse continue;
+        iks.append(a, .{ .frame = k.frame, .bone = bi, .on = k.on }) catch return fail(&arena, err, "メモリが足りません");
+    }
+    // 指定が無くても、足の骨にだけキーがあって IK の骨に無いなら、骨の回転で動かすモーション(つま先ＩＫ は足ＩＫ の子)
+    if (iks.items.len == 0) for (m.bone_list, 0..) |b, i| {
+        const ik = b.ik orelse continue;
+        if (ik.links.len < 2 or track[i] >= 0 or ik.links[0].bone < 0 or ik.links[0].bone >= nb or track[@intCast(ik.links[0].bone)] < 0) continue;
+        for (m.bone_list, 0..) |cb, j| if (j == i or (cb.ik != null and cb.parent == @as(i32, @intCast(i))))
+            iks.append(a, .{ .frame = 0, .bone = j, .on = false }) catch return fail(&arena, err, "メモリが足りません");
+    };
     const rots = a.alloc(Mat, nb) catch return fail(&arena, err, "メモリが足りません");
     const poss = a.alloc([3]f32, nb) catch return fail(&arena, err, "メモリが足りません");
     log.info("モーション: {s}(骨 {d}/{d}・{d} フレーム)", .{ std.fs.path.basename(p), hit, mo.bones.len, mo.last });
@@ -1689,6 +1707,7 @@ fn buildMotion(m: *const pmx.Model, p: []const u8, err: *[]const u8) ?Motion {
         .track = track,
         .rot = rots,
         .pos = poss,
+        .ik = iks.items,
         .blink = mo.morph("まばたき"),
         .smile = mo.morph("笑い") orelse mo.morph("にこり"),
         .t0 = 0,
@@ -1756,6 +1775,7 @@ fn sampleMotion(m: *const pmx.Model, t: f32) void {
 
 /// フレーム f の骨の回転と位置(位置は sc 倍: 歩きのモーションを脚の長さに合わせる)
 fn sampleKeys(mt: *Motion, f: f32, sc: f32) void {
+    mt.frame = f;
     for (mt.track, mt.rot, mt.pos) |tk, *r, *p| {
         if (tk < 0) {
             r.* = ident();
@@ -1776,12 +1796,25 @@ fn sampleGait(m: *const pmx.Model, t: f32) void {
     solveIk(g, m, t);
 }
 
+const IkKey = struct { frame: u32, bone: usize, on: bool };
+
+/// このフレームで、この骨の IK を解くか(足を骨の回転で動かすモーションはオフにしてある)
+fn ikOn(mt: *const Motion, bone: usize) bool {
+    var on = true;
+    for (mt.ik) |k| {
+        if (@as(f32, @floatFromInt(k.frame)) > mt.frame) break;
+        if (k.bone == bone) on = k.on;
+    }
+    return on;
+}
+
 /// IK(足ＩＫ → つま先ＩＫ の順。骨の番号の順)。歩きのモーションは、使う骨(use)の IK だけ
 fn solveIk(mt: *Motion, m: *const pmx.Model, t: f32) void {
     const nb = m.bone_list.len;
     for (m.bone_list, 0..) |b, i| {
         const ik = b.ik orelse continue;
         if (mt.use.len > 0 and !mt.use[i]) continue;
+        if (!ikOn(mt, i)) continue;
         const n = ik.links.len;
         if (n == 0 or n > 8 or ik.target < 0 or ik.target >= nb) continue;
         // 鎖がつながっているもの(先端の親が links[0]、links[k] の親が links[k+1])だけ
