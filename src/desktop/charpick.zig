@@ -40,6 +40,10 @@ pub const CharPick = struct {
     hover: ?usize = null,
     /// 2 人で踊るダンスの相手を選んでいる間: そのダンスのフォルダ
     partner_dir: ?[]u8 = null,
+    /// 選んでいるカードの「削除しますか」の状態(link: 元のフォルダへのリンクだけで、元は消えない)
+    confirm: enum { none, files, link } = .none,
+    /// 選んでいるカードのごみ箱のボタン
+    trash: [4]f32 = .{ 0, 0, 0, 0 },
     items: std.ArrayListUnmanaged(Item) = .{},
     open_s: Spring = Spring.init(0, 0.5, 0.82),
     scroll: Spring = Spring.init(0, 0.42, 0.86),
@@ -188,6 +192,7 @@ pub const CharPick = struct {
     pub fn close(self: *CharPick) void {
         if (self.partner_dir) |d| ca.free(d);
         self.partner_dir = null;
+        self.confirm = .none;
         if (!self.is_open) return;
         self.is_open = false;
         self.open_s.set(0);
@@ -223,8 +228,43 @@ pub const CharPick = struct {
 
     fn select(self: *CharPick, i: usize) void {
         self.sel = i;
+        self.confirm = .none;
         self.scroll.set(@floatFromInt(i));
         if (self.surf) |s| s.schedule();
+    }
+
+    /// 消せるカードを選んでいるか(踊る相手を選ぶ画面では消さない)
+    fn removable(self: *CharPick) bool {
+        return self.partner_dir == null and self.sel >= 1 and self.sel <= self.items.items.len;
+    }
+
+    /// 1 段目: 「削除しますか」と聞く。消すのは Enter か「削除する」(D の押しっぱなし・ダブルクリックでは消えないように別の操作にする)
+    fn askRemove(self: *CharPick) void {
+        if (!self.removable()) return;
+        var db: [512]u8 = undefined;
+        var pb: [1024]u8 = undefined;
+        var lb: [std.fs.max_path_bytes]u8 = undefined;
+        const base = charsDir(&db) orelse return;
+        const p = std.fmt.bufPrint(&pb, "{s}/{s}", .{ base, self.items.items[self.sel - 1].name }) catch return;
+        self.confirm = if (std.fs.cwd().readLink(p, &lb)) |_| .link else |_| .files;
+    }
+
+    /// 2 段目: ame-character remove で消し、一覧からも外す(今のキャラクターなら先に引っ込める)
+    fn removeSelected(self: *CharPick) void {
+        self.confirm = .none;
+        if (!self.removable()) return;
+        var nb: [512]u8 = undefined;
+        const name = std.fmt.bufPrintZ(&nb, "{s}", .{self.items.items[self.sel - 1].name}) catch return;
+        var it = self.items.orderedRemove(self.sel - 1);
+        if (std.mem.eql(u8, it.model, character.currentModel())) _ = character.choose(self.app, null);
+        sys.spawnDetachedArgs("msg=$(ame-character remove \"$1\" 2>&1) || ame-ctl notify \"キャラクターを削除できませんでした: $msg\"", &.{name.ptr});
+        var tb: [512]u8 = undefined;
+        if (character.thumbPath(it.model, &tb)) |p| std.fs.cwd().deleteFile(p) catch {};
+        if (it.tex != 0) c.glDeleteTextures(1, &it.tex);
+        ca.free(it.name);
+        ca.free(it.model);
+        self.hover = null;
+        self.select(@min(self.sel, self.items.items.len));
     }
 
     fn apply(self: *CharPick) void {
@@ -272,7 +312,17 @@ pub const CharPick = struct {
         const self: *CharPick = @ptrCast(@alignCast(ctx));
         if (!self.is_open) return;
         const n = self.count();
+        if (self.confirm != .none) {
+            switch (ev.sym) {
+                c.XKB_KEY_Return, c.XKB_KEY_KP_Enter => self.removeSelected(),
+                c.XKB_KEY_d, c.XKB_KEY_D, c.XKB_KEY_Delete => {},
+                else => self.confirm = .none,
+            }
+            s.schedule();
+            return;
+        }
         switch (ev.sym) {
+            c.XKB_KEY_d, c.XKB_KEY_D, c.XKB_KEY_Delete => self.askRemove(),
             c.XKB_KEY_Escape, c.XKB_KEY_q => self.close(),
             c.XKB_KEY_Return, c.XKB_KEY_KP_Enter, c.XKB_KEY_space => self.apply(),
             c.XKB_KEY_Right, c.XKB_KEY_l, c.XKB_KEY_Tab, c.XKB_KEY_Down => if (self.sel + 1 < n) self.select(self.sel + 1),
@@ -310,6 +360,16 @@ pub const CharPick = struct {
         }
         switch (ev.kind) {
             .press => {
+                if (self.confirm != .none) {
+                    if (on_chip and hit == self.sel) self.removeSelected() else self.confirm = .none;
+                    s.schedule();
+                    return;
+                }
+                if (inRect(self.trash, ev.x, ev.y)) {
+                    self.askRemove();
+                    s.schedule();
+                    return;
+                }
                 if (hit) |i| {
                     if (on_chip) self.cyclePersona(i) else if (i == self.sel) self.apply() else self.select(i);
                 } else self.close();
@@ -363,6 +423,7 @@ pub const CharPick = struct {
         const focus = self.scroll.x * (cw + gap);
         _ = cv.text(W / 2, cy - 54, 30, txt, if (self.partner_dir != null) "一緒に踊る相手" else "キャラクター", .{ .bold = true, .alignment = .center });
 
+        self.trash = .{ 0, 0, 0, 0 };
         for (0..n) |i| {
             const g = self.grow[i].x;
             const sc = 1 + 0.1 * g;
@@ -414,14 +475,20 @@ pub const CharPick = struct {
                 // 性格の札
                 var lb: [64]u8 = undefined;
                 const pl = character.persona_label[@intFromEnum(character.personaFor(it.model))];
-                const label = std.fmt.bufPrint(&lb, "性格: {s}  \u{F0453}", .{pl}) catch pl;
+                const asking = self.confirm != .none and i == self.sel;
+                const label = if (asking) "\u{F0A7A}  削除する" else std.fmt.bufPrint(&lb, "性格: {s}  \u{F0453}", .{pl}) catch pl;
                 const cwid: f32 = 150;
                 const chx = cx - cwid / 2;
                 const chy = name_y + 16;
                 self.chip[i] = .{ chx, chy, cwid, 28 };
                 const hv_chip = self.hover == i and g > 0.5;
-                cv.rect(chx, chy, cwid, 28, 14, if (hv_chip) acc.alpha(0.4) else acc.alpha(0.16));
-                _ = cv.text(cx, chy + 19, 13, txt, label, .{ .alignment = .center });
+                cv.rect(chx, chy, cwid, 28, 14, if (asking) theme.danger(app) else if (hv_chip) acc.alpha(0.4) else acc.alpha(0.16));
+                _ = cv.text(cx, chy + 19, 13, if (asking) Color.hex(0xffffff) else txt, label, .{ .alignment = .center, .bold = asking });
+                if (i == self.sel and self.removable()) {
+                    self.trash = .{ x + w - 46, y + 10, 36, 36 };
+                    cv.rect(x + w - 46, y + 10, 36, 36, 18, Color.hex(0x000000).alpha(0.35));
+                    _ = cv.text(x + w - 28, y + 34, 17, if (asking) theme.danger(app) else sub, "\u{F0A7A}", .{ .alignment = .center });
+                }
             } else {
                 // 「出さない」・「追加」
                 const icon = if (i == 0) "\u{F0209}" else "\u{F0415}";
@@ -432,7 +499,14 @@ pub const CharPick = struct {
             if (using) _ = cv.text(cx, y + 30, 12, acc, "\u{F012C} 使用中", .{ .alignment = .center, .bold = true });
         }
 
-        _ = cv.text(W / 2, H - 40, 13, sub, "← → / ホイールで選択   Enter・クリックで決める   P・札のクリックで性格(動き方)を変える   A で追加   Esc で閉じる", .{ .alignment = .center });
+        _ = cv.text(W / 2, H - 40, 13, if (self.confirm != .none) theme.danger(app) else sub, switch (self.confirm) {
+            .none => if (self.partner_dir != null)
+                "← → / ホイールで選択   Enter・クリックで決める   P・札のクリックで性格(動き方)を変える   A で追加   Esc で閉じる"
+            else
+                "← → / ホイールで選択   Enter・クリックで決める   P・札のクリックで性格(動き方)を変える   A で追加   D で削除   Esc で閉じる",
+            .files => "このキャラクターのファイルを削除します(元に戻せません)。   Enter・「削除する」で削除   ほかのキーでやめる",
+            .link => "一覧から外します(元のフォルダは残ります)。   Enter・「削除する」で外す   ほかのキーでやめる",
+        }, .{ .alignment = .center });
         cv.restore();
 
         if (self.is_open) s.setInputRect(0, 0, @intFromFloat(W), @intFromFloat(H));
