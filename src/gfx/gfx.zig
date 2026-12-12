@@ -571,6 +571,42 @@ const blit_fs =
 // GPU コンテキスト
 // ---------------------------------------------------------------------------
 
+/// カメラが動く間の平面の壁紙: 絵を遠くの景色とみなし、画素ごとの視線の向きで絵の場所を決める。
+/// 端から先は鏡写しにつなぐ(下は水面に映ったように見えるので、少し暗くして床に見せる)
+const pano_fs =
+    \\#version 300 es
+    \\precision highp float;
+    \\out vec4 o;
+    \\uniform sampler2D u_tex;
+    \\uniform vec2 u_size;
+    \\uniform mat3 u_rot;   // 列: 画面の右・上・奥の向き
+    \\uniform vec3 u_off;   // 視点の移動(遠くの景色までの距離に対する割合)
+    \\uniform vec2 u_tan;   // 画面の端の傾き(横・縦)
+    \\uniform vec2 u_span;  // 絵の幅・高さにあたる角度
+    \\uniform float u_mix;  // 0 = ふだんの壁紙のまま
+    \\void main() {
+    \\  vec2 p = gl_FragCoord.xy / u_size * 2.0 - 1.0;
+    \\  vec3 d = normalize(u_rot * vec3(p * u_tan, 1.0)) + u_off;
+    \\  vec2 a = vec2(atan(d.x, d.z), atan(d.y, length(d.xz)));
+    \\  vec2 uv = mix(p * 0.5 + 0.5, a / u_span + 0.5, u_mix);
+    \\  vec2 m = 1.0 - abs(1.0 - mod(uv, 2.0));
+    \\  // 視線が真後ろを横切る所は角度が跳ぶので、ミップマップは使わず、いつも元の細かさで読む
+    \\  o = vec4(textureLod(u_tex, m, 0.0).rgb * (1.0 - 0.45 * smoothstep(0.0, 0.5, -uv.y)), 1.0);
+    \\}
+;
+
+/// カメラの向きと画角(character.zig のカメラのモーション)
+pub const View = struct {
+    vp: [16]f32,
+    /// 画面の右・上・奥の向き(列)
+    rot: [9]f32,
+    off: [3]f32,
+    /// 縦の画角の半分の tan と、ふだんのカメラのもの
+    tan: f32,
+    rest_tan: f32,
+    mix: f32,
+};
+
 pub const Gpu = struct {
     dpy: c.EGLDisplay,
     cfg: c.EGLConfig,
@@ -582,6 +618,8 @@ pub const Gpu = struct {
     down: c.GLuint = 0,
     up: c.GLuint = 0,
     blit: c.GLuint = 0,
+    /// 最初に使うときに作る
+    pano: c.GLuint = 0,
     frame: c.GLuint = 0,
     vao: c.GLuint = 0,
     quad_vbo: c.GLuint = 0,
@@ -865,6 +903,31 @@ pub const Backdrop = struct {
         c.glUseProgram(gpu.blit);
         c.glActiveTexture(c.GL_TEXTURE0);
         c.glBindTexture(c.GL_TEXTURE_2D, self.scene.tex);
+        c.glDrawArrays(c.GL_TRIANGLES, 0, 3);
+    }
+
+    /// 壁紙シーンを、遠くの景色としてカメラの向きに合わせて描く
+    pub fn panoTo(self: *Backdrop, gpu: *Gpu, w: c_int, h: c_int, v: View) void {
+        if (gpu.pano == 0) gpu.pano = program(fs_vs, pano_fs) catch return self.blitTo(gpu, w, h);
+        c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
+        c.glViewport(0, 0, w, h);
+        c.glDisable(c.GL_BLEND);
+        c.glBindVertexArray(gpu.empty_vao);
+        const p = gpu.pano;
+        c.glUseProgram(p);
+        c.glActiveTexture(c.GL_TEXTURE0);
+        c.glBindTexture(c.GL_TEXTURE_2D, self.scene.tex);
+        const fw: f32 = @floatFromInt(w);
+        const fh: f32 = @floatFromInt(h);
+        const aspect = fw / @max(fh, 1);
+        c.glUniform1i(c.glGetUniformLocation(p, "u_tex"), 0);
+        c.glUniform2f(c.glGetUniformLocation(p, "u_size"), fw, fh);
+        c.glUniformMatrix3fv(c.glGetUniformLocation(p, "u_rot"), 1, c.GL_FALSE, &v.rot);
+        c.glUniform3f(c.glGetUniformLocation(p, "u_off"), v.off[0], v.off[1], v.off[2]);
+        c.glUniform2f(c.glGetUniformLocation(p, "u_tan"), v.tan * aspect, v.tan);
+        // 絵は、ふだんのカメラに写る範囲の 1.3 倍の広さの景色(少し大きく写るので、向きを変えても端が出にくい)
+        c.glUniform2f(c.glGetUniformLocation(p, "u_span"), 2.6 * std.math.atan(v.rest_tan * aspect), 2.6 * std.math.atan(v.rest_tan));
+        c.glUniform1f(c.glGetUniformLocation(p, "u_mix"), v.mix);
         c.glDrawArrays(c.GL_TRIANGLES, 0, 3);
     }
 };

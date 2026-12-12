@@ -64,6 +64,8 @@ pub const Wallpaper = struct {
     img_path_len: usize = 0,
     /// 壁紙が MMD のステージ(scene.zig)のとき: 描いたときのカメラと大きさ(変わったら描き直す)
     stage_key: ?u64 = null,
+    /// カメラのモーションのために、ステージを GPU に載せているか(scene.openLive)
+    stage_live: bool = false,
     fx_origin: [2]f32 = .{ 0.5, 0.5 },
     /// タイル・全画面の窓で覆われている(WM が決める)。覆われている間は動画・オーロラを止める(GPU を窓に回す)
     covered: bool = false,
@@ -394,6 +396,11 @@ pub const Wallpaper = struct {
         self.img_path_len = @min(path_in.len, self.img_path.len);
         @memcpy(self.img_path[0..self.img_path_len], path_in[0..self.img_path_len]);
         self.stage_key = null;
+        if (self.stage_live) {
+            self.app.gpu.makeCurrent(self.surf.egl_surf);
+            scene.closeLive();
+            self.stage_live = false;
+        }
         if (character.stage_depth != 0 or scene.hasMotion()) {
             self.app.gpu.makeCurrent(self.surf.egl_surf);
             scene.release();
@@ -539,12 +546,36 @@ pub const Wallpaper = struct {
             .cb = Color.hex(cfg.aurora_b),
             .cc = Color.hex(cfg.aurora_c),
         }, cfg.blur);
-        if (to_screen) self.out.backdrop.blitTo(&app.gpu, @intCast(s.width * @as(u32, @intCast(s.scale))), @intCast(s.height * @as(u32, @intCast(s.scale))));
-        if (to_screen and self.stageMoving()) scene.drawMotion(self.scene_time, @intCast(s.width * @as(u32, @intCast(s.scale))), @intCast(s.height * @as(u32, @intCast(s.scale))), character.stage_depth);
+        const fw: c_int = @intCast(s.width * @as(u32, @intCast(s.scale)));
+        const fh: c_int = @intCast(s.height * @as(u32, @intCast(s.scale)));
+        // カメラのモーション(ダンス): 背景もキャラクターと同じカメラで描く。ステージは 3D のまま、ほかの壁紙は遠くの景色として
+        const view = if (char_on) character.cameraView(app, self.out, fw, fh) else null;
+        const want_live = to_screen and char_on and self.stage_key != null and character.cameraWanted();
+        if (to_screen and want_live != self.stage_live) {
+            if (want_live) {
+                var pb: [1024]u8 = undefined;
+                const ip = self.img_path[0..self.img_path_len];
+                const home = std.mem.startsWith(u8, ip, "~/");
+                scene.openLive(std.fmt.bufPrint(&pb, "{s}{s}", .{ if (home) std.posix.getenv("HOME") orelse "" else "", if (home) ip[1..] else ip }) catch ip);
+            } else scene.closeLive();
+            self.stage_live = want_live;
+        }
+        const still_depth = character.stage_depth;
+        defer character.stage_depth = still_depth;
+        if (view) |v| {
+            character.stage_depth = 0;
+            if (if (self.stage_live) scene.drawLive(v.vp, fw, fh) else null) |d| {
+                character.stage_depth = d;
+                scene.drawMotion(self.scene_time, fw, fh, d, v.vp);
+            } else self.out.backdrop.panoTo(&app.gpu, fw, fh, v);
+        } else if (to_screen) {
+            self.out.backdrop.blitTo(&app.gpu, fw, fh);
+            if (self.stageMoving()) scene.drawMotion(self.scene_time, fw, fh, still_depth, null);
+        }
         // キャラクターのワークスペース: 壁紙の上にキャラクターを描く(窓はその上に並ぶ)
         if (char_on) {
             const ptr = if (app.wm) |w| w.pointerOn(self.out) else null;
-            _ = character.draw(app, self.out, @intCast(s.width * @as(u32, @intCast(s.scale))), @intCast(s.height * @as(u32, @intCast(s.scale))), ptr, cv);
+            _ = character.draw(app, self.out, fw, fh, ptr, cv);
         } else if (to_screen) character.release(self.out);
 
         if (!transitioning and (self.prev_img.tex != 0 or self.prev_player != null)) self.dropPrev();

@@ -261,7 +261,8 @@ fn setMat(prog: c.GLuint, mt: Mat, model: [16]f32) void {
 }
 
 /// 動く部分を、いまの描き先(壁紙のサーフェス)に重ねる。depth: 止まっている部分の深度(山などの後ろに隠すため)
-pub fn drawMotion(t: f32, w: c_int, h: c_int, depth: c.GLuint) void {
+/// vp: カメラが動く間のカメラ(null なら絵を描いたときのカメラ)
+pub fn drawMotion(t: f32, w: c_int, h: c_int, depth: c.GLuint, vp: ?[16]f32) void {
     if (live.mats.len == 0) return;
     const p = live.prog;
     c.glUseProgram(p);
@@ -271,7 +272,8 @@ pub fn drawMotion(t: f32, w: c_int, h: c_int, depth: c.GLuint) void {
     c.glDisable(c.GL_CULL_FACE);
     c.glEnable(c.GL_BLEND);
     c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
-    c.glUniformMatrix4fv(c.glGetUniformLocation(p, "u_vp"), 1, c.GL_FALSE, &live.vp);
+    const cam = vp orelse live.vp;
+    c.glUniformMatrix4fv(c.glGetUniformLocation(p, "u_vp"), 1, c.GL_FALSE, &cam);
     c.glUniform1i(c.glGetUniformLocation(p, "u_tex"), 0);
     c.glUniform1i(c.glGetUniformLocation(p, "u_depth"), 1);
     c.glUniform1i(c.glGetUniformLocation(p, "u_black"), 0);
@@ -378,37 +380,46 @@ fn addBloom(a: std.mem.Allocator, out: [*]u8, glow: []const u8, w: usize, h: usi
     };
 }
 
-/// ステージを w×h に描いて、上から下の順の RGBA を返す(malloc。stbi_image_free で手放す)。GL は呼ぶ側で current にしておく
-/// depth: 同じカメラの深度のテクスチャ(キャラクターを木などの後ろに隠すため。手放すのは呼ぶ側。作れなければ 0)。
-/// 動く部分(雲・パーティクル)は絵にも深度にも入れず、drawMotion で毎コマ重ねる
-pub fn render(path_in: []const u8, w: c_int, h: c_int, vp: [16]f32, depth: *c.GLuint) ?[*]u8 {
-    depth.* = 0;
-    release();
-    var pb: [1024]u8 = undefined;
-    const path = findPmx(path_in, &pb) orelse return null;
-    const a = std.heap.c_allocator;
-    const data = std.fs.cwd().readFileAlloc(a, path, 512 << 20) catch |e| {
-        log.warn("{s} を読めません: {s}", .{ path, @errorName(e) });
-        return null;
-    };
-    defer a.free(data);
-    var m = pmx.parse(a, data) catch |e| {
-        log.warn("{s} を読めません: {s}", .{ path, @errorName(e) });
-        return null;
-    };
-    defer m.deinit();
-    buildGround(&m);
-    const dir = std.fs.path.dirname(path) orelse ".";
+/// GPU に載せたステージ(絵にするときは描いたら手放し、カメラが動く間は載せたままにする)
+const Stage = struct {
+    m: pmx.Model,
+    mats: []Mat,
+    /// 動く材質(雲・パーティクル)。drawMotion で毎コマ重ねるので、ここでは描かない
+    moving: []bool,
+    n_moving: usize = 0,
+    texs: []c.GLuint,
+    prog: c.GLuint = 0,
+    vao: c.GLuint = 0,
+    bufs: [2]c.GLuint = .{ 0, 0 },
 
-    // 材質: 光る強さと、動くか(材質の最初の頂点の骨の名前で決める)
-    const mats = a.alloc(Mat, m.materials.len) catch return null;
-    defer a.free(mats);
-    const moving = a.alloc(bool, m.materials.len) catch return null;
-    defer a.free(moving);
-    var n_moving: usize = 0;
-    {
+    const a = std.heap.c_allocator;
+
+    /// max: テクスチャの大きさの上限
+    fn load(path_in: []const u8, max: c_int) ?Stage {
+        var pb: [1024]u8 = undefined;
+        const path = findPmx(path_in, &pb) orelse return null;
+        const data = std.fs.cwd().readFileAlloc(a, path, 512 << 20) catch |e| {
+            log.warn("{s} を読めません: {s}", .{ path, @errorName(e) });
+            return null;
+        };
+        defer a.free(data);
+        var s: Stage = .{ .m = pmx.parse(a, data) catch |e| {
+            log.warn("{s} を読めません: {s}", .{ path, @errorName(e) });
+            return null;
+        }, .mats = &.{}, .moving = &.{}, .texs = &.{} };
+        return if (s.upload(std.fs.path.dirname(path) orelse ".", max)) s else {
+            s.free(false);
+            return null;
+        };
+    }
+
+    fn upload(s: *Stage, dir: []const u8, max: c_int) bool {
+        const m = &s.m;
+        s.mats = a.alloc(Mat, m.materials.len) catch return false;
+        s.moving = a.alloc(bool, m.materials.len) catch return false;
+        // 材質: 光る強さと、動くか(材質の最初の頂点の骨の名前で決める)
         var first: u32 = 0;
-        for (m.materials, mats, moving) |mt, *d, *mv| {
+        for (m.materials, s.mats, s.moving) |mt, *d, *mv| {
             d.* = .{ .first = first, .count = mt.index_count, .tex = 0, .dif = mt.diffuse, .amb = mt.ambient, .emit = if (mt.spec_power >= 100) 1 + (mt.spec_power - 100) * 0.1 else 0 };
             mv.* = false;
             if (mt.index_count > 0 and first < m.indices.len) {
@@ -417,7 +428,7 @@ pub fn render(path_in: []const u8, w: c_int, h: c_int, vp: [16]f32, depth: *c.GL
                 if (bi < m.bone_list.len and isMovingBone(m.bone_list[bi].name)) {
                     const b = m.bone_list[bi];
                     mv.* = true;
-                    n_moving += 1;
+                    s.n_moving += 1;
                     // 雲はゆっくり(26 分で 1 周)、パーティクルは逆向きに少し速く、ゆっくり瞬く
                     const part = isParticle(b.name);
                     d.spin = if (part) -0.006 else 0.004;
@@ -427,35 +438,180 @@ pub fn render(path_in: []const u8, w: c_int, h: c_int, vp: [16]f32, depth: *c.GL
             }
             first += mt.index_count;
         }
+        const verts = interleave(a, m) orelse return false;
+        defer a.free(verts);
+        s.prog = gfx.program(vs_src, fs_src) catch return false;
+        c.glGenVertexArrays(1, &s.vao);
+        c.glGenBuffers(2, &s.bufs);
+        c.glBindVertexArray(s.vao);
+        c.glBindBuffer(c.GL_ARRAY_BUFFER, s.bufs[0]);
+        c.glBufferData(c.GL_ARRAY_BUFFER, @intCast(verts.len * 4), verts.ptr, c.GL_STATIC_DRAW);
+        c.glBindBuffer(c.GL_ELEMENT_ARRAY_BUFFER, s.bufs[1]);
+        c.glBufferData(c.GL_ELEMENT_ARRAY_BUFFER, @intCast(m.indices.len * 4), m.indices.ptr, c.GL_STATIC_DRAW);
+        bindAttribs();
+        s.texs = a.alloc(c.GLuint, m.textures.len) catch return false;
+        @memset(s.texs, 0);
+        // 動く部分のテクスチャは小さめに(keepMoving で残すので)
+        for (m.textures, s.texs, 0..) |rel, *t, ti| t.* = loadTex(dir, rel, if (s.movingTex(ti)) @min(max, 2048) else max);
+        for (m.materials, s.mats) |mt, *d| d.tex = if (mt.texture >= 0 and @as(usize, @intCast(mt.texture)) < s.texs.len) s.texs[@intCast(mt.texture)] else 0;
+        return true;
     }
 
-    const verts = interleave(a, &m) orelse return null;
-    defer a.free(verts);
-    const prog = gfx.program(vs_src, fs_src) catch return null;
-    defer if (n_moving == 0) c.glDeleteProgram(prog);
-    var vao: c.GLuint = 0;
-    var bufs: [2]c.GLuint = .{ 0, 0 };
-    c.glGenVertexArrays(1, &vao);
-    defer c.glDeleteVertexArrays(1, &vao);
-    c.glGenBuffers(2, &bufs);
-    defer c.glDeleteBuffers(2, &bufs);
-    c.glBindVertexArray(vao);
-    c.glBindBuffer(c.GL_ARRAY_BUFFER, bufs[0]);
-    c.glBufferData(c.GL_ARRAY_BUFFER, @intCast(verts.len * 4), verts.ptr, c.GL_STATIC_DRAW);
-    c.glBindBuffer(c.GL_ELEMENT_ARRAY_BUFFER, bufs[1]);
-    c.glBufferData(c.GL_ELEMENT_ARRAY_BUFFER, @intCast(m.indices.len * 4), m.indices.ptr, c.GL_STATIC_DRAW);
-    bindAttribs();
-
-    // テクスチャ(止まっている部分のものは描いたら手放す。動く部分のものは小さめにして残す)
-    const texs = a.alloc(c.GLuint, m.textures.len) catch return null;
-    defer a.free(texs);
-    @memset(texs, 0);
-    for (m.textures, texs, 0..) |rel, *t, ti| {
-        var keep = false;
-        for (m.materials, moving) |mt, mv| keep = keep or (mv and mt.texture == @as(i32, @intCast(ti)));
-        t.* = loadTex(dir, rel, if (keep) 2048 else MAX_TEX);
+    fn movingTex(s: *const Stage, ti: usize) bool {
+        for (s.m.materials, s.moving) |mt, mv| if (mv and mt.texture == @as(i32, @intCast(ti))) return true;
+        return false;
     }
-    for (m.materials, mats) |mt, *d| d.tex = if (mt.texture >= 0 and @as(usize, @intCast(mt.texture)) < texs.len) texs[@intCast(mt.texture)] else 0;
+
+    /// keep: 動く部分のもの(シェーダーとテクスチャ)は keepMoving に渡したので残す
+    fn free(s: *Stage, keep: bool) void {
+        for (s.texs, 0..) |t, ti| if (t != 0 and !(keep and s.movingTex(ti))) c.glDeleteTextures(1, &t);
+        if (s.prog != 0 and !(keep and s.n_moving > 0)) c.glDeleteProgram(s.prog);
+        if (s.vao != 0) c.glDeleteVertexArrays(1, &s.vao);
+        if (s.bufs[0] != 0) c.glDeleteBuffers(2, &s.bufs);
+        a.free(s.mats);
+        a.free(s.moving);
+        a.free(s.texs);
+        s.m.deinit();
+        s.* = undefined;
+    }
+
+    /// 描く前の GL の状態(カメラ・深度・重ね方)
+    fn begin(s: *const Stage, w: c_int, h: c_int, vp: *const [16]f32) void {
+        c.glBindVertexArray(s.vao);
+        c.glViewport(0, 0, w, h);
+        c.glEnable(c.GL_DEPTH_TEST);
+        c.glDepthFunc(c.GL_LEQUAL);
+        c.glDepthMask(c.GL_TRUE);
+        c.glDisable(c.GL_CULL_FACE); // カメラが X を反転しているので面の向きは当てにせず、両面とも描く
+        c.glEnable(c.GL_BLEND);
+        c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
+        c.glUseProgram(s.prog);
+        c.glUniformMatrix4fv(c.glGetUniformLocation(s.prog, "u_vp"), 1, c.GL_FALSE, vp);
+        c.glUniform1i(c.glGetUniformLocation(s.prog, "u_tex"), 0);
+        c.glUniform1i(c.glGetUniformLocation(s.prog, "u_occl"), 0);
+        c.glActiveTexture(c.GL_TEXTURE0);
+    }
+
+    /// 止まっている部分を MMD と同じく材質の順に(black = 光る所だけの絵)
+    fn pass(s: *const Stage, black: bool) void {
+        c.glClearColor(0, 0, 0, 1);
+        c.glClearDepthf(1);
+        c.glClear(c.GL_COLOR_BUFFER_BIT | c.GL_DEPTH_BUFFER_BIT);
+        c.glUniform1i(c.glGetUniformLocation(s.prog, "u_black"), @intFromBool(black));
+        for (s.mats, s.moving) |mt, mv| {
+            if (mv or mt.dif[3] <= 0.001) continue;
+            setMat(s.prog, mt, ident);
+            c.glDrawElements(c.GL_TRIANGLES, @intCast(mt.count), c.GL_UNSIGNED_INT, @ptrFromInt(@as(usize, mt.first) * 4));
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// カメラが動く間(カメラの VMD の付いたダンス): ステージを GPU に載せたまま、毎コマ同じカメラで描く
+// ---------------------------------------------------------------------------
+
+var moving_cam: struct {
+    stage: ?Stage = null,
+    w: c_int = 0,
+    h: c_int = 0,
+    /// 0 = 4 倍の MSAA、1 = 解いた色と、キャラクターと比べる深度
+    fbo: [2]c.GLuint = .{ 0, 0 },
+    rbo: [3]c.GLuint = .{ 0, 0, 0 },
+    depth: c.GLuint = 0,
+} = .{};
+
+/// 踊り始める前(真ん中へ歩いている間)に読んでおく。読めなければ、壁紙は止まった絵のまま流す
+pub fn openLive(path: []const u8) void {
+    closeLive();
+    moving_cam.stage = Stage.load(path, 2048);
+    c.glBindVertexArray(0);
+}
+
+pub fn closeLive() void {
+    const l = &moving_cam;
+    if (l.stage) |*s| s.free(false);
+    freeLiveTarget();
+    l.* = .{};
+}
+
+fn freeLiveTarget() void {
+    const l = &moving_cam;
+    if (l.fbo[0] == 0) return;
+    c.glDeleteFramebuffers(2, &l.fbo);
+    c.glDeleteRenderbuffers(3, &l.rbo);
+    c.glDeleteTextures(1, &l.depth);
+    l.fbo = .{ 0, 0 };
+}
+
+/// ステージをこのカメラで、いまのサーフェスに描く。返すのは同じカメラの深度(描けなければ null)。
+/// shortcut: 光の滲み(addBloom)は CPU で重いので、カメラが動く間は付けない。要るなら GPU のぼかしへ
+pub fn drawLive(vp: [16]f32, w: c_int, h: c_int) ?c.GLuint {
+    const l = &moving_cam;
+    const s = &(l.stage orelse return null);
+    if (l.fbo[0] == 0 or l.w != w or l.h != h) {
+        freeLiveTarget();
+        l.w = w;
+        l.h = h;
+        c.glGenFramebuffers(2, &l.fbo);
+        c.glGenRenderbuffers(3, &l.rbo);
+        l.depth = depthTex(w, h);
+        c.glBindRenderbuffer(c.GL_RENDERBUFFER, l.rbo[0]);
+        c.glRenderbufferStorageMultisample(c.GL_RENDERBUFFER, 4, c.GL_RGBA8, w, h);
+        c.glBindRenderbuffer(c.GL_RENDERBUFFER, l.rbo[1]);
+        c.glRenderbufferStorageMultisample(c.GL_RENDERBUFFER, 4, c.GL_DEPTH_COMPONENT24, w, h);
+        c.glBindFramebuffer(c.GL_FRAMEBUFFER, l.fbo[0]);
+        c.glFramebufferRenderbuffer(c.GL_FRAMEBUFFER, c.GL_COLOR_ATTACHMENT0, c.GL_RENDERBUFFER, l.rbo[0]);
+        c.glFramebufferRenderbuffer(c.GL_FRAMEBUFFER, c.GL_DEPTH_ATTACHMENT, c.GL_RENDERBUFFER, l.rbo[1]);
+        c.glBindRenderbuffer(c.GL_RENDERBUFFER, l.rbo[2]);
+        c.glRenderbufferStorage(c.GL_RENDERBUFFER, c.GL_RGBA8, w, h);
+        c.glBindFramebuffer(c.GL_FRAMEBUFFER, l.fbo[1]);
+        c.glFramebufferRenderbuffer(c.GL_FRAMEBUFFER, c.GL_COLOR_ATTACHMENT0, c.GL_RENDERBUFFER, l.rbo[2]);
+        c.glFramebufferTexture2D(c.GL_FRAMEBUFFER, c.GL_DEPTH_ATTACHMENT, c.GL_TEXTURE_2D, l.depth, 0);
+        if (c.glCheckFramebufferStatus(c.GL_FRAMEBUFFER) != c.GL_FRAMEBUFFER_COMPLETE) {
+            c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
+            closeLive();
+            return null;
+        }
+    }
+    c.glBindFramebuffer(c.GL_FRAMEBUFFER, l.fbo[0]);
+    s.begin(w, h, &vp);
+    s.pass(false);
+    c.glDisable(c.GL_DEPTH_TEST);
+    c.glBindVertexArray(0);
+    c.glBindFramebuffer(c.GL_READ_FRAMEBUFFER, l.fbo[0]);
+    c.glBindFramebuffer(c.GL_DRAW_FRAMEBUFFER, l.fbo[1]);
+    c.glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, c.GL_COLOR_BUFFER_BIT | c.GL_DEPTH_BUFFER_BIT, c.GL_NEAREST);
+    c.glBindFramebuffer(c.GL_READ_FRAMEBUFFER, l.fbo[1]);
+    c.glBindFramebuffer(c.GL_DRAW_FRAMEBUFFER, 0);
+    c.glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, c.GL_COLOR_BUFFER_BIT, c.GL_NEAREST);
+    c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
+    return l.depth;
+}
+
+/// キャラクターの描画が読む深度のテクスチャ
+fn depthTex(w: c_int, h: c_int) c.GLuint {
+    var t: c.GLuint = 0;
+    c.glGenTextures(1, &t);
+    c.glBindTexture(c.GL_TEXTURE_2D, t);
+    c.glTexImage2D(c.GL_TEXTURE_2D, 0, c.GL_DEPTH_COMPONENT24, w, h, 0, c.GL_DEPTH_COMPONENT, c.GL_UNSIGNED_INT, null);
+    c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MIN_FILTER, c.GL_NEAREST);
+    c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MAG_FILTER, c.GL_NEAREST);
+    c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_S, c.GL_CLAMP_TO_EDGE);
+    c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
+    return t;
+}
+
+/// ステージを w×h に描いて、上から下の順の RGBA を返す(malloc。stbi_image_free で手放す)。GL は呼ぶ側で current にしておく
+/// depth: 同じカメラの深度のテクスチャ(キャラクターを木などの後ろに隠すため。手放すのは呼ぶ側。作れなければ 0)。
+/// 動く部分(雲・パーティクル)は絵にも深度にも入れず、drawMotion で毎コマ重ねる
+pub fn render(path_in: []const u8, w: c_int, h: c_int, vp: [16]f32, depth: *c.GLuint) ?[*]u8 {
+    depth.* = 0;
+    release();
+    const a = std.heap.c_allocator;
+    var s = Stage.load(path_in, MAX_TEX) orelse return null;
+    var kept = false;
+    defer s.free(kept);
+    buildGround(&s.m);
 
     // 描く先: 4 倍の MSAA に描いてから、普通のフレームバッファへ解いて読む
     var fbo: [2]c.GLuint = .{ 0, 0 };
@@ -480,39 +636,11 @@ pub fn render(path_in: []const u8, w: c_int, h: c_int, vp: [16]f32, depth: *c.GL
         c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
         c.glBindVertexArray(0);
         c.glDisable(c.GL_DEPTH_TEST);
-        for (texs, 0..) |t, ti| {
-            var keep = false;
-            for (m.materials, moving) |mt, mv| keep = keep or (mv and mt.texture == @as(i32, @intCast(ti)));
-            if (t != 0 and !keep) c.glDeleteTextures(1, &t);
-        }
     }
     if (c.glCheckFramebufferStatus(c.GL_FRAMEBUFFER) != c.GL_FRAMEBUFFER_COMPLETE) return null;
-    c.glViewport(0, 0, w, h);
-    c.glEnable(c.GL_DEPTH_TEST);
-    c.glDepthFunc(c.GL_LEQUAL);
-    c.glDepthMask(c.GL_TRUE);
-    c.glDisable(c.GL_CULL_FACE); // カメラが X を反転しているので面の向きは当てにせず、両面とも描く
-    c.glEnable(c.GL_BLEND);
-    c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
-    c.glUseProgram(prog);
-    c.glUniformMatrix4fv(c.glGetUniformLocation(prog, "u_vp"), 1, c.GL_FALSE, &vp);
-    c.glUniform1i(c.glGetUniformLocation(prog, "u_tex"), 0);
-    c.glUniform1i(c.glGetUniformLocation(prog, "u_occl"), 0);
-    c.glActiveTexture(c.GL_TEXTURE0);
+    s.begin(w, h, &vp);
     const n: usize = @intCast(w * h * 4);
-    // 止まっている部分を MMD と同じく材質の順に(black = 光る所だけの絵)
     const Pass = struct {
-        fn draw(pr: c.GLuint, ms: []const Mat, mvs: []const bool, black: bool) void {
-            c.glClearColor(0, 0, 0, 1);
-            c.glClearDepthf(1);
-            c.glClear(c.GL_COLOR_BUFFER_BIT | c.GL_DEPTH_BUFFER_BIT);
-            c.glUniform1i(c.glGetUniformLocation(pr, "u_black"), @intFromBool(black));
-            for (ms, mvs) |mt, mv| {
-                if (mv or mt.dif[3] <= 0.001) continue;
-                setMat(pr, mt, ident);
-                c.glDrawElements(c.GL_TRIANGLES, @intCast(mt.count), c.GL_UNSIGNED_INT, @ptrFromInt(@as(usize, mt.first) * 4));
-            }
-        }
         fn read(fb: [2]c.GLuint, ww: c_int, hh: c_int, dst: [*]u8) void {
             c.glBindFramebuffer(c.GL_READ_FRAMEBUFFER, fb[0]);
             c.glBindFramebuffer(c.GL_DRAW_FRAMEBUFFER, fb[1]);
@@ -523,29 +651,22 @@ pub fn render(path_in: []const u8, w: c_int, h: c_int, vp: [16]f32, depth: *c.GL
         }
     };
     const out: [*]u8 = @ptrCast(std.c.malloc(n) orelse return null);
-    Pass.draw(prog, mats, moving, false);
+    s.pass(false);
     Pass.read(fbo, w, h, out);
     // 光る所(止まっている部分の太陽など)の滲み
     var any_glow = false;
-    for (mats, moving) |mt, mv| any_glow = any_glow or (!mv and mt.emit > 0);
+    for (s.mats, s.moving) |mt, mv| any_glow = any_glow or (!mv and mt.emit > 0);
     if (any_glow) if (a.alloc(u8, n)) |glow| {
         defer a.free(glow);
-        Pass.draw(prog, mats, moving, true);
+        s.pass(true);
         Pass.read(fbo, w, h, glow.ptr);
         addBloom(a, out, glow, @intCast(w), @intCast(h));
     } else |_| {};
 
     // 深度だけをもう 1 回(MSAA の深度は読めないので、普通のテクスチャへ)。透明な所(葉の隙間など)は深度を書かない
     {
-        var dt: c.GLuint = 0;
+        const dt = depthTex(w, h);
         var df: c.GLuint = 0;
-        c.glGenTextures(1, &dt);
-        c.glBindTexture(c.GL_TEXTURE_2D, dt);
-        c.glTexImage2D(c.GL_TEXTURE_2D, 0, c.GL_DEPTH_COMPONENT24, w, h, 0, c.GL_DEPTH_COMPONENT, c.GL_UNSIGNED_INT, null);
-        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MIN_FILTER, c.GL_NEAREST);
-        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MAG_FILTER, c.GL_NEAREST);
-        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_S, c.GL_CLAMP_TO_EDGE);
-        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
         c.glGenFramebuffers(1, &df);
         defer c.glDeleteFramebuffers(1, &df);
         c.glBindFramebuffer(c.GL_FRAMEBUFFER, df);
@@ -554,12 +675,12 @@ pub fn render(path_in: []const u8, w: c_int, h: c_int, vp: [16]f32, depth: *c.GL
         c.glDrawBuffers(1, &none);
         if (c.glCheckFramebufferStatus(c.GL_FRAMEBUFFER) == c.GL_FRAMEBUFFER_COMPLETE) {
             c.glClear(c.GL_DEPTH_BUFFER_BIT);
-            c.glUniform1i(c.glGetUniformLocation(prog, "u_black"), 0);
-            for (mats, moving) |mt, mv| {
+            c.glUniform1i(c.glGetUniformLocation(s.prog, "u_black"), 0);
+            for (s.mats, s.moving) |mt, mv| {
                 if (mv or mt.dif[3] <= 0.001) continue;
                 var opaque_mt = mt;
                 opaque_mt.dif[3] = @max(mt.dif[3], 0.5) * 25; // 半透明でも、見えている所は隠す
-                setMat(prog, opaque_mt, ident);
+                setMat(s.prog, opaque_mt, ident);
                 c.glDrawElements(c.GL_TRIANGLES, @intCast(mt.count), c.GL_UNSIGNED_INT, @ptrFromInt(@as(usize, mt.first) * 4));
             }
             depth.* = dt;
@@ -583,13 +704,16 @@ pub fn render(path_in: []const u8, w: c_int, h: c_int, vp: [16]f32, depth: *c.GL
     for (0..@as(usize, @intCast(w * h))) |i| out[i * 4 + 3] = 255; // 壁紙は不透明
 
     // 動く部分: その頂点だけの小さな配列にして残す(毎コマ描く)
-    if (n_moving > 0) keepMoving(a, &m, mats, moving, verts, prog, vp);
+    if (s.n_moving > 0) kept = keepMoving(a, &s, vp);
     saveThumb(path_in, out[0..n], w, h);
-    log.info("ステージ: {s}(頂点 {d}・材質 {d}・動く材質 {d}・{d}×{d})", .{ std.fs.path.basename(path), m.pos.len, m.materials.len, n_moving, w, h });
+    log.info("ステージ: {s}(頂点 {d}・材質 {d}・動く材質 {d}・{d}×{d})", .{ std.fs.path.basename(path_in), s.m.pos.len, s.mats.len, s.n_moving, w, h });
     return out;
 }
 
-fn keepMoving(a: std.mem.Allocator, m: *const pmx.Model, mats: []const Mat, moving: []const bool, verts: []const f32, prog: c.GLuint, vp: [16]f32) void {
+fn keepMoving(a: std.mem.Allocator, s: *const Stage, vp: [16]f32) bool {
+    const m = &s.m;
+    const verts = interleave(a, m) orelse return false;
+    defer a.free(verts);
     var remap = std.AutoHashMap(u32, u32).init(a);
     defer remap.deinit();
     var vs = std.ArrayList(f32).init(a);
@@ -600,19 +724,19 @@ fn keepMoving(a: std.mem.Allocator, m: *const pmx.Model, mats: []const Mat, movi
     defer kept.deinit();
     var texs = std.ArrayList(c.GLuint).init(a);
     defer texs.deinit();
-    for (mats, moving) |mt, mv| {
+    for (s.mats, s.moving) |mt, mv| {
         if (!mv) continue;
         var d = mt;
         d.first = @intCast(ix.items.len);
         for (m.indices[mt.first .. mt.first + mt.count]) |v| {
-            const g = remap.getOrPut(v) catch return;
+            const g = remap.getOrPut(v) catch return false;
             if (!g.found_existing) {
                 g.value_ptr.* = @intCast(vs.items.len / 8);
-                vs.appendSlice(verts[@as(usize, v) * 8 ..][0..8]) catch return;
+                vs.appendSlice(verts[@as(usize, v) * 8 ..][0..8]) catch return false;
             }
-            ix.append(g.value_ptr.*) catch return;
+            ix.append(g.value_ptr.*) catch return false;
         }
-        kept.append(d) catch return;
+        kept.append(d) catch return false;
         if (mt.tex != 0 and std.mem.indexOfScalar(c.GLuint, texs.items, mt.tex) == null) texs.append(mt.tex) catch {};
     }
     c.glGenVertexArrays(1, &live.vao);
@@ -624,8 +748,9 @@ fn keepMoving(a: std.mem.Allocator, m: *const pmx.Model, mats: []const Mat, movi
     c.glBufferData(c.GL_ELEMENT_ARRAY_BUFFER, @intCast(ix.items.len * 4), ix.items.ptr, c.GL_STATIC_DRAW);
     bindAttribs();
     c.glBindVertexArray(0);
-    live.prog = prog;
+    live.prog = s.prog;
     live.vp = vp;
     live.mats = std.heap.c_allocator.dupe(Mat, kept.items) catch &.{};
     live.texs = std.heap.c_allocator.dupe(c.GLuint, texs.items) catch &.{};
+    return true;
 }

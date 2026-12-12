@@ -486,13 +486,24 @@ pub const Launcher = struct {
                 var pb: [1024]u8 = undefined;
                 var nb: [256]u8 = undefined;
                 var qb: [1024]u8 = undefined;
+                var cb: [1025]u8 = undefined;
                 const p = std.fmt.bufPrintZ(&pb, "{s}", .{df.vmd}) catch return;
                 const n = std.fmt.bufPrintZ(&nb, "{s}", .{std.fs.path.basename(dir)}) catch return;
                 const q = std.fmt.bufPrintZ(&qb, "{s}", .{path}) catch return;
+                const cam = cameraFor(dir, &cb);
                 // motions の中のものなら曲だけ写す
-                sys.spawnDetachedArgs("d=\"$HOME/.local/share/ame-shell/motions/$2\"; mkdir -p \"$d\" && { [ \"${1%/*}\" = \"$d\" ] || cp \"$1\" \"$d/\"; } && cp \"$3\" \"$d/\" && ame-ctl character motion \"$d\" >/dev/null || ame-ctl notify \"曲を付けられませんでした\"", &.{ p.ptr, n.ptr, q.ptr });
+                sys.spawnDetachedArgs("d=\"$HOME/.local/share/ame-shell/motions/$2\"; mkdir -p \"$d\" && { [ \"${1%/*}\" = \"$d\" ] || { cp \"$1\" \"$d/\" && { [ -z \"$4\" ] || cp \"$4\" \"$d/\"; }; }; } && cp \"$3\" \"$d/\" && ame-ctl character motion \"$d\" >/dev/null || ame-ctl notify \"曲を付けられませんでした\"", &.{ p.ptr, n.ptr, q.ptr, cam.ptr });
             }
         }.done);
+    }
+
+    /// ダンスのカメラの VMD(踊りといっしょに写す)。「曲名/踊り/motion.vmd」と「曲名/camera.vmd」のように分けて配られていることもあるので、無ければ 1 つ上も見る
+    fn cameraFor(dir: []const u8, buf: *[1025]u8) [:0]const u8 {
+        const up = std.fs.path.dirname(dir) orelse "/";
+        const p = character.cameraVmd(dir, buf[0..1024]) orelse
+            (if (std.mem.eql(u8, std.fs.path.basename(up), "Downloads")) null else character.cameraVmd(up, buf[0..1024])) orelse "";
+        buf[p.len] = 0;
+        return buf[0..p.len :0];
     }
 
     fn addDance(app: *App) void {
@@ -509,10 +520,12 @@ pub const Launcher = struct {
                 var pb: [1024]u8 = undefined;
                 var nb: [256]u8 = undefined;
                 var qb: [1024]u8 = undefined;
+                var cb: [1025]u8 = undefined;
                 const p = std.fmt.bufPrintZ(&pb, "{s}", .{path}) catch return;
                 const n = std.fmt.bufPrintZ(&nb, "{s}", .{name}) catch return;
                 const q = std.fmt.bufPrintZ(&qb, "{s}", .{audio}) catch return;
-                sys.spawnDetachedArgs("d=\"$HOME/.local/share/ame-shell/motions/$2\"; mkdir -p \"$d\" && cp \"$1\" \"$d/\" && { [ -z \"$3\" ] || cp \"$3\" \"$d/\"; } && ame-ctl character motion \"$d\" >/dev/null || ame-ctl notify \"ダンスを追加できませんでした\"", &.{ p.ptr, n.ptr, q.ptr });
+                const cam = cameraFor(dir, &cb);
+                sys.spawnDetachedArgs("d=\"$HOME/.local/share/ame-shell/motions/$2\"; mkdir -p \"$d\" && cp \"$1\" \"$d/\" && { [ -z \"$3\" ] || cp \"$3\" \"$d/\"; } && { [ -z \"$4\" ] || cp \"$4\" \"$d/\"; } && ame-ctl character motion \"$d\" >/dev/null || ame-ctl notify \"ダンスを追加できませんでした\"", &.{ p.ptr, n.ptr, q.ptr, cam.ptr });
             }
         }.done);
     }
