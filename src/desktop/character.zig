@@ -1959,10 +1959,13 @@ fn animGlobal(m: *const pmx.Model, i: usize, t: f32) Mat {
 fn centerOff(i: usize, t: f32) [3]f32 {
     if (motionLive()) if (st.motion) |*mt| {
         if (i >= mt.pos.len) return .{ 0, 0, 0 };
-        // 画面の外へ出ないように、横は真ん中から画面の端まで・前後は控えめに
         const p = mt.pos[i];
+        if (mt.loop) return p;
+        // 画面の外へ出ないように、横は真ん中から画面の端まで・前後は控えめに。カメラが追う間は元の動きのまま
         const Hm = st.hi[1] - st.lo[1];
-        return if (mt.loop or mt.cam.len > 0) p else .{ std.math.clamp(p[0], -st.dance_room, st.dance_room), p[1], std.math.clamp(p[2], -Hm * 0.25, Hm * 0.25) }; // カメラが追うなら元の動きのまま
+        const x = std.math.clamp(p[0], -st.dance_room, st.dance_room);
+        const z = std.math.clamp(p[2], -Hm * 0.25, Hm * 0.25);
+        return .{ x + (p[0] - x) * shot.w, p[1], z + (p[2] - z) * shot.w };
     };
     const own = procOff(i, t);
     if (gaitUses(i)) |g| {
@@ -2522,9 +2525,37 @@ fn hasBones(d: std.fs.Dir, name: []const u8) bool {
     return std.mem.readInt(u32, head[50..54], .little) > 0;
 }
 
+/// ダンスのカメラを使うか(状態ファイル dance-camera。まだ選んでいなければ使う)
+var camera_on: ?bool = null;
+
+pub fn cameraOn() bool {
+    if (camera_on == null) {
+        var pb: [512]u8 = undefined;
+        var b: [8]u8 = undefined;
+        const s = if (lib.paths.stateFile(&pb, "dance-camera")) |p| std.fs.cwd().readFile(p, &b) catch "" else "";
+        camera_on = !std.mem.eql(u8, std.mem.trim(u8, s, " \t\r\n"), "off");
+    }
+    return camera_on.?;
+}
+
+/// ダンスのカメラを使う・使わないを選んで覚える。踊っている途中なら、その場でなめらかに移る
+pub fn setCamera(on: bool) void {
+    camera_on = on;
+    var pb: [512]u8 = undefined;
+    const p = lib.paths.stateFile(&pb, "dance-camera") orelse return;
+    if (std.fs.path.dirname(p)) |d| std.fs.cwd().makePath(d) catch {};
+    std.fs.cwd().writeFile(.{ .sub_path = p, .data = if (on) "on\n" else "off\n" }) catch |e| log.warn("ダンスのカメラの設定を覚えられません: {s}", .{@errorName(e)});
+}
+
+/// いまのダンスをカメラのモーションで写すか
+fn cameraUsed() bool {
+    const mt = st.motion orelse return false;
+    return mt.cam.len > 0 and cameraOn();
+}
+
 /// カメラのモーションを使う(これから使う・まだ戻りきっていない)か。壁紙はこの間だけステージを GPU に載せる
 pub fn cameraWanted() bool {
-    return shot.w > 0 or (if (st.motion) |mt| mt.cam.len > 0 else false);
+    return shot.w > 0 or cameraUsed();
 }
 
 /// このコマのカメラを決める。カメラのモーションが無い・戻りきったなら null(いつもの壁紙とカメラ)
@@ -2539,7 +2570,7 @@ pub fn cameraView(app: *App, out: *Output, pw: c_int, ph: c_int) ?gfx.View {
     }
     const side = screenSide(app);
     const rest = camera(pw, ph, camScale(app), side, footY(app, out, ph));
-    const live = if (st.motion) |mt| !mt.wait and mt.cam.len > 0 else false;
+    const live = cameraUsed() and !st.motion.?.wait;
     shot.w = std.math.clamp(shot.w + (if (live) dt else -dt) / CAM_EASE, 0, 1);
     if (live) {
         const mt = &st.motion.?;
