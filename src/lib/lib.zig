@@ -15,6 +15,7 @@ pub const dwindle = @import("dwindle.zig");
 pub const stl = @import("stl.zig");
 pub const id3 = @import("id3.zig");
 pub const vmdcam = @import("vmdcam.zig");
+pub const vmdik = @import("vmdik.zig");
 
 test {
     _ = lrc;
@@ -32,4 +33,5 @@ test {
     _ = stl;
     _ = id3;
     _ = vmdcam;
+    _ = vmdik;
 }
