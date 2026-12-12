@@ -26,6 +26,7 @@
 | `ame-hamon [-b 本数]` | 今鳴っている音のスペクトラム(Odin。@DEFAULT_MONITOR@ を録って FFT。cava の代わり) | → 棒の高さ 0〜1000 を ';' でつないだ行(1 秒に約 60 行。無音の間は書かない) |
 | `ame-yatagarasu [curl と同じオプション] URL` | URL の中身を取ってくる(HTTP/1.1 は自前、暗号は OpenSSL。curl の代わり) | → 中身。終了コードも curl と同じ番号 |
 | `ame-rec -f 保存先 [--no-audio] [--cpu]` | 画面を動画に録る(ext-image-copy-capture で撮り、ffmpeg が変換。wf-recorder の代わり) | SIGINT で保存して終わる |
+| `ame-pvkit キットのフォルダか.aup 保存先.mp4` | AviUtl の PV キットを、踊りに重ねる 1 本の動画にまとめる(上の半分が色、下の半分が不透明度。変換は ffmpeg) | → 動画。終了コード 0 / 1 読めない・ffmpeg が無い |
 | `ame-iwato [-f]` | 画面をロックする(単体。ext-session-lock + PAM。swaylock の代わり) | 正しいパスワードで 0 |
 | `ame-copy [-t 種類]`(標準入力から)/ `ame-paste [-t 種類]`・`ame-paste -l` | クリップボード(ext-data-control。wl-copy・wl-paste の代わり) | 標準入力 → クリップボード → 標準出力 |
 | `ame-ctl …` | 動いている ame-shell を操作する(`ame-ctl help`) | 引数 → 結果の文字 |
@@ -71,7 +72,7 @@ src/
   platform/  OS ごとの違い(Linux / FreeBSD)・イベントループ
   lib/       画面にも OS にも依存しない部品(lrc・ai・mcp・agentfmt・appid・config・weather・aap・secretstore)
   cmd/       Zig の小さな道具(ame-lyrics・ame-ai・ame-agent・ame-config・ame-weather・ame-airpods・ame-handtrack・ame-keyring・
-             amaterasu・ame-tajikara・ame-yatagarasu・ame-rec・ame-iwato・ame-clip(ame-copy / ame-paste)。sysbus.zig は D-Bus の共通の包み)
+             amaterasu・ame-tajikara・ame-yatagarasu・ame-rec・ame-pvkit・ame-iwato・ame-clip(ame-copy / ame-paste)。sysbus.zig は D-Bus の共通の包み)
 anim/        Odin: ばね・あいまい検索・主色抽出・FFT・画像の縮小(C ABI。wasm32 にも同じものをビルド)
 odin/        Odin の小さな道具(ame-uzume・ame-hamon。zig build が odin build / odin test を呼ぶ)
 widgets/     WASM ウィジェット(Zig → wasm32)

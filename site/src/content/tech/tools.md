@@ -39,6 +39,7 @@ ame-shell の歌詞さがし・AI との会話・天気・鍵束・明るさ・�
 | `ame-hamon [-b 本数]` | 今鳴っている音のスペクトラム(Odin。cava の代わり) | → 棒の高さ 0〜1000 を ';' でつないだ行 |
 | `ame-yatagarasu [curl と同じ] URL` | URL の中身を取ってくる(curl の代わり) | → 中身。終了コードも curl と同じ |
 | `ame-rec -f 保存先` | 画面を動画に録る(wf-recorder の代わり) | SIGINT で保存して終わる |
+| `ame-pvkit キットのフォルダか.aup 保存先.mp4` | AviUtl の PV キットを、踊りに重ねる 1 本の動画にまとめる(上の半分が色、下の半分が不透明度。変換は ffmpeg) | → 動画。終了コード 0 / 1 読めない・ffmpeg が無い |
 | `ame-iwato [-f]` | 画面をロックする(swaylock の代わり) | 正しいパスワードで 0 |
 | `ame-copy` / `ame-paste [-l]` | クリップボードに入れる・出す(wl-copy・wl-paste の代わり) | 標準入力 → クリップボード → 標準出力 |
 | `ame-ctl …` | 動いている ame-shell を操作する(`ame-ctl help`) | 引数 → 結果の文字 |

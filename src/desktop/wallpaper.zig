@@ -577,6 +577,7 @@ pub const Wallpaper = struct {
             const ptr = if (app.wm) |w| w.pointerOn(self.out) else null;
             _ = character.draw(app, self.out, fw, fh, ptr, cv);
         } else if (to_screen) character.release(self.out);
+        if (to_screen and (char_on or !character.dancing())) @import("pv.zig").draw(app, fw, fh); // PV の歌詞・飾り(踊っていなければ片付け)
 
         if (!transitioning and (self.prev_img.tex != 0 or self.prev_player != null)) self.dropPrev();
         // ガラス面は壁紙が変わった直後だけ描き直す(ライブ壁紙の毎フレームでは描き直さない:
