@@ -403,6 +403,10 @@ const State = struct {
     ready: bool = false,
     vao: c.GLuint = 0,
     vbos: [9]c.GLuint = .{0} ** 9,
+    /// 表情の VMD の頂点のずれ(updateFace。踊っている間だけ)
+    face_vbo: c.GLuint = 0,
+    face_buf: [][3]f32 = &.{},
+    face_frame: f32 = -1,
     ebo: c.GLuint = 0,
     textures: []c.GLuint = &.{},
     bone_tex: c.GLuint = 0,
@@ -661,6 +665,7 @@ const vs_src =
     \\layout(location = 6) in float a_edge;
     \\layout(location = 7) in vec3 a_soft;
     \\layout(location = 8) in vec3 a_smile;
+    \\layout(location = 9) in vec3 a_face;
     \\uniform highp sampler2D u_bones;
     \\uniform mat4 u_vp; uniform mat4 u_model;
     \\uniform float u_outline;
@@ -672,7 +677,7 @@ const vs_src =
     \\              texelFetch(u_bones, ivec2((i + 2) & 255, (i + 2) >> 8), 0), texelFetch(u_bones, ivec2((i + 3) & 255, (i + 3) >> 8), 0));
     \\}
     \\void main(){
-    \\  vec3 p = a_pos + a_blink * u_blink + a_soft * u_soft + a_smile * u_smile;
+    \\  vec3 p = a_pos + a_blink * u_blink + a_soft * u_soft + a_smile * u_smile + a_face;
     \\  mat4 m = u_model * (bone(a_bones.x) * a_w.x + bone(a_bones.y) * a_w.y + bone(a_bones.z) * a_w.z + bone(a_bones.w) * a_w.w);
     \\  vec4 wp = m * vec4(p, 1.0);
     \\  vec3 n = normalize(mat3(m) * a_nrm);
@@ -869,6 +874,8 @@ fn unload(app: *App) void {
     if (st.ready) {
         c.glDeleteVertexArrays(1, &st.vao);
         c.glDeleteBuffers(9, &st.vbos);
+        if (st.face_vbo != 0) c.glDeleteBuffers(1, &st.face_vbo);
+        ca.free(st.face_buf);
         c.glDeleteBuffers(1, &st.ebo);
         for (st.textures) |t| if (t != 0) c.glDeleteTextures(1, &t);
         c.glDeleteTextures(1, &st.bone_tex);
@@ -1460,8 +1467,127 @@ fn procRot(i: usize, t: f32) Mat {
 // ---------------------------------------------------------------------------
 // モーション(MMD の VMD)の再生: ame-ctl character motion <xxx.vmd> | off。
 // 流している間は、しぐさ・歩き・腕の当たり判定の代わりに VMD の骨の回転と位置を使い、足ＩＫ などは IK で解く。
-// 揺れ物の物理はそのまま(揺れ物の骨に VMD のキーがあれば、それを「しぐさの形」にして揺らす)。表情はまばたき・笑いだけ
+// 揺れ物の物理はそのまま(揺れ物の骨に VMD のキーがあれば、それを「しぐさの形」にして揺らす)。表情は VMD の頂点モーフを全部使う(updateFace)
 // ---------------------------------------------------------------------------
+
+/// 表情(モーフ)1 つの、キーと頂点のずれ
+const Face = struct { keys: []const ach.vmd.MorphKey, offsets: []const pmx.VertexOffset };
+
+/// 体の VMD(main)と同じフォルダにある、表情・リップ・目線・動作補助の VMD を重ねる(選び方は vmdset.zig)。
+/// 専用のファイルの動きを、体の VMD に入っている同じ名前のものより優先する。other: 2 人で踊るときのもう 1 人の VMD(無ければ空)
+fn addParts(a: std.mem.Allocator, m: *const pmx.Model, mo: *ach.vmd.Motion, dir: []const u8, main: []const u8, other: []const u8) !void {
+    var d = try std.fs.openDirAbsolute(dir, .{ .iterate = true });
+    defer d.close();
+    const main_bones = (vmdCounts(std.fs.cwd(), main) orelse return)[0];
+    var parts = std.ArrayListUnmanaged(lib.vmdset.Part){};
+    var motions = std.ArrayListUnmanaged(ach.vmd.Motion){};
+    var w = try d.walk(a);
+    while (w.next() catch null) |e| {
+        if ((e.kind != .file and e.kind != .sym_link) or !std.ascii.endsWithIgnoreCase(e.basename, ".vmd") or std.mem.count(u8, e.path, "/") > 2) continue;
+        const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, e.path });
+        if (std.mem.eql(u8, path, main) or std.mem.eql(u8, path, other)) continue;
+        if (other.len > 0 and !lib.vmdset.belongs(path, main, other)) continue;
+        const n = vmdCounts(std.fs.cwd(), path) orelse continue;
+        if (n[0] + n[1] == 0 or n[0] > main_bones / 10) continue; // カメラ・同じ踊りの別の版
+        const data = std.fs.cwd().readFileAlloc(a, path, 64 << 20) catch continue;
+        const pm = ach.vmd.parse(a, data, decodeSjis) catch continue;
+        if (pm.last > mo.last + mo.last / 4) continue; // 別の踊りのもの
+        var p = lib.vmdset.Part{ .hits = &.{}, .path = path };
+        var hits = std.ArrayListUnmanaged([]const u8){};
+        for (pm.morphs) |t| if (moves(t.keys)) {
+            p.keys += t.keys.len;
+            if (vertexMorph(m, t.name) != null) try hits.append(a, t.name) else p.missing += 1;
+        };
+        for (pm.bones) |t| {
+            p.keys += t.keys.len;
+            if (m.findBone(t.name) != null) try hits.append(a, t.name) else p.missing += 1;
+        }
+        p.hits = hits.items;
+        try parts.append(a, p);
+        try motions.append(a, pm);
+    }
+    var bones = std.ArrayListUnmanaged(ach.vmd.Track).fromOwnedSlice(mo.bones);
+    var morphs = std.ArrayListUnmanaged(ach.vmd.MorphTrack).fromOwnedSlice(mo.morphs);
+    var taken = std.StringHashMap(void).init(a);
+    for (try lib.vmdset.choose(a, parts.items)) |i| {
+        const pm = motions.items[i];
+        for (pm.morphs) |t| {
+            if (!moves(t.keys) or (try taken.getOrPut(t.name)).found_existing) continue;
+            if (mo.morph(t.name)) |old| @constCast(old).keys = t.keys else try morphs.append(a, t);
+        }
+        for (pm.bones) |t| {
+            if (t.keys.len == 0 or (try taken.getOrPut(t.name)).found_existing) continue;
+            if (mo.bone(t.name)) |old| {
+                if (t.keys.len > 1 or old.keys.len == 0) @constCast(old).keys = t.keys; // 1 つだけのキーは、ふつう初期の姿勢
+            } else try bones.append(a, t);
+        }
+        // mo の配列は append で移ることがあるので、つなぎ直す
+        mo.bones = bones.items;
+        mo.morphs = morphs.items;
+        log.info("重ねる VMD: {s}(表情 {d}・骨 {d})", .{ std.fs.path.basename(parts.items[i].path), pm.morphs.len, pm.bones.len });
+    }
+}
+
+fn moves(keys: []const ach.vmd.MorphKey) bool {
+    for (keys) |k| if (k.weight != 0) return true;
+    return false;
+}
+
+/// 表情の頂点モーフ。モデルに無ければ別名のもの
+fn vertexMorph(m: *const pmx.Model, name: []const u8) ?*const pmx.Morph {
+    if (exactMorph(m, name)) |x| return x;
+    for (lib.vmdset.aliases(name)) |n| if (exactMorph(m, n)) |x| return x;
+    return null;
+}
+
+fn exactMorph(m: *const pmx.Model, name: []const u8) ?*const pmx.Morph {
+    const i = m.findMorph(name) orelse return null;
+    return if (m.morphs[i].offsets.len > 0) &m.morphs[i] else null;
+}
+
+/// 表情の VMD を頂点のずれにして GPU へ(a_face)。踊っていなければ 0 に戻す。コマが変わらなければ送り直さない
+fn updateFace() bool {
+    const mt = if (motionLive()) &st.motion.? else null;
+    if (mt == null or mt.?.face.len == 0) {
+        if (st.face_vbo != 0) {
+            c.glBindVertexArray(st.vao);
+            c.glDisableVertexAttribArray(9); // 既定の値(0, 0, 0)になる
+            c.glBindVertexArray(0);
+            c.glDeleteBuffers(1, &st.face_vbo);
+            st.face_vbo = 0;
+            ca.free(st.face_buf);
+            st.face_buf = &.{};
+        }
+        return false;
+    }
+    const lo = mt.?.face_lo;
+    const hi = mt.?.face_hi;
+    if (st.face_vbo == 0) {
+        st.face_buf = ca.alloc([3]f32, st.loaded.?.model.pos.len) catch return false;
+        @memset(st.face_buf, .{ 0, 0, 0 });
+        c.glGenBuffers(1, &st.face_vbo);
+        c.glBindVertexArray(st.vao);
+        c.glBindBuffer(c.GL_ARRAY_BUFFER, st.face_vbo);
+        c.glBufferData(c.GL_ARRAY_BUFFER, @intCast(st.face_buf.len * 12), st.face_buf.ptr, c.GL_DYNAMIC_DRAW);
+        c.glEnableVertexAttribArray(9);
+        c.glVertexAttribPointer(9, 3, c.GL_FLOAT, c.GL_FALSE, 0, null);
+        c.glBindVertexArray(0);
+        st.face_frame = -1;
+    }
+    if (st.face_frame == mt.?.frame) return mt.?.lids;
+    st.face_frame = mt.?.frame;
+    const buf = st.face_buf[lo..hi];
+    @memset(buf, .{ 0, 0, 0 });
+    for (mt.?.face) |f| {
+        const w = ach.vmd.sampleMorph(f.keys, mt.?.frame);
+        if (w != 0) for (f.offsets) |o| {
+            for (0..3) |k| st.face_buf[o.index][k] += o.d[k] * w;
+        };
+    }
+    c.glBindBuffer(c.GL_ARRAY_BUFFER, st.face_vbo);
+    c.glBufferSubData(c.GL_ARRAY_BUFFER, @intCast(lo * 12), @intCast(buf.len * 12), buf.ptr);
+    return mt.?.lids;
+}
 
 const Motion = struct {
     arena: std.heap.ArenaAllocator,
@@ -1470,8 +1596,11 @@ const Motion = struct {
     track: []i32,
     rot: []Mat,
     pos: [][3]f32,
-    blink: ?*const ach.vmd.MorphTrack,
-    smile: ?*const ach.vmd.MorphTrack,
+    /// 表情(モデルにある頂点モーフ)と、触る頂点の範囲。lids: まぶたの動きが入っている(自前のまばたき・ふだんの顔は止める)
+    face: []const Face = &.{},
+    face_lo: usize = 0,
+    face_hi: usize = 0,
+    lids: bool = false,
     t0: f32,
     /// 歩きのモーション: この骨にモーションの値を使うか(首・頭は視線のため、自前のまま)
     use: []bool = &.{},
@@ -1480,6 +1609,8 @@ const Motion = struct {
     /// 曲を鳴らしているプレイヤー
     audio_pid: c_int = 0,
     audio_fd: c_int = -1,
+    /// 時計を曲に合わせたか
+    synced: bool = false,
     /// ダンス: 真ん中へ歩いている間(まだ踊らない)と、そのあと鳴らす曲
     wait: bool = false,
     audio: ?[:0]const u8 = null,
@@ -1494,6 +1625,8 @@ const Motion = struct {
     cam_cm: f32 = MIKU_CM,
     /// PV キットの重ねる動画(pv.zig。無ければ空)
     pv: []const u8 = "",
+    /// 体の VMD
+    path: []const u8 = "",
 };
 
 /// ダンス: フォルダの中のモーション(VMD。カメラだけのものは除いて、いちばん大きいもの)と曲(wav・flac・ogg・mp3 など)を
@@ -1502,7 +1635,7 @@ pub fn dance(app: *App, dir: []const u8) ?[]const u8 {
     var vb: [1024]u8 = undefined;
     var ab: [1024]u8 = undefined;
     const files = danceFiles(dir, &vb, &ab) orelse return "フォルダに VMD(モーション)がありません";
-    if (motion(app, files.vmd)) |e| return e;
+    if (play(app, files.vmd, dir)) |e| return e;
     const mt = &(st.motion orelse return null);
     mt.loop = false;
     mt.wait = true; // 真ん中へ歩いてから(behave)
@@ -1531,15 +1664,32 @@ fn startDance(mt: *Motion, t: f32, xmin: f32, xmax: f32, H: f32) void {
     // 画面の端まで(体の幅の分は残す)しか動かさない
     st.dance_room = @max(0, @min(st.walk_x - xmin, xmax - st.walk_x) - H * 0.12);
     const au = mt.audio orelse return;
-    // pw-play は wav・flac・ogg(libsndfile)。mp3・m4a などは mpv で
-    const mp = std.ascii.endsWithIgnoreCase(au, ".mp3") or std.ascii.endsWithIgnoreCase(au, ".m4a") or std.ascii.endsWithIgnoreCase(au, ".aac");
-    const argv: []const ?[*:0]const u8 = if (!mp and sys.hasCommand("pw-play"))
+    // mpv は鳴らしている位置を書き出すので、踊りの時計を合わせられる(syncAudio)。無ければ pw-play(wav・flac・ogg)、ffplay
+    const argv: []const ?[*:0]const u8 = if (sys.hasCommand("mpv"))
+        // 設定は読まない(MPRIS のスクリプトで「再生中」にならないように)
+        &.{ "mpv", "--no-config", "--no-video", "--msg-level=all=error,statusline=status", "--term-status-msg=${=time-pos}", au.ptr }
+    else if (sys.hasCommand("pw-play") and !std.ascii.endsWithIgnoreCase(au, ".mp3") and !std.ascii.endsWithIgnoreCase(au, ".m4a"))
         &.{ "pw-play", au.ptr }
-    else if (sys.hasCommand("mpv"))
-        &.{ "mpv", "--no-config", "--no-video", "--really-quiet", au.ptr } // 設定を読まない(MPRIS のスクリプトで「再生中」にならないように)
     else
         &.{ "ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", au.ptr };
     mt.audio_fd = sys.spawnReader(argv, &mt.audio_pid) orelse -1;
+}
+
+/// 踊りの時計を、曲が実際に鳴っている位置に合わせる(曲のプロセスを起こしてから音が出るまで 0.1 秒ほどかかる)。
+/// mpv が書き続けるので、合わせたあとも読み捨てる(pipe がいっぱいになると曲が止まる)
+fn syncAudio(mt: *Motion) void {
+    if (mt.audio_fd < 0) return;
+    var buf: [4096]u8 = undefined;
+    const n = c.read(mt.audio_fd, &buf, buf.len);
+    if (n <= 0 or mt.synced) return;
+    var last: f32 = 0;
+    var it = std.mem.tokenizeAny(u8, buf[0..@intCast(n)], " \r\n");
+    while (it.next()) |w| last = std.fmt.parseFloat(f32, w) catch last;
+    if (last <= 0) return; // まだ鳴っていない
+    const at = loop.nowMs() -| @as(u64, @intFromFloat(last * 1000));
+    log.info("曲に合わせて踊りの時計を {d} ms ずらしました", .{@as(i64, @intCast(at)) - @as(i64, @intCast(mt.start_ms))});
+    mt.start_ms = at;
+    mt.synced = true;
 }
 
 /// モーションを体に当てているか(ダンスで真ん中へ歩いている間は、まだ当てない)
@@ -1549,35 +1699,88 @@ fn motionLive() bool {
 
 pub const DanceFiles = struct { vmd: []const u8, audio: ?[]const u8 };
 
-/// フォルダの中のダンスのモーションと曲(ランチャーの一覧もこれで探す)
+/// フォルダの中のダンスのモーションと曲(ランチャーの一覧もこれで探す)。
+/// ame-dance.conf の「motion <名前>」があればそれ。曲があるのに踊りがサブフォルダにだけあるときは、その中のいちばん大きいもの
 pub fn danceFiles(dir: []const u8, vbuf: []u8, abuf: []u8) ?DanceFiles {
     var pb: [1024]u8 = undefined;
     const partner = if (partnerVmd(dir, &pb)) |p| std.fs.path.basename(p) else "";
     var d = std.fs.openDirAbsolute(dir, .{ .iterate = true }) catch return null;
     defer d.close();
-    var best: u64 = 0;
-    var vlen: usize = 0;
     var alen: usize = 0;
     var it = d.iterate();
     while (it.next() catch null) |e| {
-        if (e.kind != .file and e.kind != .sym_link) continue;
-        const n = e.name;
-        if (std.mem.eql(u8, n, partner)) continue; // 2 人で踊るときの相手のモーション
-        if (std.ascii.endsWithIgnoreCase(n, ".vmd")) {
-            if (!hasBones(d, n)) continue;
-            const size = (d.statFile(n) catch continue).size;
-            if (size <= best) continue;
-            best = size;
-            vlen = (std.fmt.bufPrint(vbuf, "{s}/{s}", .{ dir, n }) catch continue).len;
-        } else if (alen == 0) {
-            for ([_][]const u8{ ".wav", ".flac", ".ogg", ".mp3", ".m4a", ".opus" }) |ext| if (std.ascii.endsWithIgnoreCase(n, ext)) {
-                alen = (std.fmt.bufPrint(abuf, "{s}/{s}", .{ dir, n }) catch break).len;
-                break;
-            };
-        }
+        if (alen > 0 or (e.kind != .file and e.kind != .sym_link)) continue;
+        for ([_][]const u8{ ".wav", ".flac", ".ogg", ".mp3", ".m4a", ".opus" }) |ext| if (std.ascii.endsWithIgnoreCase(e.name, ext)) {
+            alen = (std.fmt.bufPrint(abuf, "{s}/{s}", .{ dir, e.name }) catch break).len;
+            break;
+        };
     }
-    if (vlen == 0) return null;
-    return .{ .vmd = vbuf[0..vlen], .audio = if (alen > 0) abuf[0..alen] else null };
+    const audio: ?[]const u8 = if (alen > 0) abuf[0..alen] else null;
+    if (danceConf(dir, "motion", vbuf)) |v| if ((vmdCounts(std.fs.cwd(), v) orelse .{ 0, 0 })[0] > 0) return .{ .vmd = v, .audio = audio };
+    var best: u64 = 0;
+    var vlen = biggestVmd(dir, partner, &best, vbuf);
+    if (vlen == 0 and audio != null) {
+        it = d.iterate();
+        while (it.next() catch null) |e| if (e.kind == .directory) {
+            var sb: [1024]u8 = undefined;
+            const n = biggestVmd(std.fmt.bufPrint(&sb, "{s}/{s}", .{ dir, e.name }) catch continue, "", &best, vbuf);
+            if (n > 0) vlen = n;
+        };
+    }
+    return if (vlen > 0) .{ .vmd = vbuf[0..vlen], .audio = audio } else null;
+}
+
+/// フォルダの中の、骨のキーがあって best より大きい VMD(同じ大きさなら名前の短い方)を buf に。長さを返す(無ければ 0)
+fn biggestVmd(dir: []const u8, skip: []const u8, best: *u64, buf: []u8) usize {
+    var d = std.fs.openDirAbsolute(dir, .{ .iterate = true }) catch return 0;
+    defer d.close();
+    var len: usize = 0;
+    var it = d.iterate();
+    while (it.next() catch null) |e| {
+        if (e.kind != .file and e.kind != .sym_link) continue;
+        if (!std.ascii.endsWithIgnoreCase(e.name, ".vmd") or std.mem.eql(u8, e.name, skip)) continue; // skip: 2 人で踊るときの相手のモーション
+        if ((vmdCounts(d, e.name) orelse continue)[0] == 0) continue;
+        const size = (d.statFile(e.name) catch continue).size;
+        if (size < best.* or (size == best.* and (len == 0 or dir.len + 1 + e.name.len >= len))) continue;
+        len = (std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, e.name }) catch continue).len;
+        best.* = size;
+    }
+    return len;
+}
+
+/// ame-dance.conf の「<key> <ファイルの名前>」の道
+fn danceConf(dir: []const u8, key: []const u8, buf: []u8) ?[]const u8 {
+    var cb: [1024]u8 = undefined;
+    const cp = std.fmt.bufPrint(&cb, "{s}/ame-dance.conf", .{dir}) catch return null;
+    var tb: [512]u8 = undefined;
+    const text = std.fs.cwd().readFile(cp, &tb) catch return null;
+    var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+    while (lines.next()) |ln| {
+        const l = std.mem.trim(u8, ln, " \t");
+        if (l.len <= key.len or !std.mem.startsWith(u8, l, key) or l[key.len] != ' ') continue;
+        const name = std.mem.trim(u8, l[key.len..], " \t");
+        if (name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null) return null; // フォルダの外は見ない
+        return std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, name }) catch null;
+    }
+    return null;
+}
+
+/// 体のモーションか(表情・目線のファイルは、体のもの than より骨のキーがずっと少ない)
+pub fn isBody(path: []const u8, than: []const u8) bool {
+    const n = vmdCounts(std.fs.cwd(), path) orelse return false;
+    return n[0] > (vmdCounts(std.fs.cwd(), than) orelse return true)[0] / 10;
+}
+
+/// VMD の骨と表情のキーの数(読めなければ null)
+fn vmdCounts(d: std.fs.Dir, name: []const u8) ?[2]u32 {
+    const f = d.openFile(name, .{}) catch return null;
+    defer f.close();
+    var head: [54]u8 = undefined;
+    if ((f.readAll(&head) catch return null) < head.len or !std.mem.startsWith(u8, &head, "Vocaloid Motion Data")) return null;
+    const nb = std.mem.readInt(u32, head[50..54], .little);
+    var n: [4]u8 = undefined;
+    const got = f.preadAll(&n, 54 + @as(u64, nb) * 111) catch return null;
+    return .{ nb, if (got == 4) std.mem.readInt(u32, &n, .little) else 0 };
 }
 
 /// いまのダンスに重ねる動画と、踊り始めてからの秒(真ん中へ歩いている間は null)
@@ -1603,19 +1806,7 @@ var duet_vmd_len: usize = 0;
 
 /// 2 人で踊るダンスなら、相手のモーションの道
 pub fn partnerVmd(dir: []const u8, buf: []u8) ?[]const u8 {
-    var cb: [1024]u8 = undefined;
-    const cp = std.fmt.bufPrint(&cb, "{s}/ame-dance.conf", .{dir}) catch return null;
-    var tb: [512]u8 = undefined;
-    const text = std.fs.cwd().readFile(cp, &tb) catch return null;
-    var lines = std.mem.tokenizeAny(u8, text, "\r\n");
-    while (lines.next()) |ln| {
-        const l = std.mem.trim(u8, ln, " \t");
-        if (!std.mem.startsWith(u8, l, "partner ")) continue;
-        const name = std.mem.trim(u8, l["partner ".len..], " \t");
-        if (name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null) return null; // フォルダの外は見ない
-        return std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, name }) catch null;
-    }
-    return null;
+    return danceConf(dir, "partner", buf);
 }
 
 /// 相手(model。null なら 1 人)と踊る
@@ -1652,7 +1843,7 @@ fn drawPartner(app: *App, out: *Output, pw: c_int, ph: c_int, cam: Cam, xmin: f3
     const dt = tick();
     if (st.motion == null) {
         var err: []const u8 = "";
-        st.motion = buildMotion(&st.loaded.?.model, duet_vmd[0..duet_vmd_len], &err) orelse {
+        st.motion = buildMotion(&st.loaded.?.model, duet_vmd[0..duet_vmd_len], std.fs.path.dirname(duet_vmd[0..duet_vmd_len]), mm.path, &err) orelse {
             log.warn("相手のモーションを使えません: {s}", .{err});
             st.model_ovr_len = 0; // 次のコマで帰る
             return;
@@ -1672,7 +1863,8 @@ fn decodeSjis(a: std.mem.Allocator, s: []const u8) anyerror![]u8 {
 }
 
 /// VMD を読み、このモデルの骨に結び付ける。読めなければ null と err にエラーの文
-fn buildMotion(m: *const pmx.Model, p: []const u8, err: *[]const u8) ?Motion {
+/// dir: ダンスのフォルダ(表情などの別の VMD を重ねる)。other: 2 人で踊るときのもう 1 人の VMD
+fn buildMotion(m: *const pmx.Model, p: []const u8, dir: ?[]const u8, other: []const u8, err: *[]const u8) ?Motion {
     var arena = std.heap.ArenaAllocator.init(ca);
     const a = arena.allocator();
     const fail = struct {
@@ -1683,10 +1875,11 @@ fn buildMotion(m: *const pmx.Model, p: []const u8, err: *[]const u8) ?Motion {
         }
     }.f;
     const data = std.fs.cwd().readFileAlloc(a, p, 64 << 20) catch return fail(&arena, err, "VMD を開けません");
-    const mo = ach.vmd.parse(a, data, decodeSjis) catch {
+    var mo = ach.vmd.parse(a, data, decodeSjis) catch {
         // パスワード付きの zip を、パスワードを聞かない道具で展開すると、中身が 0 ばかりのファイルになる
         return fail(&arena, err, if (std.mem.allEqual(u8, data, 0)) "中身が空(0 ばかり)です。パスワード付きの zip を、パスワード無しで展開していませんか" else "VMD として読めません");
     };
+    if (dir) |d| addParts(a, m, &mo, d, p, other) catch |e| log.warn("表情などの VMD を重ねられません: {s}", .{@errorName(e)});
     const nb = m.bone_list.len;
     const track = a.alloc(i32, nb) catch return fail(&arena, err, "メモリが足りません");
     var hit: usize = 0;
@@ -1712,9 +1905,23 @@ fn buildMotion(m: *const pmx.Model, p: []const u8, err: *[]const u8) ?Motion {
         for (m.bone_list, 0..) |cb, j| if (j == i or (cb.ik != null and cb.parent == @as(i32, @intCast(i))))
             iks.append(a, .{ .frame = 0, .bone = j, .on = false }) catch return fail(&arena, err, "メモリが足りません");
     };
+    var face = std.ArrayListUnmanaged(Face){};
+    var lo: usize = m.pos.len;
+    var hi: usize = 0;
+    var lids = false;
+    for (mo.morphs) |t| if (moves(t.keys)) if (vertexMorph(m, t.name)) |vm| {
+        // 別名の先も VMD が動かしているなら、二重にしない
+        if (!std.mem.eql(u8, vm.name, t.name)) if (mo.morph(vm.name)) |o| if (moves(o.keys)) continue;
+        face.append(a, .{ .keys = t.keys, .offsets = vm.offsets }) catch return fail(&arena, err, "メモリが足りません");
+        for (vm.offsets) |o| {
+            lo = @min(lo, o.index);
+            hi = @max(hi, o.index + 1);
+        }
+        for ([_][]const u8{ "まばたき", "笑い", "blink", "Blink" }) |n| lids = lids or std.mem.eql(u8, t.name, n);
+    };
     const rots = a.alloc(Mat, nb) catch return fail(&arena, err, "メモリが足りません");
     const poss = a.alloc([3]f32, nb) catch return fail(&arena, err, "メモリが足りません");
-    log.info("モーション: {s}(骨 {d}/{d}・{d} フレーム)", .{ std.fs.path.basename(p), hit, mo.bones.len, mo.last });
+    log.info("モーション: {s}(骨 {d}/{d}・表情 {d}/{d}・{d} フレーム)", .{ std.fs.path.basename(p), hit, mo.bones.len, face.items.len, mo.morphs.len, mo.last });
     return .{
         .arena = arena,
         .mo = mo,
@@ -1722,8 +1929,11 @@ fn buildMotion(m: *const pmx.Model, p: []const u8, err: *[]const u8) ?Motion {
         .rot = rots,
         .pos = poss,
         .ik = iks.items,
-        .blink = mo.morph("まばたき"),
-        .smile = mo.morph("笑い") orelse mo.morph("にこり"),
+        .face = face.items,
+        .face_lo = @min(lo, hi),
+        .face_hi = hi,
+        .lids = lids,
+        .path = a.dupe(u8, p) catch "",
         .t0 = 0,
     };
 }
@@ -1743,9 +1953,16 @@ pub fn motion(app: *App, path: ?[]const u8) ?[]const u8 {
         dd.close();
         return dance(app, p);
     } else |_| {}
+    return play(app, p, null);
+}
+
+fn play(app: *App, p: []const u8, dir: ?[]const u8) ?[]const u8 {
+    var pb: [1024]u8 = undefined;
     const l = st.loaded orelse return "キャラクターが読み込まれていません";
     var err: []const u8 = "";
-    st.motion = buildMotion(&l.model, p, &err) orelse return err;
+    const other = if (dir) |d| partnerVmd(d, &pb) orelse "" else "";
+    st.motion = buildMotion(&l.model, p, dir, other, &err) orelse return err;
+    st.eyes = 0;
     st.motion.?.t0 = st.time;
     st.walking = false;
     st.stride = 0;
@@ -1773,6 +1990,7 @@ pub fn motionOn() bool {
 fn sampleMotion(m: *const pmx.Model, t: f32) void {
     const mt = &(st.motion orelse return);
     const last: f32 = @floatFromInt(@max(mt.mo.last, 1));
+    syncAudio(mt);
     const el: f32 = if (!mt.loop and mt.start_ms != 0) @as(f32, @floatFromInt(loop.nowMs() -| mt.start_ms)) / 1000 else t - mt.t0;
     // ダンスは最後まで踊ったら止める(曲も)
     if (!mt.loop and el * 30 > last + 15) {
@@ -1782,8 +2000,6 @@ fn sampleMotion(m: *const pmx.Model, t: f32) void {
     }
     const f = if (mt.loop) @mod(el * 30, last) else @min(el * 30, last);
     sampleKeys(mt, f, 1);
-    if (mt.blink) |b| st.eyes = std.math.clamp(ach.vmd.sampleMorph(b.keys, f), 0, 1);
-    if (mt.smile) |s| st.smile = std.math.clamp(ach.vmd.sampleMorph(s.keys, f), 0, 1);
     solveIk(mt, m, t);
 }
 
@@ -2563,15 +2779,6 @@ pub fn cameraVmd(dir: []const u8, buf: []u8) ?[]const u8 {
     return if (len > 0) buf[0..len] else null;
 }
 
-/// 骨のキーがある VMD か(カメラ・表情だけのものは踊りに使わない。camera.vmd という名前の踊りもあるので中身で見る)
-fn hasBones(d: std.fs.Dir, name: []const u8) bool {
-    const f = d.openFile(name, .{}) catch return false;
-    defer f.close();
-    var head: [54]u8 = undefined;
-    if ((f.readAll(&head) catch return false) < head.len) return false;
-    return std.mem.readInt(u32, head[50..54], .little) > 0;
-}
-
 /// ダンスのカメラを使うか(状態ファイル dance-camera。まだ選んでいなければ使う)
 var camera_on: ?bool = null;
 
@@ -2767,7 +2974,9 @@ fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, mode
     const vp = mul(sub, cam.vp);
     const f = fboFor(key, fw, fh) orelse return;
 
-    const bw = blinkWeight(st.time);
+    const lids = updateFace(); // 表情の VMD がまぶたを動かす間は、自前のまばたき・ふだんの顔・微笑みを重ねない
+    const bw = if (lids) 0 else blinkWeight(st.time);
+    const smile = if (lids) 0 else st.smile;
 
     c.glBindFramebuffer(c.GL_FRAMEBUFFER, f.ms_fbo);
     c.glViewport(0, 0, fw, fh);
@@ -2784,9 +2993,9 @@ fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, mode
     const P = st.prog;
     c.glUniformMatrix4fv(c.glGetUniformLocation(P, "u_vp"), 1, c.GL_FALSE, &vp);
     c.glUniformMatrix4fv(c.glGetUniformLocation(P, "u_model"), 1, c.GL_FALSE, &model);
-    c.glUniform1f(c.glGetUniformLocation(P, "u_blink"), @max(bw * (1 - st.smile), st.eyes));
-    c.glUniform1f(c.glGetUniformLocation(P, "u_soft"), 1 - st.smile);
-    c.glUniform1f(c.glGetUniformLocation(P, "u_smile"), st.smile);
+    c.glUniform1f(c.glGetUniformLocation(P, "u_blink"), if (lids) 0 else @max(bw * (1 - smile), st.eyes));
+    c.glUniform1f(c.glGetUniformLocation(P, "u_soft"), if (lids) 0 else 1 - smile);
+    c.glUniform1f(c.glGetUniformLocation(P, "u_smile"), smile);
     c.glUniform3f(c.glGetUniformLocation(P, "u_light"), -0.35, 0.75, -0.6);
     c.glUniform3f(c.glGetUniformLocation(P, "u_eye"), cam.eye[0], cam.eye[1], cam.eye[2]);
     c.glUniform1i(c.glGetUniformLocation(P, "u_bones"), 1);
@@ -3756,7 +3965,7 @@ fn loadGait(m: *const pmx.Model) void {
         var pb: [1024]u8 = undefined;
         const p = std.fmt.bufPrint(&pb, "{s}/{s}", .{ dir, name }) catch continue;
         var err: []const u8 = "";
-        var g = buildMotion(m, p, &err) orelse {
+        var g = buildMotion(m, p, null, "", &err) orelse {
             log.warn("歩きのモーション {s}: {s}", .{ p, err });
             continue;
         };
