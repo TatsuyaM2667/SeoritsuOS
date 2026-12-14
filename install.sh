@@ -141,8 +141,11 @@ say "1/7 依存パッケージ"
 # Chimera Linux のパッケージ名(すべて `apk search -e` で実在を確認済み)。
 # APK_BUILD / APK_RIVER / APK_RUN は必須: 入れられなければ止める。APK_OPT は無くても動く(その機能だけ使えない)
 #   ビルド: ame-shell と Odin のビルドに必要なもの
+# OpenSSL は 3 と 4 を一緒に入れられない(Chimera は 2026-12 に 4 へ移った)。4 があれば 4、無ければ 3
+SSL_DEVEL=openssl3-devel
+{ apk info -e openssl4-libs || [ -n "$(apk search -qe openssl4-devel)" ]; } >/dev/null 2>&1 && SSL_DEVEL=openssl4-devel
 APK_BUILD="git curl bash clang llvm-devel linux-headers pkgconf wayland-devel wayland-progs wayland-protocols
- mesa-devel libdrm-devel libxkbcommon-devel freetype-devel harfbuzz-devel fontconfig-devel dbus-devel linux-pam-devel openssl3-devel"
+ mesa-devel libdrm-devel libxkbcommon-devel freetype-devel harfbuzz-devel fontconfig-devel dbus-devel linux-pam-devel $SSL_DEVEL"
 #   端末 ghostty をビルドするときだけ(--ghostty。Chimera には ghostty のパッケージが無い)
 APK_GHOSTTY="gtk4-devel libadwaita-devel gtk4-layer-shell-devel blueprint-compiler gettext-devel ncurses glslang-devel"
 [ "$WITH_GHOSTTY" = 1 ] && APK_BUILD="$APK_BUILD $APK_GHOSTTY"
@@ -152,7 +155,7 @@ APK_RIVER="wlroots0.20-devel libevdev-devel pixman-devel libinput-devel xwayland
 #   ログイン画面は greetd + ame-shell(ame-greeter)。SDDM は入れない(Chimera の sddm は既定のテーマ・コンポジタの
 #   ために KDE Plasma 一式を引き込む。SDDM を使うなら sddm-theme-none と sddm-default-weston も一緒に)
 #   (スクショ・録画・クリップボード・ロック・明るさ・音量・通信は ame の小さな道具が受け持つので grim / slurp / wl-clipboard / wf-recorder /
-#    swaylock / brightnessctl / curl は要らない。openssl3-devel は ame-yatagarasu(通信)のリンク用 / ffmpeg: 録画(ame-rec)の変換 /
+#    swaylock / brightnessctl / curl は要らない。openssl の -devel は ame-yatagarasu(通信)のリンク用 / ffmpeg: 録画(ame-rec)の変換 /
 #    libpulse: 音の道具(ame-uzume・ame-hamon)が実行時に読む / 無線: util-linux-rfkill /
 #    ファイルマネージャは ame-filemanager(thunar は要らない。圧縮ファイルに bsdtar = libarchive-progs)/ 端末 kuraokami は sdl3)
 APK_RUN="greetd greetd-dinit foot dbus mesa-dri polkit upower power-profiles-daemon pipewire wireplumber libpulse mpv-libs ffmpeg

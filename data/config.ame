@@ -40,7 +40,7 @@ wallpaper {
   // image "~/Pictures/wallpaper.jpg"
   animate on              // off で完全に静止(待機時 CPU ほぼ 0)
   fps 30                  // AC 電源時
-  battery-fps 12          // バッテリー時(解像度も 3/4 に下がる)
+  battery-fps 12          // バッテリー時(解像度も 3/4 に下がる)。キャラクターがいる間は 30 を下回らない
   scale 0.5               // ライブ壁紙の内部解像度
   aurora-a #29d6b0
   aurora-b #3d7bff
@@ -139,6 +139,6 @@ character {
   interact on             // クリックで会釈・カーソルを置き続けると首をかしげる
   ai on                   // AI(Claude Code など)の作業と連動する
   piano on                // 音楽が鳴っている間、グランドピアノを弾く
-  sway off                // 揺れ物(髪・ベール・スカート)を物理で揺らす(モデルによっては布が乱れて見える)
+  sway on                 // 揺れ物(髪・ネクタイ・スカート)を物理で揺らし、脚や体に埋まらないように押し出す
   pomodoro 25/5           // 一緒に作業(ポモドーロ)の作業/休憩の分
 }

@@ -182,8 +182,8 @@ pub const Config = struct {
     char_ai: bool = true,
     /// 音楽が鳴っている間、グランドピアノを弾く
     char_piano: bool = true,
-    /// 揺れ物(髪・ベール・スカート)を物理で揺らす。モデルによっては布が乱れて見えるので、既定はしない
-    char_sway: bool = false,
+    /// 揺れ物(髪・ベール・スカート)を物理で揺らし、脚や体に埋まらないように押し出す
+    char_sway: bool = true,
     /// 一緒に作業(ポモドーロ)の作業・休憩の分
     char_pomo_work: u16 = 25,
     char_pomo_rest: u16 = 5,
@@ -564,7 +564,7 @@ fn apply(cfg: *Config, sec: []const u8, key: []const u8, val: []const u8, diag: 
         } else if (eq(u8, key, "interact")) {
             cfg.char_interact = boolean(val) orelse true;
         } else if (eq(u8, key, "sway")) {
-            cfg.char_sway = boolean(val) orelse false;
+            cfg.char_sway = boolean(val) orelse true;
         } else if (eq(u8, key, "ai")) {
             cfg.char_ai = boolean(val) orelse true;
         } else if (eq(u8, key, "pomodoro")) {
@@ -635,7 +635,7 @@ test "キャラクターの機能の切り替えとポモドーロ" {
     var d = Diag{};
     const cfg = parse("character {\n  companion off\n  ripple off\n  follow off\n  piano off\n  pomodoro 50/10\n}\n", .{}, &d);
     try std.testing.expect(!cfg.char_companion and !cfg.char_ripple and !cfg.char_follow and !cfg.char_piano and cfg.char_ai);
-    try std.testing.expect(!cfg.char_sway and parse("character {\n  sway on\n}\n", .{}, &d).char_sway);
+    try std.testing.expect(cfg.char_sway and !parse("character {\n  sway off\n}\n", .{}, &d).char_sway);
     try std.testing.expectEqual(@as(u16, 50), cfg.char_pomo_work);
     try std.testing.expectEqual(@as(u16, 10), cfg.char_pomo_rest);
     try std.testing.expectEqual(@as(usize, 0), d.len);
