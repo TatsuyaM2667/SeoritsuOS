@@ -25,6 +25,8 @@ pub usingnamespace @cImport({
     @cInclude("sys/statvfs.h");
     @cInclude("sys/ioctl.h");
     @cInclude("locale.h");
+    // FreeBSD: パッケージの libiconv の iconv.h(/usr/local)が先に見つかると、名前が libiconv_* に変わってリンクできない。libc のものを使う
+    @cDefine("LIBICONV_PLUG", {});
     @cInclude("iconv.h");
     // Wayland
     @cInclude("wayland-client.h");

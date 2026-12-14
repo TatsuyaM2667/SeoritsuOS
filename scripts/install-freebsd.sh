@@ -5,9 +5,9 @@
 #
 # やること(すべて冪等。2 回目以降は済んでいる手順を飛ばす):
 #   1. pkg で依存を入れる(River 0.4 以降・SDDM・Xorg(SDDM のログイン画面用)・Wayland・フォント など)
-#   2. GPU のドライバ(drm-kmod の amdgpu / i915kms、NVIDIA は nvidia-drm)を入れて起動時に読み込む
-#   3. dbus / seatd / sddm を有効にし、ユーザーを video グループへ
-#   4. Zig 0.13.0 と Odin(dev-2026-11a)をソースからビルド(FreeBSD 向けの配布物が無いため。数十分かかる)
+#   2. Zig 0.13.0(公式の FreeBSD 用の配布物)と Odin(dev-2026-11a。配布物が無いのでソースからビルド。数分)
+#   3. GPU のドライバ(drm-kmod の amdgpu / i915kms、NVIDIA は nvidia-drm)を入れて起動時に読み込む
+#   4. dbus / seatd / sddm を有効にし、ユーザーを video グループへ
 #   5. ame-shell をビルドして /usr/local にインストール(SDDM に「SeoritsuOS」が出る)
 # FreeBSD の river パッケージは 0.4 以降(ウィンドウマネージャを別に必要とする版)なので、
 # ame-shell がウィンドウマネージャを兼ねて動く。
@@ -21,6 +21,7 @@
 #   --cleanup       使わなくなったパッケージ(cava・playerctl など)と KDE の古い設定を、確認してから消す
 #   --no-super-tap  Super 単独でランチャーを開く機能のための入力デバイスの権限を設定しない
 #   --debug         デバッグ情報つき・安全検査ありでビルドする(クラッシュ時のバックトレースに関数名が出る)
+#   --deps-only     パッケージとツールチェイン(Zig・Odin)だけ(ame-update が使う。日本語入力は足さない)
 #   --yes           確認せずに進める
 
 set -eu
@@ -32,8 +33,10 @@ DO_JA=1
 DO_MOZC=0
 DO_CLEANUP=0
 DO_TAP=1
+DEPS_ONLY=0
 BUILD_OPTS="-Doptimize=ReleaseFast"
 ASSUME_YES=0
+ORIG_ARGS="$*"  # root になってやり直すときに渡す(下の while で $@ は空になる)
 while [ $# -gt 0 ]; do
     case "$1" in
         --user) TARGET_USER="$2"; shift 2 ;;
@@ -42,10 +45,11 @@ while [ $# -gt 0 ]; do
         --no-ja) DO_JA=0; shift ;;
         --mozc) DO_MOZC=1; shift ;;
         --cleanup) DO_CLEANUP=1; shift ;;
+        --deps-only) DEPS_ONLY=1; DO_JA=0; ASSUME_YES=1; shift ;;
         --no-super-tap) DO_TAP=0; shift ;;
         --debug) BUILD_OPTS="-Doptimize=ReleaseSafe -Dstrip=false"; shift ;;
         --yes|-y) ASSUME_YES=1; shift ;;
-        -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -61,13 +65,11 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 case "$0" in */*) SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0") ;; *) SELF=$(pwd)/$0 ;; esac
 if [ "$(id -u)" -ne 0 ]; then
     me=$(id -un)
-    if command -v doas >/dev/null 2>&1; then exec doas sh "$SELF" --user "${TARGET_USER:-$me}" "$@"; fi
-    if command -v sudo >/dev/null 2>&1; then exec sudo sh "$SELF" --user "${TARGET_USER:-$me}" "$@"; fi
+    # shellcheck disable=SC2086  # オプションは空白を含まない
+    if command -v doas >/dev/null 2>&1; then exec doas sh "$SELF" --user "${TARGET_USER:-$me}" $ORIG_ARGS; fi
+    if command -v sudo >/dev/null 2>&1; then exec sudo sh "$SELF" --user "${TARGET_USER:-$me}" $ORIG_ARGS; fi
     echo "root のパスワードを入力してください(su)"
-    # su -c は 1 つの文字列を取るので、オプションを引用付きでつなげて渡す
-    args=""
-    for a in "$@"; do args="$args '$a'"; done
-    exec su root -c "sh '$SELF' --user '${TARGET_USER:-$me}'$args"
+    exec su root -c "sh '$SELF' --user '${TARGET_USER:-$me}' $ORIG_ARGS"
 fi
 
 [ -n "$TARGET_USER" ] || TARGET_USER="${DOAS_USER:-${SUDO_USER:-$(logname 2>/dev/null || true)}}"
@@ -99,7 +101,7 @@ pkg -N >/dev/null 2>&1 || pkg bootstrap -y
 pkg update -q
 # 必須: これが無いとビルドできない / セッションが動かない / スクショ・波形・メディア・ロック・アイコンが使えない
 REQUIRED="
- git cmake ninja gmake bash pkgconf llvm18 zstd wayland wayland-protocols
+ git gmake bash pkgconf llvm18 zstd wayland wayland-protocols
  mesa-libs mesa-dri libglvnd libxkbcommon xkeyboard-config freetype2 harfbuzz fontconfig dbus
  libepoll-shim libinotify
  river sddm xorg-minimal seatd foot curl
@@ -168,7 +170,40 @@ river_ver=$(river -version 2>&1 || true)
 info "river: $river_ver"
 
 # ---------------------------------------------------------------------------
-say "2/5 GPU ドライバ"
+say "2/5 ツールチェイン(Zig $ZIG_VER・Odin $ODIN_TAG)"
+mkdir -p "$TOOLS/src"
+ZIG="$TOOLS/zig-$ZIG_VER/bin/zig"
+if [ -x "$ZIG" ] && [ "$("$ZIG" version)" = "$ZIG_VER" ]; then
+    info "Zig $ZIG_VER は導入済み"
+else
+    info "Zig $ZIG_VER を取得します(公式の FreeBSD 用の配布物)"
+    cd "$TOOLS/src"
+    fetch_verified "https://ziglang.org/download/$ZIG_VER/zig-freebsd-x86_64-$ZIG_VER.tar.xz" "zig-freebsd-$ZIG_VER.tar.xz" "$(zig_sha256 "$ZIG_VER" x86_64-freebsd)" ||
+        die "Zig $ZIG_VER を取ってこられないか、中身を確かめられませんでした"
+    rm -rf "zig-freebsd-x86_64-$ZIG_VER" "${TOOLS:?}/zig-$ZIG_VER"
+    tar -xf "zig-freebsd-$ZIG_VER.tar.xz"
+    mv "zig-freebsd-x86_64-$ZIG_VER" "$TOOLS/zig-$ZIG_VER"
+    mkdir -p "$TOOLS/zig-$ZIG_VER/bin"
+    ln -s ../zig "$ZIG"
+    [ "$("$ZIG" version)" = "$ZIG_VER" ] || die "Zig $ZIG_VER が動きません"
+fi
+ODIN_DIR="$TOOLS/odin-$ODIN_TAG"
+if odin_works "$ODIN_DIR/odin"; then
+    info "Odin $ODIN_TAG は導入済み"
+else
+    info "Odin $ODIN_TAG をソースからビルドします"
+    rm -rf "${ODIN_DIR:?}"
+    git_at https://github.com/odin-lang/Odin "$ODIN_TAG" "$ODIN_COMMIT" "$ODIN_DIR" || die "Odin $ODIN_TAG のソースを取ってこられないか、確かめられませんでした"
+    cd "$ODIN_DIR"
+    env LLVM_CONFIG=/usr/local/bin/llvm-config18 bash build_odin.sh release
+    odin_works "$ODIN_DIR/odin" || die "Odin のビルドに失敗しました"
+fi
+chmod -R a+rX "$TOOLS"
+
+[ "$DEPS_ONLY" = 1 ] && exit 0
+
+# ---------------------------------------------------------------------------
+say "3/5 GPU ドライバ"
 add_kld() {
     cur=$(sysrc -n kld_list 2>/dev/null || true)
     case " $cur " in *" $1 "*) info "kld_list に $1 は設定済み" ;; *) sysrc kld_list+=" $1" >/dev/null; info "kld_list に $1 を追加" ;; esac
@@ -196,7 +231,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-say "3/5 サービスと権限"
+say "4/5 サービスと権限"
 for svc in dbus seatd sddm; do
     sysrc "${svc}_enable=YES" >/dev/null
     info "${svc}_enable=YES"
@@ -239,46 +274,6 @@ sh "$REPO/scripts/freebsd-touchpad.sh"
 sh "$REPO/scripts/freebsd-bluetooth.sh"
 # Wi-Fi(wpa_supplicant を ame-shell のパネルから操作できるように)
 sh "$REPO/scripts/freebsd-wifi.sh" --user "$TARGET_USER"
-
-# ---------------------------------------------------------------------------
-say "4/5 ツールチェイン(Zig $ZIG_VER・Odin $ODIN_TAG)"
-mkdir -p "$TOOLS/src"
-ZIG="$TOOLS/zig-$ZIG_VER/bin/zig"
-if [ -x "$ZIG" ] && [ "$("$ZIG" version)" = "$ZIG_VER" ]; then
-    info "Zig $ZIG_VER は導入済み"
-else
-    info "Zig $ZIG_VER をソースからビルドします(LLVM 18 を使用。30 分〜1 時間ほど、メモリを 8GB 程度使います)"
-    cd "$TOOLS/src"
-    fetch_verified "https://ziglang.org/download/$ZIG_VER/zig-$ZIG_VER.tar.xz" "zig-$ZIG_VER.tar.xz" "$(zig_sha256 "$ZIG_VER" src)" ||
-        die "Zig $ZIG_VER のソースを取ってこられないか、中身を確かめられませんでした"
-    rm -rf "zig-$ZIG_VER"
-    tar -xf "zig-$ZIG_VER.tar.xz"
-    mkdir -p "zig-$ZIG_VER/build"
-    cd "zig-$ZIG_VER/build"
-    # LLVM 18 は -lzstd を要求する。FreeBSD の base の zstd は private 名(libprivatezstd)なので、
-    # pkg の zstd(/usr/local/lib)を見つけられるよう、検索パスとリンクのパスに /usr/local を足す
-    cmake .. -G Ninja -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_PREFIX_PATH="/usr/local/llvm18;/usr/local" \
-        -DCMAKE_EXE_LINKER_FLAGS="-L/usr/local/lib" \
-        -DCMAKE_INSTALL_PREFIX="$TOOLS/zig-$ZIG_VER" \
-        -DZIG_STATIC_LLVM=OFF -DZIG_NO_LIB=OFF ||
-        die "Zig の cmake に失敗しました。root で再実行してください: sh $SELF"
-    ninja -j "$JOBS" install ||
-        die "Zig のビルドに失敗しました(ビルドディレクトリは root の持ち物なので、再実行は root で: sh $SELF)"
-    [ "$("$ZIG" version)" = "$ZIG_VER" ] || die "Zig のビルドに失敗しました"
-fi
-ODIN_DIR="$TOOLS/odin-$ODIN_TAG"
-if odin_works "$ODIN_DIR/odin"; then
-    info "Odin $ODIN_TAG は導入済み"
-else
-    info "Odin $ODIN_TAG をソースからビルドします"
-    rm -rf "${ODIN_DIR:?}"
-    git_at https://github.com/odin-lang/Odin "$ODIN_TAG" "$ODIN_COMMIT" "$ODIN_DIR" || die "Odin $ODIN_TAG のソースを取ってこられないか、確かめられませんでした"
-    cd "$ODIN_DIR"
-    env LLVM_CONFIG=/usr/local/bin/llvm-config18 bash build_odin.sh release
-    odin_works "$ODIN_DIR/odin" || die "Odin のビルドに失敗しました"
-fi
-chmod -R a+rX "$TOOLS"
 
 # ---------------------------------------------------------------------------
 say "5/5 ame-shell のビルドとインストール"
