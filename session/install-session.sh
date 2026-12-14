@@ -271,6 +271,7 @@ install_file "$OUT/share/ame-shell/zsh/ame-hooks.zsh" "$PREFIX/share/ame-shell/z
 install_file "$OUT/share/ame-shell/zsh/.zprofile" "$PREFIX/share/ame-shell/zsh/.zprofile" 644
 install_file "$OUT/share/ame-shell/bash/bashrc" "$PREFIX/share/ame-shell/bash/bashrc" 644
 install_file "$OUT/share/ame-shell/xdg/xdg-desktop-portal/river-portals.conf" "$PREFIX/share/ame-shell/xdg/xdg-desktop-portal/river-portals.conf" 644
+install_file "$OUT/share/ame-shell/xdg/xdg-desktop-portal-wlr/config" "$PREFIX/share/ame-shell/xdg/xdg-desktop-portal-wlr/config" 644
 # ユーザー設定の例(~/.config/ame-shell/environment・autostart。README を参照)
 install_file "$OUT/share/ame-shell/examples/environment" "$PREFIX/share/ame-shell/examples/environment" 644
 install_file "$OUT/share/ame-shell/examples/autostart" "$PREFIX/share/ame-shell/examples/autostart" 755

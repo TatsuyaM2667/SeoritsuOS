@@ -29,7 +29,10 @@ pub fn main() !u8 {
     const ptr = c.zwlr_virtual_pointer_manager_v1_create_virtual_pointer(mgr orelse return 1, seat) orelse return 1;
     var t: u32 = 1;
     while (args.next()) |cmd| {
-        t += 16;
+        // 本物のポインタと同じ単調時刻(ms)。昔の時刻だと、Chromium は確認のボタンへのクリックを捨てる
+        var ts: std.posix.timespec = undefined;
+        try std.posix.clock_gettime(std.posix.CLOCK.MONOTONIC, &ts);
+        t = @truncate(@as(u64, @intCast(ts.tv_sec)) * 1000 + @as(u64, @intCast(ts.tv_nsec)) / 1_000_000);
         if (std.mem.eql(u8, cmd, "m")) {
             const x = try std.fmt.parseInt(u32, args.next() orelse break, 10);
             const y = try std.fmt.parseInt(u32, args.next() orelse break, 10);

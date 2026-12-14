@@ -114,7 +114,7 @@ FreeBSD のインストーラは次のことまで行います。
 - **カメラ**(ハンド操作): webcamd を入れて有効にし(cuse を読み込む)、webcamd グループへ追加します。USB カメラが `/dev/video0` になります。
 - **顔認証**: ロック画面の顔認証は Linux と同じように使えます(パスワードの照合は setuid の ame-auth、カメラは webcamd。赤外線カメラが要ります)。ログイン画面での顔認証は greetd のとき(`sh scripts/greeter-setup.sh`)だけで、PAM モジュール `pam_ame_face.so` を OpenPAM に組み込みます(`/etc/pam.d/ame-greetd` と `/usr/local/etc/pam.d/ame-greetd`)。SDDM では使えません。
 - **音質**: PulseAudio のサンプリング周波数の変換を高品質に(`~/.config/pulse/daemon.conf` が無いときだけ)。
-- **ツールチェイン**: Zig 0.13 と Odin をソースからビルドします(FreeBSD のパッケージに無いため)。
+- **ツールチェイン**: Zig 0.13 は公式の FreeBSD 用の配布物を取ってきます。Odin は配布物が無いのでソースからビルドします(数分)。
 - **ame のアプリ**: ame-filemanager・kuraokami・seoritsu も入れます。Odin は root がビルドしたもの(`/usr/local/ame-toolchain`)なので、kuraokami の部品は自分用の Odin の置き場に作ります。SDL3・freetype・fontconfig は `/usr/local/lib` のものを使います。
 - **タッチパッド**: I2C(ig4・iichid・hmt)と PS/2(psm の Synaptics / Elantech)の設定をします。
 - **Bluetooth**: ファームウェア(Realtek / Intel)・ng_ubt・hcsecd・sdpd・bthidd を設定します。
@@ -151,7 +151,8 @@ ame-update --no-pkg   # ame-shell だけ(--no-self でパッケージだけ)
 
 - ランチャーで `>` →「アップデート」からも実行できます。
 - 動いている ame-shell は、**窓とワークスペースをそのまま**新しい版に入れ替わります(`ame-ctl restart`)。
-- ソースに自分の変更があるときは `git pull` をせず、今のソースでビルドします。
+- ソースに自分の変更があっても、新しい変更とぶつからなければそのまま更新します。ぶつかるときは止まって、変更のあるファイルを表示します。
+- `Not possible to fast-forward` や「手元のコミットと分岐しています」で止まるのは、2026-11-27 より前に入れた `ame-update` です(リポジトリの履歴を書き直したため)。git clone した場所で 1 度だけ `git stash; git fetch && git reset --hard '@{u}' && sh session/ame-update` を実行してください。手元の変更は `git stash` に残ります。
 - ame のアプリ(ame-filemanager・kuraokami・seoritsu)は GitHub の最新にします。最新がもう入っていれば作り直しません。`ame-update --no-apps` で、アプリには触りません。
 
 ## うまくいかないとき {#trouble}
@@ -160,6 +161,7 @@ ame-update --no-pkg   # ame-shell だけ(--no-self でパッケージだけ)
 |---|---|
 | ログインしてもすぐ戻る | `~/.local/state/ame-shell/session.log`。5 秒以内に終わる失敗が 3 回続くと、次はセーフモードで起動(`rm ~/.local/state/ame-shell/crashloop` で解除) |
 | 画面が出ない(FreeBSD) | `docs/freebsd-test.md`、`sh scripts/check-freebsd-pkgs.sh` |
+| 画面共有ができない | 更新したあと、ログインし直す(画面共有の設定はログインのときに読む)。自分の `~/.config/xdg-desktop-portal-wlr/` があると、そちらが使われる |
 | タッチパッドが動かない(FreeBSD) | `sh scripts/freebsd-touchpad.sh --check` |
 | Bluetooth(FreeBSD) | `sh scripts/freebsd-bluetooth.sh --check` |
 | AirPods が繋がらない(Linux) | `doas sh session/bt-airpods-fix.sh`(BlueZ を BR/EDR 接続に) |

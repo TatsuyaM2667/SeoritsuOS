@@ -175,6 +175,7 @@ ame-character claude-hooks install   # 足す(元のものは settings.json.bak-
 - **API キー**: 会社を選んで「API キーを入れる」から貼り付け(Ctrl+V)て保存します。保存先は `~/.config/ame-shell/ai-keys`(自分だけが読める 0600)。環境変数(`OPENAI_API_KEY`・`ANTHROPIC_API_KEY`・`GEMINI_API_KEY`・`OPENROUTER_API_KEY`・`MOONSHOT_API_KEY` など)でも渡せます。キーは通信の道具(ame-yatagarasu)のコマンドラインに出さず、標準入力から渡します。
 - **会話**: Enter で送信・Shift+Enter で改行・送信中は ■ で止める(Ctrl+C)。返事は届いた分から表示し、見出し・箇条書き・コード・引用を見やすくします。DeepSeek R1 などの「考えている途中」も薄く出します。返事の下の「コピー」でクリップボードへ。＋(Ctrl+L)で新しい会話。会話は `~/.local/state/ame-shell/ai-chat` に残り、ame-shell を読み込み直しても続きから話せます。
 - **録画**: Ctrl+Print で範囲を選んで録画、Ctrl+Shift+Print で GIF に(`~/Videos`。もう一度押すと止める)。
+- **画面共有**: ブラウザや Discord が画面を見せてよいか聞いてくると、見せる画面・窓を選ぶ一覧が下から出ます(Esc で断る)。
 - **クリップボードの履歴**: ランチャーで「>クリップ」(または「クリップボードの履歴」)。前にコピーした文字を選ぶと、もう一度コピーします。覚えるのはメモリの中だけです。
 - **日本語入力**: fcitx5 などで変換しながら入力できます(text-input-v3。変換中の文字は下線、候補の窓は入力位置に出ます)。
 - **画像を送る**: 画像をコピーしてパネルで Ctrl+V、または入力欄の左の画像ボタンでファイルを選びます(1 回に 4 枚まで、送る前は下に小さく並び、× で外せます)。大きい画像は長い辺 1568 px の PNG に縮めてから送ります。Claude・OpenAI 互換の画像入力に対応したモデルで使えます。コーディング CLI には画像のパスを頼みごとに添えます。`ame-ctl ai attach <画像>` でも付けられます。
