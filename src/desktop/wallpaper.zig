@@ -166,7 +166,9 @@ pub const Wallpaper = struct {
         // 出力のリフレッシュレートを超えて描いても見えないので上限にする
         // refresh=0 は「不明」(ヘッドレス等)。60Hz とみなす。
         const refresh: f32 = if (self.out.refresh_mhz <= 0) 60 else @as(f32, @floatFromInt(self.out.refresh_mhz)) / 1000.0;
-        return @min(if (on_ac) cfg.wall_fps else cfg.wall_battery_fps, refresh);
+        const want = if (on_ac) cfg.wall_fps else cfg.wall_battery_fps;
+        // キャラクターがいる間はバッテリーでも 30 を下回らない(12 では動きがカクカクして、震えて見える)
+        return @min(if (self.charVisible()) @max(want, 30) else want, refresh);
     }
 
     fn updateTimer(self: *Wallpaper) void {

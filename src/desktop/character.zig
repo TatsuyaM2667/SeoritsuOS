@@ -15,6 +15,7 @@ const App = appmod.App;
 const Output = appmod.Output;
 const lib = @import("ame_lib");
 const stage = @import("stage.zig");
+const sway = @import("sway.zig");
 const pv = @import("pv.zig");
 const sys = @import("../platform/sys.zig");
 const sjis = @import("../platform/sjis.zig");
@@ -25,6 +26,12 @@ const vmdik = lib.vmdik;
 const vrm = @import("vrm.zig");
 const scene = @import("scene.zig");
 const dir3 = ach.rot.dir3;
+const mul = sway.mul;
+const lerp3 = sway.lerp3;
+const dist3 = sway.dist3;
+const add3 = sway.add3;
+const nearOn = sway.nearOn;
+const blendRot = sway.blendRot;
 const dir3T = ach.rot.dir3T;
 const rotFromTo = ach.rot.rotFromTo;
 const scaleRot = ach.rot.scaleRot;
@@ -50,15 +57,6 @@ const Mat = [16]f32;
 
 fn ident() Mat {
     return .{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
-}
-fn mul(a: Mat, b: Mat) Mat {
-    var r: Mat = undefined;
-    for (0..4) |col| for (0..4) |row| {
-        var s: f32 = 0;
-        for (0..4) |k| s += a[k * 4 + row] * b[col * 4 + k];
-        r[col * 4 + row] = s;
-    };
-    return r;
 }
 fn translate(x: f32, y: f32, z: f32) Mat {
     var m = ident();
@@ -352,8 +350,8 @@ const Task = struct {
     secs: u64 = 0,
 };
 
-/// 手前に出るときの役目: 長いコマンド・AI の作業・一緒に作業(ポモドーロ)・一言・前面の窓に寄り添う
-pub const FrontMode = enum { task, ai, pomo, talk, follow };
+/// 手前に出るときの役目: 長いコマンド・一緒に作業(ポモドーロ)・一言・前面の窓に寄り添う(AI の作業は、裏で横の端末を打つ: aiStage)
+pub const FrontMode = enum { task, pomo, talk, follow };
 
 const Ai = struct {
     session: bool = false,
@@ -432,10 +430,14 @@ const State = struct {
     prof_ok: bool = false,
     /// 揺れ物: 骨 → 揺らす骨の番号(-1 なら揺らさない)・揺らす骨・当たり判定・当たり判定を求めた時刻
     phys_of: []i32 = &.{},
-    phys: []Phys = &.{},
-    colliders: []ach.spring.Collider = &.{},
+    phys: []sway.Bone = &.{},
+    colliders: []sway.Collider = &.{},
     col_src: []ColSrc = &.{},
+    /// 揺らす骨 × 当たり判定ごとの、近づいてよい距離(0 = 当たらない)
+    col_gap: []sway.Gap = &.{},
     col_t: f32 = -1,
+    /// 腕を体から離しておく量(左・右)
+    arm_fix: [2]ArmFix = .{ .{}, .{} },
     /// 流しているモーション(VMD)
     motion: ?Motion = null,
     // 時間
@@ -557,6 +559,10 @@ const State = struct {
     last_bow_ms: u64 = 0,
     last_hover_ms: u64 = 0,
     last_dt: f32 = 0,
+    /// 向き・視線などの、今の速さ(turnTo)
+    turn: struct { facing: f32 = 0, yaw: f32 = 0, pitch: f32 = 0, tilt: f32 = 0, shift: f32 = 0, gait: f32 = 0 } = .{},
+    /// 前のコマの体の位置と向き(揺れ物を運ぶのに使う)
+    body_was: ?Mat = null,
     // 伴侶と水紋の頂点
     fx: std.ArrayListUnmanaged(f32) = .{},
     fx_vao: c.GLuint = 0,
@@ -1004,6 +1010,11 @@ fn approach(v: *f32, to: f32, rate: f32, dt: f32) void {
     v.* += (to - v.*) * (1 - @exp(-dt * rate));
 }
 
+/// approach と同じくらいの時間で着くが、動き出しもなめらか。体や頭の向きに使う(急に回り出すと、髪や服がむちのように振られる)
+fn turnTo(v: *f32, speed: *f32, to: f32, rate: f32, dt: f32) void {
+    sway.settle(v, speed, to, rate * 2, dt);
+}
+
 /// 姿勢(角度はラジアン。左右の組は [左, 右])。基本の姿勢としぐさの姿勢を混ぜて使う
 const Pose = extern struct {
     /// 腕: 前へ, 内へ(Y), 下へ(T ポーズから)
@@ -1099,7 +1110,15 @@ fn gesturePose(g: Gesture, base: Pose, d: f32) Pose {
             // 横の窓(ファイルマネージャー・エディタ)を操作する: 窓の方へ体を向け、右手を前へ伸ばして触れる。
             // エディタはペンを持って書く(手首を小さく動かす)。窓が閉じたら手を下ろす
             const on = ease(d / 0.5) * (1 - ease((d - st.gest_dur + 0.6) / 0.6));
-            if (stage.kind() == .editor) {
+            if (stage.kind() == .terminal) {
+                // 端末: 両手を窓の前へ上げて、左右交互に打つ
+                inline for (.{ L, R }, .{ 1.9, 0.0 }) |k, ph| {
+                    p.arm[k] = mixArr(p.arm[k], [3]f32{ 0.85, 0.3, 1.0 }, on);
+                    p.elbow[k] = mixArr(p.elbow[k], [2]f32{ 0.95 + @sin(d * 1.3 + ph) * 0.05, -0.05 }, on);
+                    p.wrist[k] = mixArr(p.wrist[k], [2]f32{ -0.12 + @sin(d * 12 + ph) * 0.1, @sin(d * 3.1 + ph) * 0.06 }, on);
+                }
+                p.head = .{ -0.12 * on, 0, -0.03 * on };
+            } else if (stage.kind() == .editor) {
                 p.arm[R] = mixArr(p.arm[R], [3]f32{ 1.15, 0.15, 0.9 }, on);
                 p.elbow[R] = mixArr(p.elbow[R], [2]f32{ 0.9 + @sin(d * 2.1) * 0.08, @sin(d * 7) * 0.1 }, on);
                 p.wrist[R] = mixArr(p.wrist[R], [2]f32{ -0.3 + @sin(d * 11) * 0.1, @sin(d * 5) * 0.12 }, on);
@@ -1372,7 +1391,7 @@ fn basePose(t: f32) Pose {
 }
 
 fn localRot(i: usize, t: f32) Mat {
-    if (motionLive()) if (st.motion) |*mt| if (i < mt.rot.len) return mt.rot[i];
+    if (motionLive()) if (st.motion) |*mt| if (i < mt.rot.len) return if (i < st.cloth_w.len and st.cloth_w[i] >= 0) mul(mt.rot[i], clothFollow(i, t)) else mt.rot[i];
     const own = procRot(i, t);
     if (gaitUses(i)) |g| return blendRot(own, g.rot[i], st.gait_w);
     return own;
@@ -1385,43 +1404,15 @@ fn gaitUses(i: usize) ?*Motion {
     return if (i < g.use.len and g.use[i]) g else null;
 }
 
-/// 回転の行列 → 四元数(x y z w。ach.vmd.quatMat の逆)
-fn matQuat(m: Mat) [4]f32 {
-    const tr0 = m[0] + m[5] + m[10];
-    var q: [4]f32 = undefined;
-    if (tr0 > 0) {
-        const s = @sqrt(tr0 + 1) * 2;
-        q = .{ (m[6] - m[9]) / s, (m[8] - m[2]) / s, (m[1] - m[4]) / s, s / 4 };
-    } else if (m[0] > m[5] and m[0] > m[10]) {
-        const s = @sqrt(1 + m[0] - m[5] - m[10]) * 2;
-        q = .{ s / 4, (m[1] + m[4]) / s, (m[8] + m[2]) / s, (m[6] - m[9]) / s };
-    } else if (m[5] > m[10]) {
-        const s = @sqrt(1 + m[5] - m[0] - m[10]) * 2;
-        q = .{ (m[1] + m[4]) / s, s / 4, (m[6] + m[9]) / s, (m[8] - m[2]) / s };
-    } else {
-        const s = @sqrt(1 + m[10] - m[0] - m[5]) * 2;
-        q = .{ (m[8] + m[2]) / s, (m[6] + m[9]) / s, s / 4, (m[1] - m[4]) / s };
-    }
-    return q;
-}
-
-/// 2 つの回転を w の割合で混ぜる(歩き出し・止まるときに、自前の歩きとモーションをつなぐ)
-fn blendRot(a: Mat, b: Mat, w: f32) Mat {
-    if (w >= 0.999) return b;
-    const qa = matQuat(a);
-    var qb = matQuat(b);
-    if (qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3] < 0) for (&qb) |*v| {
-        v.* = -v.*;
+/// 服の根の骨が、脚についていく回転(踊っている間は、モーションの脚の前後の角度から)
+fn clothFollow(i: usize, t: f32) Mat {
+    var a: [2]f32 = .{ st.pose.leg[0][0], st.pose.leg[1][0] };
+    if (motionLive()) if (st.loaded) |l| for (&a, st.bn.legs) |*v, leg| {
+        const d = dir3(boneRot(&l.model, leg orelse return ident(), t), .{ 0, -1, 0 });
+        v.* = std.math.clamp(std.math.atan2(-d[2], @max(-d[1], 0.05)), -1.2, 1.5); // MMD の前は −Z
     };
-    var q: [4]f32 = undefined;
-    var l: f32 = 0;
-    for (0..4) |k| {
-        q[k] = qa[k] * (1 - w) + qb[k] * w;
-        l += q[k] * q[k];
-    }
-    l = @sqrt(@max(l, 1e-12));
-    for (&q) |*v| v.* /= l;
-    return ach.vmd.quatMat(q);
+    const f = a[1] * (1 - st.cloth_t[i]) + a[0] * st.cloth_t[i]; // [左, 右]
+    return rot(if (f > 0) f * st.cloth_w[i] else f * (1 - st.cloth_w[i]), 0, 0);
 }
 
 /// 自前の姿勢(歩く・立つ・しぐさ)の骨の回転
@@ -1432,10 +1423,7 @@ fn procRot(i: usize, t: f32) Mat {
     if (b.upper == i) return rot(p.upper[0], p.upper[1], p.upper[2]);
     if (b.lower == i) return rot(p.lower[0], p.lower[1], p.lower[2]);
     // 服(スカート)の根: 前の布は脚を前へ上げたときに、後ろの布は後ろへ引いたときに、その脚と一緒に回る(脚が服を突き抜けないように)
-    if (i < st.cloth_w.len and st.cloth_w[i] >= 0) {
-        const a = p.leg[1][0] * (1 - st.cloth_t[i]) + p.leg[0][0] * st.cloth_t[i]; // [左, 右]
-        return rot(if (a > 0) a * st.cloth_w[i] else a * (1 - st.cloth_w[i]), 0, 0);
-    }
+    if (i < st.cloth_w.len and st.cloth_w[i] >= 0) return clothFollow(i, t);
     if (b.upper2 == i) return rot(@sin(t * std.math.tau / 4.2 - 0.6) * 0.012, 0, 0);
     // 首と頭で分けて回す(視線・うなずき・しぐさ)
     if (b.neck == i) return rot((p.head[0] + st.pitch - st.nod) * 0.4, (p.head[1] + st.yaw) * 0.4, 0);
@@ -2084,12 +2072,12 @@ fn solveIk(mt: *Motion, m: *const pmx.Model, t: f32) void {
 // 剛体どうしの拘束(ジョイント)までは解かない(shortcut: 揺れの形はばねで近づけるだけ。布が裏返る・からまる所が出たら、ジョイントを読む)
 // ---------------------------------------------------------------------------
 
-const Phys = struct {
-    bone: usize,
-    /// 休んだ姿勢での、根元から先端への向き(モデルの座標、長さ 1)
-    rest: [3]f32,
-    s: ach.spring.Spring,
-};
+/// 休んだ姿勢で、太さの和のこの倍までなら「体のすぐそば」
+const NEAR: f32 = 1.4;
+/// 遊び: 休んだ姿勢よりこれだけ近づくまでは触れていないとみなす(呼吸だけで触れたり離れたりしないように)
+const SLACK: f32 = 0.92;
+/// 髪・ネクタイの先が真下へ垂れる割合。1 なら頭をどう傾けても元の形のまま真下へ
+const HANG: f32 = 0.9;
 
 /// 当たり判定の元(骨と、骨から見た剛体の置き方)。このコマのワールドの位置は st.colliders の同じ番号へ
 const ColSrc = struct {
@@ -2103,8 +2091,8 @@ fn setupPhys(m: *const pmx.Model) void {
     const nb = m.bone_list.len;
     st.phys_of = ca.alloc(i32, nb) catch return;
     @memset(st.phys_of, -1);
-    var ph = std.ArrayListUnmanaged(Phys){};
-    var cols = std.ArrayListUnmanaged(ach.spring.Collider){};
+    var ph = std.ArrayListUnmanaged(sway.Bone){};
+    var cols = std.ArrayListUnmanaged(sway.Collider){};
     var srcs = std.ArrayListUnmanaged(ColSrc){};
     for (m.rigids) |r| {
         if (r.bone < 0 or r.bone >= nb) continue;
@@ -2139,12 +2127,65 @@ fn setupPhys(m: *const pmx.Model) void {
         if (len < 1e-4) continue;
         const radius = if (r.shape == 1) @min(r.size[0], @min(r.size[1], r.size[2])) else r.size[0];
         st.phys_of[bi] = @intCast(ph.items.len);
-        ph.append(ca, .{ .bone = bi, .rest = .{ tail[0] / len, tail[1] / len, tail[2] / len }, .s = .{ .len = len, .radius = @max(radius, 0.02), .mask = r.mask } }) catch return;
+        ph.append(ca, .{ .bone = bi, .rest = .{ tail[0] / len, tail[1] / len, tail[2] / len }, .len = len, .radius = @max(radius, 0.02), .mask = r.mask }) catch return;
     }
     st.phys = ph.toOwnedSlice(ca) catch &.{};
     st.colliders = cols.toOwnedSlice(ca) catch &.{};
     st.col_src = srcs.toOwnedSlice(ca) catch &.{};
     if (st.col_src.len != st.colliders.len) st.colliders.len = 0; // 片方だけ確保できなかったときは当たり判定なし
+    for (st.phys) |*p| {
+        var j = m.bone_list[p.bone].parent;
+        var steps: usize = 0;
+        while (j >= 0 and j < nb and steps < 64) : (steps += 1) {
+            if (st.phys_of[@intCast(j)] >= 0) {
+                p.parent = @intCast(st.phys_of[@intCast(j)]);
+                break;
+            }
+            j = m.bone_list[@intCast(j)].parent;
+        }
+    }
+    // 頭・胸から下がるもの(髪・ネクタイ)は、根元から離れるほど真下へ垂れる。腕の布と、脚に合わせて回すスカートは除く
+    const trunk = st.bn.upper orelse st.bn.neck orelse st.bn.head;
+    for (st.phys) |*p| {
+        if (!under(m, p.bone, trunk) or under(m, p.bone, st.bn.arms[0]) or under(m, p.bone, st.bn.arms[1])) continue;
+        var root = p;
+        while (root.parent) |q| root = &st.phys[q];
+        const far = dist3(m.bone_list[p.bone].pos, m.bone_list[root.bone].pos) / (st.hi[1] - st.lo[1]);
+        p.hang = HANG * @min(1, far / 0.2);
+    }
+    // 近づいてよい距離: 太さの和と、休んだ姿勢での距離の小さい方(モデルの形のままなら押さない)。胴は見た目より細いことが多いので、すぐそばの布は休んだ姿勢の距離を保つ
+    st.col_gap = ca.alloc(sway.Gap, st.phys.len * st.colliders.len) catch return;
+    for (st.phys, 0..) |p, pi| for (st.colliders, st.col_src, 0..) |col, src, ci| {
+        const gap = &st.col_gap[pi * st.colliders.len + ci];
+        gap.* = .{ 0, 0 };
+        if ((p.mask >> @intCast(col.group & 15)) & 1 == 0) continue;
+        // 胸から下がる布(ネクタイ・マフラー)に腕は当てない(腕を組むと、胴との間に挟まれて行き場が無くなり、左右に暴れる)
+        if (under(m, p.bone, st.bn.upper) and !under(m, p.bone, st.bn.neck) and (under(m, src.bone, st.bn.arms[0]) or under(m, src.bone, st.bn.arms[1]))) continue;
+        const torso = st.bn.upper == src.bone or st.bn.upper2 == src.bone or st.bn.lower == src.bone;
+        const bp = m.bone_list[src.bone].pos;
+        const s = mul(translate(bp[0], bp[1], bp[2]), src.local);
+        const a = xform(s, .{ 0, -src.half, 0 });
+        const b = xform(s, .{ 0, src.half, 0 });
+        const h = m.bone_list[p.bone].pos;
+        for (gap, sway.COL_AT) |*g, u| {
+            const q = [3]f32{ h[0] + p.rest[0] * p.len * u, h[1] + p.rest[1] * p.len * u, h[2] + p.rest[2] * p.len * u };
+            const own = dist3(q, nearOn(q, a[0..3].*, b[0..3].*));
+            const thick = col.radius + p.radius;
+            g.* = if (own < thick * @as(f32, if (torso) NEAR else 1)) own * SLACK else thick;
+        }
+    };
+}
+
+/// 骨 i が、骨 top かその子孫か
+fn under(m: *const pmx.Model, i: usize, top: ?usize) bool {
+    const want = top orelse return false;
+    var j: i32 = @intCast(i);
+    var steps: usize = 0;
+    while (j >= 0 and j < m.bone_list.len and steps < 128) : (steps += 1) {
+        if (j == want) return true;
+        j = m.bone_list[@intCast(j)].parent;
+    }
+    return false;
 }
 
 fn freePhys() void {
@@ -2152,10 +2193,12 @@ fn freePhys() void {
     ca.free(st.phys);
     ca.free(st.colliders);
     ca.free(st.col_src);
+    ca.free(st.col_gap);
     st.phys_of = &.{};
     st.phys = &.{};
     st.colliders = &.{};
     st.col_src = &.{};
+    st.col_gap = &.{};
 }
 
 /// 揺らす骨の、このコマの回転(親から見た)。g: 親の変換に、この骨の根元への移動を掛けたもの
@@ -2164,10 +2207,16 @@ fn physRot(m: *const pmx.Model, i: usize, pi: usize, g: Mat, t: f32) Mat {
     const W = mul(translate(st.walk_x, st.walk_y, st.walk_z), rot(0, st.facing, 0));
     const hw = xform(W, .{ g[12], g[13], g[14] });
     const head = [3]f32{ hw[0], hw[1], hw[2] };
-    const dw = dir3(W, dir3(animGlobal(m, i, t), ph.rest)); // 揺れ物を無しにしたときの向き(親の揺れは含めない)
-    const target = [3]f32{ head[0] + dw[0] * ph.s.len, head[1] + dw[1] * ph.s.len, head[2] + dw[2] * ph.s.len };
+    // 揺れ物を無しにしたときの向き(親の揺れは含めず、親が体に押されて曲がったぶんだけ足す)
+    const up = if (ph.parent) |p| blendRot(ident(), st.phys[p].push, sway.PUSH_KEEP) else ident();
     if (st.col_t != t) updateColliders(m, t, W);
-    const tip = ph.s.step(head, target, t, st.colliders);
+    const nc = st.colliders.len;
+    const gaps = if (st.col_gap.len > 0) st.col_gap[pi * nc ..][0..nc] else st.col_gap;
+    const ag = animGlobal(m, i, t);
+    // 重力: 骨の傾き(向きの回転は除く)を、垂れる割合だけ戻す。ダンスのモーションが髪まで動かすときは、その形のまま
+    const keyed = if (st.motion) |*mt| motionLive() and i < mt.track.len and mt.track[i] >= 0 else false;
+    const sag = if (ph.hang > 0 and !keyed) scaleRot(rotFromTo(dir3(ag, .{ 0, 1, 0 }), .{ 0, 1, 0 }), ph.hang) else ident();
+    const tip = ph.step(head, dir3(W, dir3(sag, dir3(ag, ph.rest))), up, t, st.colliders, gaps);
     // 揺れた向き → 親から見た回転(休んだ向きから、今の向きへ)
     const now_m = dir3T(W, .{ tip[0] - head[0], tip[1] - head[1], tip[2] - head[2] });
     return rotFromTo(ph.rest, norm(dir3T(g, now_m)));
@@ -2257,16 +2306,32 @@ fn boneGlobal(m: *const pmx.Model, i: usize, t: f32) Mat {
         const pb = m.bone_list[p].pos;
         break :blk mul(boneGlobal(m, p, t), translate(b.pos[0] - pb[0] + off[0], b.pos[1] - pb[1] + off[1], b.pos[2] - pb[2] + off[2]));
     } else translate(b.pos[0] + off[0], b.pos[1] + off[1], b.pos[2] + off[2]);
-    const sway = if (st.app) |app| app.cfg.char_sway else false; // 揺れ物は設定でオンにしたときだけ
-    st.global[i] = mul(g, if (sway and i < st.phys_of.len and st.phys_of[i] >= 0) physRot(m, i, @intCast(st.phys_of[i]), g, t) else boneRot(m, i, t));
+    const on = if (st.app) |app| app.cfg.char_sway else false; // 揺れ物は設定でオンにしたときだけ
+    st.global[i] = mul(g, if (on and i < st.phys_of.len and st.phys_of[i] >= 0) physRot(m, i, @intCast(st.phys_of[i]), g, t) else boneRot(m, i, t));
     return st.global[i];
 }
 
-/// 腕が体や服に埋まっていたら、埋まった向きの逆へ腕を少しずつ出す(前に埋まれば前へ、横なら外へ開く)。
+/// 腕が体や服に埋まらないように出しておく量(ラジアン)。毎コマ決め直すと、埋まり具合の境目で腕が震えるので、
+/// 覚えておいて少しずつ変える。戻すのは離れてしばらくしてから。戻してまた埋まったら、次に戻すまでを延ばす
+/// (戻す・出すを繰り返さないように。しぐさが変わったら初めから)
+const ArmFix = struct {
+    v: f32 = 0,
+    speed: f32 = 0,
+    /// 出す向き(0 = 横, 1 = 前, -1 = 後ろ)。出している間は変えない
+    dir: f32 = 0,
+    gest: Gesture = .none,
+    /// 埋まっていない秒数と、戻し始めるまでの秒数
+    clear: f32 = 0,
+    wait: f32 = ARM_WAIT,
+};
+const ARM_WAIT: f32 = 0.4;
+const ARM_OUT: f32 = 0.05;
+const ARM_IN: f32 = 0.01;
+
+/// 腕が体や服に埋まっていたら、埋まった向きの逆へ腕を出す(前に埋まれば前へ、横なら外へ開く)。
 /// 体の太さは休んだ姿勢で測った楕円なので、点を胴・腰の骨の動きで休んだ姿勢へ戻してから比べる
 fn resolveArms(m: *const pmx.Model, t: f32) void {
-    // 浮くしぐさは前腕を胸の上に置く形。楕円の近似では「触れている」と「埋まっている」を分けられないので見ない
-    if (!st.prof_ok or st.gest == .float) return;
+    if (!st.prof_ok) return;
     const b = st.bn;
     const frames = [_]?usize{ b.lower, b.upper, b.upper2 };
     // 骨ごとの受け持ちの高さ: 腰 〜 上半身 〜 上半身2 〜 首
@@ -2274,57 +2339,63 @@ fn resolveArms(m: *const pmx.Model, t: f32) void {
     const top = (if (b.neck) |n| m.bone_list[n].pos[1] else st.hi[1]) - H * 0.05; // 鎖骨より上(あご・胸元に手を添える所)は見ない
     var cut: [4]f32 = .{ st.lo[1], 0, 0, top };
     for (frames[1..], 1..) |fr, k| cut[k] = if (fr) |i| m.bone_list[i].pos[1] else cut[k - 1];
-    var total = [2]f32{ 0, 0 }; // 1 コマで動かす量の上限(しぐさの形を崩しすぎないように)
-    var iter: usize = 0;
-    while (iter < 4) : (iter += 1) {
-        @memset(st.done, false);
-        @memset(st.adone, false);
-        for (frames) |fr| if (fr) |i| {
-            _ = boneGlobal(m, i, t);
+    for (&st.arm_fix, 0..) |*f, k| if (f.dir == 0) {
+        st.pose.arm[k][2] -= f.v;
+    } else {
+        st.pose.arm[k][0] += f.dir * f.v;
+    };
+    @memset(st.done, false);
+    @memset(st.adone, false);
+    for (frames) |fr| if (fr) |i| {
+        _ = boneGlobal(m, i, t);
+    };
+    for (&st.arm_fix, 0..) |*f, k| {
+        const sh = b.arms[k] orelse continue;
+        const el = b.elbows[k] orelse continue;
+        const wr = b.wrists[k] orelse continue;
+        const ps = bonePos(sh).?;
+        _ = boneGlobal(m, wr, t);
+        const pe = bonePos(el).?;
+        const pw = bonePos(wr).?;
+        var pts: [5][3]f32 = undefined;
+        for (&pts, [_]f32{ 0.5, 1, 1.5, 2, 2.45 }) |*q, u| q.* = if (u <= 1) lerp3(ps, pe, u) else lerp3(pe, pw, u - 1);
+        // 一番深く埋まった点(外にいれば負)と、その向き
+        var worst: f32 = -1;
+        var dir: f32 = 0;
+        // 浮くしぐさは前腕を胸の上に置く形。楕円の近似では「触れている」と「埋まっている」を分けられないので見ない
+        if (st.gest != .float) for (pts) |q| for (frames, 0..) |fr, fi| {
+            const bi = fr orelse continue;
+            const r = invRigid(skinMat(m, bi), q);
+            if (r[1] < cut[fi] or r[1] >= cut[fi + 1]) continue;
+            const ring = st.prof[@intFromFloat(std.math.clamp((r[1] - st.lo[1]) / H * PROF_N, 0, PROF_N - 1))];
+            if (ring.rx <= 0 or ring.rz <= 0) continue;
+            const margin = H * 0.018; // 腕の太さのぶん(点は骨の芯なので)
+            const dx = (r[0] - ring.cx) / (ring.rx + margin);
+            const dz = (r[2] - ring.cz) / (ring.rz + margin);
+            if (dz > @abs(dx)) continue; // 背中側は見ない(後ろで手を組むと背中のリボンに触れるのは自然)。体の横に垂れた腕は肩ごと少し後ろにあるので、横は見る
+            const pen = 1 - @sqrt(dx * dx + dz * dz);
+            if (pen > worst) {
+                worst = pen;
+                // はっきり横なら外へ開き、それ以外は前へ出す(体の前で手を重ねる形を、外へ開いて崩さないように。MMD の前は −Z)
+                dir = if (@abs(dx) > 1.5 * @abs(dz)) 0 else if (dz < 0) 1 else -1;
+            }
         };
-        var moved = false;
-        for (0..2) |k| {
-            const sh = b.arms[k] orelse continue;
-            const el = b.elbows[k] orelse continue;
-            const wr = b.wrists[k] orelse continue;
-            const ps = bonePos(sh).?;
-            _ = boneGlobal(m, wr, t);
-            const pe = bonePos(el).?;
-            const pw = bonePos(wr).?;
-            var pts: [5][3]f32 = undefined;
-            for (&pts, [_]f32{ 0.5, 1, 1.5, 2, 2.45 }) |*q, u| q.* = if (u <= 1) lerp3(ps, pe, u) else lerp3(pe, pw, u - 1);
-            // 一番深く埋まった点と、その向き(0 = 横, 1 = 前, -1 = 後ろ)
-            var worst: f32 = 0;
-            var dir: f32 = 0;
-            for (pts) |q| for (frames, 0..) |fr, fi| {
-                const bi = fr orelse continue;
-                const r = invRigid(skinMat(m, bi), q);
-                if (r[1] < cut[fi] or r[1] >= cut[fi + 1]) continue;
-                const ring = st.prof[@intFromFloat(std.math.clamp((r[1] - st.lo[1]) / H * PROF_N, 0, PROF_N - 1))];
-                if (ring.rx <= 0 or ring.rz <= 0) continue;
-                const margin = H * 0.018; // 腕の太さのぶん(点は骨の芯なので)
-                const dx = (r[0] - ring.cx) / (ring.rx + margin);
-                const dz = (r[2] - ring.cz) / (ring.rz + margin);
-                if (dz > @abs(dx)) continue; // 背中側は見ない(後ろで手を組むと背中のリボンに触れるのは自然)。体の横に垂れた腕は肩ごと少し後ろにあるので、横は見る
-                const pen = 1 - @sqrt(dx * dx + dz * dz);
-                if (pen > worst) {
-                    worst = pen;
-                    // はっきり横なら外へ開き、それ以外は前へ出す(体の前で手を重ねる形を、外へ開いて崩さないように。MMD の前は −Z)
-                    dir = if (@abs(dx) > 1.5 * @abs(dz)) 0 else if (dz < 0) 1 else -1;
-                }
-            };
-            if (worst <= 0.02 or total[k] >= 0.45) continue;
-            const step = @min(@min(0.25, worst * 0.6), 0.45 - total[k]);
-            total[k] += step;
-            if (dir == 0) st.pose.arm[k][2] -= step else st.pose.arm[k][0] += dir * step;
-            moved = true;
+        // しぐさが変わって出す向きも変わったら、いったん戻してから出し直す
+        const turn = f.gest != st.gest and f.dir != dir and worst > ARM_OUT and f.v >= 0.005;
+        if (f.v < 0.005) f.dir = dir;
+        if (!turn and f.gest != st.gest) {
+            f.gest = st.gest;
+            f.wait = ARM_WAIT;
         }
-        if (!moved) break;
+        if (worst > ARM_OUT) {
+            if (f.clear > f.wait and f.v > 0) f.wait *= 4;
+            f.clear = 0;
+        } else f.clear += st.last_dt;
+        const want: f32 = if (turn) -1.2 else if (worst > ARM_OUT) @min(1.5, (worst - ARM_OUT) * 8) else if (worst < ARM_IN and f.clear > f.wait) -@min(0.5, (ARM_IN - worst) * 2) else 0;
+        approach(&f.speed, want, 8, st.last_dt);
+        f.v = std.math.clamp(f.v + f.speed * st.last_dt, 0, 0.45); // しぐさの形を崩しすぎないように
+        if (f.v == 0 or f.v == 0.45) f.speed = 0;
     }
-}
-
-fn lerp3(a: [3]f32, b: [3]f32, u: f32) [3]f32 {
-    return .{ a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u };
 }
 
 /// 今の姿勢の、休んだ姿勢からの変換(回転と移動だけ)
@@ -2346,6 +2417,13 @@ fn pose(m: *const pmx.Model, t: f32) void {
         resolveArms(m, t);
         sampleGait(m, t);
     }
+    // 体が歩く・回るぶんは、揺れ物もおおかた一緒に運ぶ(全部を慣性にすると、向きを変えるたびに大きく振られる)
+    const body = mul(translate(st.walk_x, st.walk_y, st.walk_z), rot(0, st.facing, 0));
+    if (st.body_was) |was| for (st.phys) |*p| {
+        const q = xform(body, invRigid(was, p.tip));
+        p.tip = lerp3(p.tip, q[0..3].*, 0.85);
+    };
+    st.body_was = body;
     @memset(st.done, false);
     @memset(st.adone, false);
     for (m.bone_list, 0..) |b, i| {
@@ -2379,12 +2457,11 @@ fn calmNow() f32 {
     return std.math.clamp(v, 0, 1);
 }
 
-/// いま手前で座って作業しているか(長いコマンド・AI が考えている・一緒に作業の作業中)
+/// いま手前で座って作業しているか(長いコマンド・一緒に作業の作業中)
 fn seatedNow() bool {
     const m = st.mode orelse return false;
     return switch (m) {
         .task => st.task.active,
-        .ai => st.ai.state == .think,
         .pomo => st.pomo.phase == .work,
         // 寄り添うとき: 入力が続いている間は隣で一緒にキーを打つ。手が止まって少したったら立って窓を覗き込む
         .follow => st.act.active or loop.nowMs() -| st.act.idle_since_ms < 15_000,
@@ -2392,12 +2469,35 @@ fn seatedNow() bool {
     };
 }
 
+/// AI(Claude Code など)が動いている間: 壁紙の上に立ったまま、横に端末を開いて打つ。ファイルの操作が来たら、そちらを終えてから戻る
+fn aiStage(t: f32, now: u64) void {
+    const ai = &st.ai;
+    if (ai.done_ms != 0 and now -| ai.done_ms >= STAY_AFTER_MS) ai.done_ms = 0;
+    if (ai.state == .idle and ai.done_ms == 0) {
+        if (stage.kind() == .terminal and stage.active(t)) stage.close(t);
+        return;
+    }
+    if (stage.busy(t) and stage.kind() != .terminal) return;
+    var b: [64]u8 = undefined;
+    const secs = (now -| ai.since_ms) / 1000;
+    const note = switch (ai.state) {
+        .idle => "返事が届きました",
+        .ask => "確認を待っています",
+        .think => std.fmt.bufPrint(&b, "作業中 {d}:{d:0>2}", .{ secs / 60, secs % 60 }) catch "",
+    };
+    stage.terminal(ai.name[0..ai.name_len], note, ai.state == .think, t);
+    if (ai.state == .think and st.gest != .operate and st.gest != .strike and st.gest != .peek) {
+        st.walking = false;
+        startGesture(.operate, t);
+    }
+}
+
 /// 1 コマ分の振る舞い。look: カーソルの方の角度(yaw, pitch)。xmin…xmax: 歩ける範囲。front: 手前に出ているときの役目
 fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk: bool, front: ?FrontMode) void {
     if (motionLive()) { // モーションを流している間は、歩かず・しぐさもせず、こちらを向いて
         st.last_dt = dt;
         st.walking = false;
-        approach(&st.facing, 0, 1.4, dt);
+        turnTo(&st.facing, &st.turn.facing, 0, 1.4, dt);
         return;
     }
     const r = st.rng.random();
@@ -2415,6 +2515,7 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         st.placed = true;
         st.idle_until = t + tr().idle[0] * 0.5 + r.float(f32) * 4;
     }
+    if (!desk) aiStage(t, now);
     // 座って作業する姿勢。終わったら静かにうなずく(失敗したときは少し俯く)
     approach(&st.work, if (seatedNow()) 1 else 0, 3, dt);
     st.nod = 0;
@@ -2455,7 +2556,7 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
     }
     if (st.walking and st.own_glide) {
         // 浮いて滑る: 体ごとゆっくり向きを変え(足踏みしない)、一呼吸おいてから、潮の満ち引きのような加減速で
-        approach(&st.facing, walkFacing(st.target_x - st.walk_from, st.target_z - st.walk_zfrom) * (0.95 / (std.math.pi / 2.0)), 1.4, dt);
+        turnTo(&st.facing, &st.turn.facing, walkFacing(st.target_x - st.walk_from, st.target_z - st.walk_zfrom) * (0.95 / (std.math.pi / 2.0)), 1.4, dt);
         const p = std.math.clamp((t - st.walk_t0 - 0.8) / @max(st.walk_dur, 0.5), 0, 1);
         st.walk_x = st.walk_from + (st.target_x - st.walk_from) * (1 - @cos(p * std.math.pi)) / 2;
         st.walk_z = st.walk_zfrom + (st.target_z - st.walk_zfrom) * (1 - @cos(p * std.math.pi)) / 2;
@@ -2469,9 +2570,10 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         const dz = st.target_z - st.walk_z;
         const dist = std.math.hypot(dx, dz);
         // 向きを変える間は、その場で小さく足踏みする(奥へ歩くときは背中を見せる)
-        const want = walkFacing(dx, dz) * (1.35 / (std.math.pi / 2.0));
+        // 着く間際は向きを変えない(残りの距離が 0 になると、向きが急に正面へ飛ぶ)
+        const want = if (dist > H * 0.005) walkFacing(dx, dz) * (1.35 / (std.math.pi / 2.0)) else st.facing;
         const before = st.facing;
-        approach(&st.facing, want, 4, dt);
+        turnTo(&st.facing, &st.turn.facing, want, 2.5, dt);
         const turning = @abs(want - st.facing) > 0.3;
         // 歩き出しはだんだん速く、着く手前でゆっくりに
         const target_stride: f32 = if (turning) 0.25 else std.math.clamp(dist / (H * 0.3), 0.35, 1);
@@ -2507,7 +2609,7 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         // 横の窓(ファイルマネージャー・エディタ)を操作する間は、窓の方へ体を向ける(顔は見えるくらいに)
         if (st.gest == .operate) face = -0.85 * st.stage_side;
         const before = st.facing;
-        approach(&st.facing, face, if (st.own_glide) 1.4 else 2.5, dt);
+        turnTo(&st.facing, &st.turn.facing, face, if (st.own_glide) 1.4 else 2, dt);
         if (!st.own_glide) st.phase += @abs(st.facing - before) * 2.0;
     }
     // 浮くしぐさ: 体ごと右回りに回る
@@ -2518,8 +2620,8 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         st.shift_to = if (r.boolean()) 0.4 + r.float(f32) * 0.6 else -(0.4 + r.float(f32) * 0.6);
         st.shift_at = t + (4 + r.float(f32) * 6) * slow;
     }
-    approach(&st.shift, if (st.stride > 0.2 or st.glide > 0.2) 0 else st.shift_to, 1.2, dt);
-    approach(&st.gait_w, if (st.gait != null and st.walking and st.stride > 0.02) 1 else 0, 6, dt); // 歩きのモーションへ、なめらかに切り替える
+    turnTo(&st.shift, &st.turn.shift, if (st.stride > 0.2 or st.glide > 0.2) 0 else st.shift_to, 1.2, dt);
+    turnTo(&st.gait_w, &st.turn.gait, if (st.gait != null and st.walking and st.stride > 0.02) 1 else 0, 3, dt); // 歩きのモーションへ、なめらかに切り替える
     if (t > st.glance_at) {
         st.glance = .{ (r.float(f32) - 0.5) * 1.0, (r.float(f32) - 0.4) * 0.25 };
         st.glance_until = t + 0.8 + r.float(f32) * 1.4;
@@ -2529,7 +2631,7 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         st.tilt_to = if (r.float(f32) < tr().tilt) (r.float(f32) - 0.5) * 0.24 else 0;
         st.tilt_at = t + (5 + r.float(f32) * 8) * slow;
     }
-    approach(&st.tilt, st.tilt_to, 2, dt);
+    turnTo(&st.tilt, &st.turn.tilt, st.tilt_to, 2, dt);
 
     // 窓が閉じたら、操作の手を下ろして終える
     if (st.gest == .operate and !stage.busy(t)) st.gest_dur = @min(st.gest_dur, t - st.gest_t + 0.6);
@@ -2601,7 +2703,7 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
             ty = 0.15;
             tp = 0.2;
         }
-    } else if (done_ms != 0 or now < st.poke_until_ms or front == .talk or (front == .ai and st.ai.state == .ask)) {
+    } else if (done_ms != 0 or now < st.poke_until_ms or front == .talk or st.ai.state == .ask) {
         ty = 0; // こちらを向く
         tp = 0;
     } else if (front == .follow) {
@@ -2630,8 +2732,8 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
     const gw = gestureWeight(t);
     ty *= 1 - gw;
     tp *= 1 - gw;
-    approach(&st.yaw, std.math.clamp(ty, -0.65, 0.65), 3.5, dt);
-    approach(&st.pitch, std.math.clamp(tp, -0.4, 0.4), 3.5, dt);
+    turnTo(&st.yaw, &st.turn.yaw, std.math.clamp(ty, -0.65, 0.65), 3.5, dt);
+    turnTo(&st.pitch, &st.turn.pitch, std.math.clamp(tp, -0.4, 0.4), 3.5, dt);
 
     // ---- 姿勢: 基本(歩く・立つ・浮く)→ しぐさ → 秘書の作業 の順に混ぜる ----
     var p = basePose(t);
@@ -3226,7 +3328,7 @@ fn hasModel(app: *App) bool {
 }
 
 fn isBig(m: FrontMode) bool {
-    return m == .task or m == .ai;
+    return m == .task;
 }
 
 /// 端末・エディタの窓か(寄り添うのは、入力が続いていて前面がこれらのとき)
@@ -3260,13 +3362,9 @@ fn wantFront(app: *App) ?FrontMode {
     if (!hasModel(app)) return null;
     if (dancing()) return null; // 踊っている間は手前のパネルを片付ける(踊り終えたら onTimer の sync で戻す)
     const now = loop.nowMs();
-    if (st.task.active and now -| st.task.start_ms >= SHOW_AFTER_MS and !stage.busy(st.time)) return .task; // 横の窓で操作している間は、手前に出ない
+    if (st.task.active and now -| st.task.start_ms >= SHOW_AFTER_MS and (stage.kind() == .terminal or !stage.busy(st.time))) return .task; // 横の窓で操作している間は、手前に出ない
     if (st.task.done_ms != 0 and now -| st.task.done_ms < STAY_AFTER_MS) return .task;
-    if (app.cfg.char_ai) {
-        if (st.ai.state == .think and now -| st.ai.since_ms >= SHOW_AFTER_MS) return .ai;
-        if (st.ai.state == .ask) return .ai;
-        if (st.ai.done_ms != 0 and now -| st.ai.done_ms < STAY_AFTER_MS) return .ai;
-    }
+    if (st.ai.state != .idle or st.ai.done_ms != 0) return null; // 裏で端末を打っている(aiStage)
     if (st.pomo.on) return .pomo;
     if (st.talk.until_ms > now) return .talk;
     if (app.cfg.char_follow and followWanted(now) and focusedCoding(app) != null and !stage.active(st.time)) return .follow;
@@ -3289,7 +3387,6 @@ fn sync(app: *App) void {
         closeFront(app);
         st.closing_ms = 0;
         if (st.task.done_ms != 0 and now -| st.task.done_ms >= STAY_AFTER_MS) st.task.done_ms = 0;
-        if (st.ai.done_ms != 0 and now -| st.ai.done_ms >= STAY_AFTER_MS) st.ai.done_ms = 0;
     }
     reschedule(app);
 }
@@ -3304,7 +3401,6 @@ fn reschedule(app: *App) void {
     };
     if (st.task.active) Add.at(&next, st.task.start_ms + SHOW_AFTER_MS, now);
     if (st.task.done_ms != 0) Add.at(&next, st.task.done_ms + STAY_AFTER_MS, now);
-    if (st.ai.state == .think) Add.at(&next, st.ai.since_ms + SHOW_AFTER_MS, now);
     if (st.ai.done_ms != 0) Add.at(&next, st.ai.done_ms + STAY_AFTER_MS, now);
     if (st.pomo.on) Add.at(&next, st.pomo.end_ms, now);
     Add.at(&next, st.talk.until_ms, now);
@@ -3505,11 +3601,13 @@ pub fn aiEvent(app: *App, ev: []const u8, name: []const u8) bool {
         st.ai.done_ms = 0;
     } else if (eq(u8, ev, "ask")) {
         st.ai.hooks = true;
+        // 裏にいると気づけないので、通知でも知らせる
+        if (st.ai.state != .ask) app.notifs.post(who(), "確認を待っています", st.ai.name[0..st.ai.name_len], 0);
         st.ai.state = .ask;
         st.ai.since_ms = now;
         st.poke_until_ms = now + 3500; // 伴侶がこちらを突いて知らせる
     } else if (eq(u8, ev, "done") or eq(u8, ev, "end")) {
-        if (st.mode == .ai and st.desk != null and st.ai.state != .idle) st.ai.done_ms = now;
+        if (st.ai.state != .idle) st.ai.done_ms = now;
         st.ai.state = .idle;
         if (eq(u8, ev, "end")) {
             st.ai.session = false;
@@ -3518,6 +3616,7 @@ pub fn aiEvent(app: *App, ev: []const u8, name: []const u8) bool {
     } else return false;
     if (st.ai.name_len == 0) st.ai.name_len = copyLabel(&st.ai.name, "Claude Code");
     sync(app);
+    for (app.outputs.items) |o| if (o.wall) |w| w.characterChanged();
     return true;
 }
 
@@ -3576,7 +3675,7 @@ fn onResumed(data: ?*anyopaque, _: ?*c.struct_ext_idle_notification_v1) callconv
 /// 前面の窓が変わった(WM から)・入力が戻った: 端末やエディタなら、寄り添うまでの時間を数え始める
 pub fn focusChanged(app: *App) void {
     // 横の窓は、端末・エディタ以外の窓へ移ったら閉じる(他の作業を始めた)
-    if (stage.active(st.time)) if (app.wm) |w| if (focusedOut(app)) |o| if (w.focusedRectOn(o)) |fr| if (!isCodingApp(fr.app_id)) {
+    if (stage.active(st.time) and stage.kind() != .terminal) if (app.wm) |w| if (focusedOut(app)) |o| if (w.focusedRectOn(o)) |fr| if (!isCodingApp(fr.app_id)) {
         stage.close(st.time);
         for (app.outputs.items) |op| if (op.wall) |wl| wl.characterChanged();
     };
@@ -3724,18 +3823,6 @@ fn panel(app: *App, s: *Surface, cv: *gfx.Canvas, cam: Cam, alpha: f32, m: Front
                 std.fmt.bufPrint(&tb, "完了 {d}:{d:0>2}", .{ secs / 60, secs % 60 }) catch ""
             else
                 std.fmt.bufPrint(&tb, "失敗(終了コード {d})", .{st.task.code}) catch "";
-        },
-        .ai => {
-            title = st.ai.name[0..st.ai.name_len];
-            const secs = (now -| st.ai.since_ms) / 1000;
-            if (st.ai.done_ms != 0) {
-                acc = anim.Color.hex(0x5ee6a0);
-                full = true;
-                status = "返事が届きました";
-            } else if (st.ai.state == .ask) {
-                status = "確認を待っています";
-                progress = 1;
-            } else status = std.fmt.bufPrint(&tb, "考えています… {d}:{d:0>2}", .{ secs / 60, secs % 60 }) catch "";
         },
         .pomo => {
             const work = st.pomo.phase == .work;
@@ -4472,14 +4559,6 @@ fn fxOn(app: *App) [2]bool {
     return .{ app.cfg.char_companion and !lite and st == &st_main and !dancing(), app.cfg.char_ripple and !lite }; // 伴侶は本人にだけ。踊っている間は視点の邪魔になるので出さない
 }
 
-fn dist3(a: [3]f32, b: [3]f32) f32 {
-    return @sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
-}
-
-fn add3(a: [3]f32, b: [3]f32, k: f32) [3]f32 {
-    return .{ a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k };
-}
-
 /// 伴侶の行き先(ワールド座標)。いつもは肩のそば、作業中はパネルの周り、知らせるときはこちらへ
 fn companionTarget(model: Mat, H: f32, t: f32) [3]f32 {
     const now = loop.nowMs();
@@ -4507,7 +4586,7 @@ fn companionTarget(model: Mat, H: f32, t: f32) [3]f32 {
             return .{ tip[0], tip[1], tip[2] };
         };
     }
-    if (st.desk != null and (st.work > 0.3 or st.mode == .ai)) {
+    if (st.desk != null and st.work > 0.3) {
         // パネル(頭の上)の下、頭と肩の周りを漂う
         const a = t * 0.9;
         return .{ h[0] + @cos(a) * H * 0.2, h[1] - H * 0.04 + @sin(a * 1.7) * H * 0.03, h[2] + @sin(a) * H * 0.1 - H * 0.05 };

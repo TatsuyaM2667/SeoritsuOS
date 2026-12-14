@@ -30,6 +30,7 @@ test {
     _ = @import("desktop/fm1.zig");
     _ = @import("desktop/vrm.zig");
     _ = @import("desktop/stage.zig");
+    _ = @import("desktop/sway.zig");
     _ = @import("core/events.zig");
 }
 

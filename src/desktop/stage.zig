@@ -3,6 +3,7 @@
 //   ls: 中身を 1 つずつ並べる / rm: 触れたファイルがほどけて消える / mv・cp: ファイルを運ぶ(cp は元も残る)
 //   mkdir・touch: 新しいフォルダ・ファイルが生まれる / git commit・push: 中身が光って上へ送られる
 //   エディタ(vim など): そのファイルを紙に開き、ペンで 1 行ずつ書き直す。閉じたら読み直し、変わった行を光らせる
+//   AI(Claude Code など): 端末を開き、考えている間は打ち続ける(terminal)
 // 中身は本物(フォルダの一覧・ファイルの先頭の行)。キャラクターの指先(ペン先)から、触れている所へ光の線を引く。
 // 窓の場所・指先の位置・時刻は character.zig が渡す。この部品は Wayland にも GL にも触れない(Canvas に描くだけ)
 const std = @import("std");
@@ -18,7 +19,7 @@ const NAME = 64;
 const LINES = 12;
 const COLS = 96;
 
-pub const Kind = enum { files, editor };
+pub const Kind = enum { files, editor, terminal };
 
 const Listing = struct {
     dir: [512]u8 = undefined,
@@ -137,6 +138,11 @@ const State = struct {
     file_len: usize = 0,
     before: Paper = .{},
     after: Paper = .{},
+    /// 端末: 今の様子・打っているか・打ち始めた時刻
+    note: [64]u8 = undefined,
+    note_len: usize = 0,
+    typing: bool = false,
+    type_t: f32 = 0,
     /// 触れている所(窓の中の座標)。draw で決める
     touch: ?[2]f32 = null,
 };
@@ -150,8 +156,8 @@ pub fn active(t: f32) bool {
     if (!s.on) return false;
     // 終わったあとも、端末で作業している間は開いたまま(閉じるのは close: 端末・エディタ以外の窓へ移ったとき)
     if (s.closing_t > 0 and t - s.closing_t > 0.4) s.on = false;
-    if (s.end_t == 0 and s.op != .write and t - s.t0 > 8) s.on = false; // 終わりを送らない古いシェル
-    if (!(s.op == .write and s.end_t == 0) and t - @max(s.t0, s.end_t) > KEEP) s.on = false; // エディタを開いている間は別。何も打たないまま長くたった(窓の切り替えが分からない River 0.3 など)
+    if (s.end_t == 0 and s.kind == .files and t - s.t0 > 8) s.on = false; // 終わりを送らない古いシェル
+    if (!(s.kind != .files and s.end_t == 0) and t - @max(s.t0, s.end_t) > KEEP) s.on = false; // エディタを開いている間は別。何も打たないまま長くたった(窓の切り替えが分からない River 0.3 など)
     return s.on;
 }
 
@@ -160,8 +166,20 @@ pub fn close(t: f32) void {
     if (s.on and s.closing_t == 0) s.closing_t = t;
 }
 
+/// AI の端末を開く・続ける(character.zig が、AI が動いている間は毎コマ呼ぶ)。label: 道具の名前、note: 今の様子、typing: 打っているか
+pub fn terminal(label: []const u8, note: []const u8, typing: bool, t: f32) void {
+    if (!active(t) or s.kind != .terminal or s.closing_t > 0) s = .{ .on = true, .kind = .terminal, .t0 = t };
+    s.arg_lens[0] = @intCast(@min(label.len, NAME));
+    @memcpy(s.args[0][0..s.arg_lens[0]], label[0..s.arg_lens[0]]);
+    s.note_len = @min(note.len, s.note.len);
+    @memcpy(s.note[0..s.note_len], note[0..s.note_len]);
+    if (typing and !s.typing) s.type_t = t;
+    s.typing = typing;
+}
+
 /// 操作している最中か(コマンドの間と、終わってからの切り替えの間)。キャラクターが手を伸ばすのはこの間だけ
 pub fn busy(t: f32) bool {
+    if (s.kind == .terminal) return active(t) and s.closing_t == 0 and s.typing;
     return active(t) and s.closing_t == 0 and (s.end_t == 0 or t - s.end_t < lingerAfterEnd());
 }
 
@@ -296,6 +314,7 @@ pub fn draw(app: *App, cv: *gfx.Canvas, x: f32, y: f32, w: f32, h: f32, hand: ?[
     switch (s.kind) {
         .files => drawFiles(app, cv, x, y, w, h, acc, t),
         .editor => drawEditor(app, cv, x, y, w, h, acc, t),
+        .terminal => drawTerminal(app, cv, x, y, w, h, acc, t),
     }
     // 指先(ペン先)から触れている所へ、光の線
     if (busy(t)) if (hand) |hp| if (s.touch) |tp| {
@@ -491,6 +510,37 @@ fn drawEditor(app: *App, cv: *gfx.Canvas, x: f32, y: f32, w: f32, h: f32, acc: C
     }
 }
 
+/// AI の端末: 打った行が光の帯で下から積もっていく(中身の文字は分からないので、文字らしいものは書かない)
+fn drawTerminal(app: *App, cv: *gfx.Canvas, x: f32, y: f32, w: f32, h: f32, acc: Color, t: f32) void {
+    const fg = theme.text(app);
+    cv.rect(x + 6, y + 38, w - 12, h - 44, 11, Color.hex(0x05070d).alpha(0.55));
+    for ([_]u32{ 0xff6b6b, 0xffd479, 0x5ee6a0 }, 0..) |col, i| cv.rect(x + 16 + 15 * @as(f32, @floatFromInt(i)), y + 16, 9, 9, 4.5, Color.hex(col).alpha(0.85));
+    _ = cv.text(x + 68, y + 26, 13, fg, arg(0), .{ .bold = true, .max_w = w * 0.45 });
+    _ = cv.text(x + w - 16, y + 26, 12, acc, s.note[0..s.note_len], .{ .alignment = .right });
+    const lh: f32 = 18;
+    const per: f32 = 1.3; // 1 行を打つ秒数
+    const rows: usize = @intFromFloat(@max(2, (h - 66) / lh));
+    const at = if (s.typing) @max(t - s.type_t - 0.6, 0) / per else 0;
+    const cur: usize = @intFromFloat(at);
+    const first = cur -| (rows - 1);
+    for (first..cur + 1) |n| {
+        const yy = y + 60 + lh * @as(f32, @floatFromInt(n - first));
+        // 行ごとに決まった長さと字下げ(番号から作る)
+        const hash = std.hash.Wyhash.hash(7, std.mem.asBytes(&n));
+        const indent: f32 = @floatFromInt(hash % 3 * 14);
+        const full = (w - 70 - indent) * (0.3 + 0.7 * @as(f32, @floatFromInt(hash >> 8 & 255)) / 255);
+        const done = n < cur;
+        const len = if (done) full else full * (at - @floor(at));
+        if (n % 4 == 0) _ = cv.text(x + 16, yy + 4, 12, acc, "❯", .{});
+        cv.rect(x + 32 + indent, yy - 3, len, 6, 3, if (n % 4 == 0) acc.alpha(0.75) else fg.alpha(0.38));
+        if (!done) {
+            // カーソル(打っていない間は点滅)と、指の触れる所
+            if (s.typing or @mod(t, 1.1) < 0.6) cv.rect(x + 34 + indent + len, yy - 7, 7, 14, 1, acc.alpha(0.95));
+            s.touch = .{ x + 37 + indent + len, yy };
+        }
+    }
+}
+
 fn lineChanged(i: usize) bool {
     if (i >= s.after.n) return false;
     if (i >= s.before.n) return true;
@@ -534,4 +584,15 @@ test "フォルダを読み、cd の行き先へ切り替え、エディタで�
     end(null, true, 5);
     try tt.expectEqual(@as(usize, 1), changedCount());
     try tt.expect(!begin(.write, "relative", "vim x", 0)); // 端末の場所が分からないときはしない
+}
+
+test "AI の端末: 打っている間だけ忙しく、ファイルの窓とは別に開いたまま" {
+    const tt = std.testing;
+    terminal("Claude Code", "考えています…", true, 100);
+    try tt.expect(busy(100.5) and kind() == .terminal);
+    try tt.expect(active(100 + 3600)); // 長く考えていても閉じない
+    terminal("Claude Code", "確認を待っています", false, 3701);
+    try tt.expect(active(3701) and !busy(3701) and openedAt() == 100);
+    close(3702);
+    try tt.expect(!active(3703));
 }
