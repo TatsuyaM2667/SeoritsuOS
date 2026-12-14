@@ -1,0 +1,6 @@
+# ame-shell のセッションで使う画面共有(xdg-desktop-portal-wlr)の設定。ame-river5-init / ame-river-init が -c で渡す。
+# 自分の ~/.config/xdg-desktop-portal-wlr/ に設定があれば、そちらが使われる。
+# 見せる画面・窓は ame-shell のランチャーで選ぶ(既定の slurp・wofi などは入っていないので、無いと共有できない)
+[screencast]
+chooser_type=dmenu
+chooser_cmd=ame-ctl share-pick

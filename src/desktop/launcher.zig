@@ -150,8 +150,10 @@ const actions = [_]struct { a: Action, icon: []const u8, name: []const u8, desc:
     .{ .a = .poweroff, .icon = "\u{F0425}", .name = "電源オフ", .desc = "コンピュータの電源を切る", .keys = "shutdown poweroff" },
 };
 
-const Kind = enum { app, action, command, wallpaper, clip, dance, dance_song, dance_camera, dance_pv };
+const Kind = enum { app, action, command, wallpaper, clip, dance, dance_song, dance_camera, dance_pv, share };
 const Result = struct { kind: Kind, idx: u32, score: i32 };
+
+const share_hint = "アプリに見せる画面を選んでください(Esc で断る)";
 
 pub const Launcher = struct {
     app: *App,
@@ -174,6 +176,11 @@ pub const Launcher = struct {
     wall_mode: bool = false,
     /// 2 回押しで実行する危険なアクション
     armed: ?Action = null,
+    /// 画面共有の相手に見せるものを選んでいる間: 答えを待つ接続(ame-ctl share-pick)と、候補の行
+    share_fd: c_int = -1,
+    share_ms: u64 = 0,
+    share_buf: [4096]u8 = undefined,
+    share_lines: std.BoundedArray([]const u8, 64) = .{},
     // アニメーション
     open_s: Spring = Spring.init(0, 0.38, 0.78),
     sel_y: Spring = Spring.init(0, 0.22, 0.82),
@@ -590,8 +597,13 @@ pub const Launcher = struct {
         self.results.clearRetainingCapacity();
         self.armed = null;
         const q = self.query[0..self.qlen];
-        self.wall_mode = isWallQuery(q);
-        if (self.wall_mode) {
+        self.wall_mode = self.share_fd < 0 and isWallQuery(q);
+        if (self.share_fd >= 0) {
+            for (self.share_lines.slice(), 0..) |l, i| {
+                const sc = if (q.len == 0) 0 else anim.fuzzy(q, l);
+                if (sc >= 0) self.results.append(.{ .kind = .share, .idx = @intCast(i), .score = sc }) catch {};
+            }
+        } else if (self.wall_mode) {
             // 壁紙: ">壁紙 " の後ろの語で絞り込む
             const sp = std.mem.indexOfScalar(u8, q, ' ');
             const filt = if (sp) |i| std.mem.trim(u8, q[i..], " ") else "";
@@ -742,6 +754,7 @@ pub const Launcher = struct {
         if (!self.is_open) return;
         self.is_open = false;
         self.armed = null;
+        self.answerShare(""); // 選ばずに閉じた = 断った
         if (self.app.cfg.layout == .caelestia) {
             for (self.app.outputs.items) |o| if (o.frame) |f| f.launcherChanged();
         }
@@ -752,6 +765,30 @@ pub const Launcher = struct {
             s.setInputRect(0, 0, 0, 0);
             s.schedule();
         };
+    }
+
+    /// 画面共有で見せるものを選んでもらう(xdg-desktop-portal-wlr の chooser。ame-ctl share-pick から)。
+    /// list は候補を \x1f で区切ったもの(Monitor: <画面> / Window: …)。選んだ行をそのまま fd に返す。fd は引き取る
+    pub fn pickShare(self: *Launcher, fd: c_int, list: []const u8) void {
+        self.close();
+        self.share_fd = fd;
+        self.share_ms = loop.nowMs();
+        self.share_lines.len = 0;
+        const n = @min(list.len, self.share_buf.len);
+        @memcpy(self.share_buf[0..n], list[0..n]);
+        var it = std.mem.tokenizeScalar(u8, self.share_buf[0..n], 0x1f);
+        while (it.next()) |l| self.share_lines.append(l) catch break;
+        // ロック中は聞けない(見せてもいけない)ので断る
+        if (self.app.lock.locked or self.share_lines.len == 0) return self.answerShare("");
+        self.open();
+        self.redraw();
+    }
+
+    fn answerShare(self: *Launcher, line: []const u8) void {
+        if (self.share_fd < 0) return;
+        _ = c.send(self.share_fd, line.ptr, line.len, c.MSG_NOSIGNAL);
+        _ = c.close(self.share_fd);
+        self.share_fd = -1;
     }
 
     pub fn reap(self: *Launcher) void {
@@ -899,6 +936,11 @@ pub const Launcher = struct {
                 return;
             },
             .clip => self.app.cliphist.copy(r.idx),
+            .share => {
+                // 文字を打っている途中で一覧が出て、その Enter で見せてしまわないように
+                if (loop.nowMs() - self.share_ms < 600) return;
+                self.answerShare(self.share_lines.get(r.idx));
+            },
             .dance_camera => {
                 character.setCamera(!character.cameraOn());
                 self.redraw(); // 一覧は開いたまま、行の表示だけ変える
@@ -1068,6 +1110,18 @@ pub const Launcher = struct {
                 _ = cv.text(ix + 54, ry + 46, 12.5, sub, desc, .{ .max_w = w - 100 });
             },
             .wallpaper => {},
+            .share => {
+                const l = self.share_lines.get(res.idx);
+                const at = std.mem.indexOf(u8, l, ": ");
+                const screen = std.mem.startsWith(u8, l, "Monitor");
+                // 窓の行は「題 (識別子)」。識別子は見せない
+                const end = if (screen) l.len else std.mem.lastIndexOf(u8, l, " (") orelse l.len;
+                const what = if (at) |i| l[@min(i + 2, end)..end] else l;
+                cv.rect(ix, iy, 38, 38, 11, acc.alpha(0.25));
+                _ = cv.text(ix + 19, iy + 27, 20, txt, if (screen) "\u{F0379}" else "\u{F05C6}", .{ .alignment = .center });
+                _ = cv.text(ix + 54, ry + 26, 16, txt, if (screen) "画面全体を共有" else what, .{ .bold = true, .max_w = w - 100 });
+                _ = cv.text(ix + 54, ry + 46, 12.5, sub, if (screen) what else "この窓だけを共有", .{ .max_w = w - 100 });
+            },
             .dance_camera => {
                 const on = character.cameraOn();
                 cv.rect(ix, iy, 38, 38, 11, acc.alpha(if (on) 0.25 else 0.1));
@@ -1343,7 +1397,7 @@ pub const Launcher = struct {
         const q = self.query[0..self.qlen];
         var caret_x: f32 = 58;
         if (q.len == 0) {
-            _ = cv.text(58, fy + 29, 14.5, sub.alpha(0.75), "検索…  ( > アクション ・ Ctrl+F/右クリックでお気に入り)", .{});
+            _ = cv.text(58, fy + 29, 14.5, sub.alpha(0.75), if (self.share_fd >= 0) share_hint else "検索…  ( > アクション ・ Ctrl+F/右クリックでお気に入り)", .{});
         } else {
             caret_x += cv.text(58, fy + 29, 15.5, txt, q, .{ .max_w = w - 100 });
         }
@@ -1459,7 +1513,7 @@ pub const Launcher = struct {
         const qx = sx + 40;
         var caret_x = qx;
         if (q.len == 0) {
-            _ = cv.text(qx, base, 18, sub.alpha(0.7), "アプリを検索…  ( > でアクション)", .{});
+            _ = cv.text(qx, base, 18, sub.alpha(0.7), if (self.share_fd >= 0) share_hint else "アプリを検索…  ( > でアクション)", .{});
         } else {
             caret_x += cv.text(qx, base, 20, txt, q, .{ .max_w = PW - 90 });
         }

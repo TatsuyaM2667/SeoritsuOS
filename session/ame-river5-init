@@ -44,7 +44,12 @@ elif [ "${AME_SESSION_NESTED:-0}" != "1" ]; then
         done
         return 1
     }
-    # 実装(-gtk・-wlr)は xdg-desktop-portal が D-Bus で必要なときに起動する
+    # 画面共有(-wlr)は、見せる画面を ame-shell で選ぶ設定を渡して先に起動する(自分の設定があれば何も渡さない)
+    w=$(find_bin xdg-desktop-portal-wlr) && {
+        if [ -d "${XDG_CONFIG_HOME:-$HOME/.config}/xdg-desktop-portal-wlr" ]; then "$w" >/dev/null 2>>"$LOG" &
+        else "$w" -c "$(dirname "$0")/xdg/xdg-desktop-portal-wlr/config" >/dev/null 2>>"$LOG" & fi
+    }
+    # 実装(-gtk)は xdg-desktop-portal が D-Bus で必要なときに起動する
     p=$(find_bin xdg-desktop-portal) && "$p" >/dev/null 2>&1 &
 
     # ---- 鍵束(org.freedesktop.secrets。ame-keyring)----

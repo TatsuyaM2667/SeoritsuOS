@@ -248,7 +248,14 @@ ame-update --no-apps  # ame のアプリ(ame-filemanager・kuraokami・seoritsu)
 ```
 
 ランチャーで `>` → 「アップデート」からも実行できます(端末が開きます)。root が必要な作業は doas → sudo → su の順に使える方で行います。
-ソースに手元の変更があるときは `git pull` をせず、今のソースでビルドします。動いている ame-shell は新しい版で起動し直します(窓とワークスペースはそのまま)。
+ソースに手元の変更があっても、新しい変更とぶつからなければそのまま更新します。ぶつかるときは止まって、変更のあるファイルを表示します。動いている ame-shell は新しい版で起動し直します(窓とワークスペースはそのまま)。
+
+**`Not possible to fast-forward` や「手元のコミットと分岐しています」で止まるとき**: 2026-11-27 にリポジトリの履歴を書き直したため、それより前に入れた `ame-update` は自分では更新できません。1 度だけ次を実行してください(手元の変更は `git stash` に残ります)。次からは `ame-update` だけで更新できます。
+
+```sh
+cd "$(head -n 1 /usr/local/share/ame-shell/source)"   # git clone した場所
+git stash; git fetch && git reset --hard '@{u}' && sh session/ame-update
+```
 
 ### FreeBSD(14 / 15、amd64)
 
@@ -258,7 +265,7 @@ sh install.sh            # = sh scripts/install-freebsd.sh(完全自動)
 ```
 
 パッケージ(River・SDDM・Xorg・Wayland・フォント・日本語入力)、GPU ドライバ(amdgpu / i915kms / nvidia-drm を自動判別)、dbus / seatd / sddm の有効化、video グループ、
-Zig 0.13 と Odin のソースからのビルド(FreeBSD 向けの配布物が無いため、30 分〜1 時間ほど)、ame-shell のビルドとインストールまで行います。終わったら再起動すると SDDM に「SeoritsuOS」が出ます。
+Zig 0.13(公式の配布物)と Odin(配布物が無いのでソースからビルド。数分)の用意、ame-shell のビルドとインストールまで行います。終わったら再起動すると SDDM に「SeoritsuOS」が出ます。
 オプション: `--no-gpu`・`--no-ja`・`--no-super-tap`・`--jobs N`・`--yes`(`sh scripts/install-freebsd.sh --help`)。
 
 FreeBSD での違い:
@@ -388,6 +395,8 @@ cp /usr/local/share/ame-shell/examples/autostart ~/.config/ame-shell/autostart  
 **Flatpak**: `ame-session` が `XDG_DATA_DIRS` に `~/.local/share/flatpak/exports/share` と `/var/lib/flatpak/exports/share` を足すので、Flatpak のアプリもランチャーにアイコンつきで出ます。
 
 **ポータル**(ファイルを開く画面・画面共有): `ame-session` が `XDG_CONFIG_DIRS` の先頭に置く `share/ame-shell/xdg` に `xdg-desktop-portal/river-portals.conf` を入れています(既定は gtk、Screenshot と ScreenCast は wlr)。自分の `~/.config/xdg-desktop-portal/river-portals.conf` があればそちらが優先されます。
+
+**画面共有**(Meet・Discord・ExamGuard のような試験の監視など、ブラウザから画面を見せるもの): 見せる画面・窓は ame-shell が下から出す一覧で選びます(Esc で断る)。「画面全体」を求めるサイトでは、ブラウザで「画面全体」(Entire Screen)を選んでから、一覧で「画面全体を共有」を選びます。Chromium で小さい見本をクリックしても「共有」が押せないときは、Tab キーで見本を選んでください。仕組みは `xdg-desktop-portal-wlr` が `ame-ctl share-pick` を呼ぶもので、設定は `share/ame-shell/xdg/xdg-desktop-portal-wlr/config` です。自分の `~/.config/xdg-desktop-portal-wlr/` があればそちらが優先されます。
 ユーザーの D-Bus はログアウトしても残るため、前のセッションのポータルが画面を出せないまま残ることがあります。River の init はセッションの開始時に自分のポータルを止めて、今の環境で起動し直します。
 
 **ユーザーの写真**(ダッシュボード左上の丸): 押すと `~/Pictures` の画像が並びます。ほかの場所の写真は「ファイルから選ぶ…」(O キー、`ame-ctl avatar pick`)でファイル選択の画面から。`~/Pictures` に画像が無ければ、すぐにファイル選択の画面を開きます。

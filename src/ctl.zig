@@ -14,7 +14,7 @@ const c = @cImport({
 pub fn main() !u8 {
     var args = std.process.args();
     _ = args.next();
-    var line_buf: [512]u8 = undefined;
+    var line_buf: [4096]u8 = undefined;
     var len: usize = 0;
     while (args.next()) |a| {
         if (len > 0 and len < line_buf.len) {
@@ -28,6 +28,17 @@ pub fn main() !u8 {
     if (len == 0) {
         @memcpy(line_buf[0..4], "help");
         len = 4;
+    }
+
+    // 画面共有で見せるものを選ぶ: 候補(1 行に 1 つ)を標準入力から読み、\x1f 区切りの 1 行にして送る
+    if (std.mem.eql(u8, line_buf[0..len], "share-pick")) {
+        line_buf[len] = ' ';
+        len += 1;
+        const start = len;
+        len += std.io.getStdIn().readAll(line_buf[len..]) catch 0;
+        // 入り切らなかったら、途中で切れた最後の行は捨てる(画面の行は先に来る)
+        if (len == line_buf.len) len = start + (std.mem.lastIndexOfScalar(u8, line_buf[start..len], '\n') orelse 0);
+        std.mem.replaceScalar(u8, line_buf[start..len], '\n', 0x1f);
     }
 
     var pbuf: [256]u8 = undefined;

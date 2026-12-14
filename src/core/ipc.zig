@@ -89,7 +89,8 @@ pub const Server = struct {
 const Client = struct {
     server: *Server = undefined,
     fd: c_int = -1,
-    buf: [512]u8 = undefined,
+    /// share-pick は候補の一覧(窓の題を含む)を 1 行で送ってくる
+    buf: [4096]u8 = undefined,
     len: usize = 0,
     job_fd: c_int = -1,
     out: [4096]u8 = undefined,
@@ -128,6 +129,11 @@ const Client = struct {
             _ = c.send(self.fd, h.ptr, h.len, c.MSG_NOSIGNAL);
             // 受け渡した fd は events.zig が持つ(ここでは閉じない)
             if (events.add(self.fd)) self.fd = -1 else _ = c.send(self.fd, "error: too many watchers\n", 25, c.MSG_NOSIGNAL);
+            return self.finish();
+        }
+        if (std.mem.startsWith(u8, cmd, "share-pick ")) {
+            app.launcher.pickShare(self.fd, cmd["share-pick ".len..]); // fd はランチャーが持ち、選ばれたら答えて閉じる
+            self.fd = -1;
             return self.finish();
         }
         var it = std.mem.tokenizeAny(u8, cmd, " \t");
@@ -185,6 +191,7 @@ fn netArgv(arg: []const u8) ?[]const []const u8 {
 const help =
     \\commands:
     \\  launcher toggle|open|close
+    \\  share-pick             (画面共有で見せる画面・窓を選ぶ。候補を標準入力から。xdg-desktop-portal-wlr が使う)
     \\  dashboard toggle|open|close|dashboard|media|performance|workspaces
     \\  volume up|down|mute|<0-100>
     \\  brightness up|down
