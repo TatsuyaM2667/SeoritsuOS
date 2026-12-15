@@ -1,11 +1,14 @@
-// OS がしていることを、キャラクターの横の小さな窓で見せる(擬似的なファイルマネージャーとエディタ)。
-//   cd: 今のフォルダを開き、行き先のフォルダを指で触れ、中身が切り替わる(行き先は zsh がコマンドの後に送る $PWD)
-//   ls: 中身を 1 つずつ並べる / rm: 触れたファイルがほどけて消える / mv・cp: ファイルを運ぶ(cp は元も残る)
-//   mkdir・touch: 新しいフォルダ・ファイルが生まれる / git commit・push: 中身が光って上へ送られる
-//   エディタ(vim など): そのファイルを紙に開き、ペンで 1 行ずつ書き直す。閉じたら読み直し、変わった行を光らせる
-//   AI(Claude Code など): 端末を開き、考えている間は打ち続ける(terminal)
-// 中身は本物(フォルダの一覧・ファイルの先頭の行)。キャラクターの指先(ペン先)から、触れている所へ光の線を引く。
-// 窓の場所・指先の位置・時刻は character.zig が渡す。この部品は Wayland にも GL にも触れない(Canvas に描くだけ)
+// OS がしていることを、キャラクターのまわりに浮かぶ端末で見せる(近未来の操作卓のように、3 枚まで)。
+//   手元の窓: いま操作しているもの。キャラクターはペンを持ち、ペン先で触れて・書いて操作する(腕はペン先が届くように動く)
+//     ファイル(cd・ls・rm・mv・cp・mkdir・git): フォルダを引き出して開き、ページをめくって中身を探す。
+//       cd は行き先に触れてフォルダを閉じ、行き先のフォルダを引き出す / rm は名前に線を引いて消す /
+//       mv・cp は項目を持ち上げて運ぶ / mkdir・touch は新しい名前を書き込む / git commit・push はページが光って送られる
+//     エディタ(vim など): そのファイルを紙に開き、ペンで 1 行ずつ書き直す。閉じたら読み直し、変わった行を光らせる
+//     端末: 実行するコマンドをペンで書き、出力が下に出る(AI のツール呼び出し・キャラクター自身が OS を見回るコマンド)
+//   カーネル: /proc の数(文脈の切り替え・割り込み・プロセスの生成の 1 秒あたり、負荷、メモリ)と、起動したプロセス
+//   シェル: 端末で打ったコマンドと、その結果・AI が実行したもの
+// 中身は本物(フォルダの一覧・ファイルの行・コマンド・/proc の値)。値を読むのは character.zig(と platform/sys.zig)で、
+// この部品は渡された行を描くだけ。Wayland にも GL にも触れない(Canvas に描く)
 const std = @import("std");
 const gfx = @import("../gfx/gfx.zig");
 const theme = @import("../gfx/theme.zig");
@@ -18,8 +21,12 @@ const MAX = 24;
 const NAME = 64;
 const LINES = 12;
 const COLS = 96;
+/// フォルダの 1 ページの行数
+const ROWS = 8;
 
 pub const Kind = enum { files, editor, terminal };
+/// 端末の行の種類(色が変わる)
+pub const LineKind = enum { cmd, out, ok, err, info };
 
 const Listing = struct {
     dir: [512]u8 = undefined,
@@ -115,6 +122,51 @@ const Paper = struct {
     }
 };
 
+/// 端末の 1 行。t: 見え始める時刻(コマンドは書き始め、出力は書き終えた後)
+const Line = struct {
+    buf: [COLS]u8 = undefined,
+    len: u8 = 0,
+    kind: LineKind = .out,
+    t: f32 = 0,
+
+    fn text(self: *const Line) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    /// 制御文字は空白に。長ければ切る(UTF-8 の文字の途中では切らない)
+    fn set(self: *Line, kind_: LineKind, txt: []const u8, t: f32) void {
+        var l: usize = 0;
+        for (txt) |ch| {
+            if (l >= COLS) break;
+            self.buf[l] = if (ch < 0x20 or ch == 0x7f) ' ' else ch;
+            l += 1;
+        }
+        while (l > 0 and !std.unicode.utf8ValidateSlice(self.buf[0..l])) l -= 1;
+        self.len = @intCast(l);
+        self.kind = kind_;
+        self.t = t;
+    }
+};
+
+/// 新しい行ほど後ろ。古いものから押し出される
+fn Ring(comptime N: usize) type {
+    return struct {
+        lines: [N]Line = [_]Line{.{}} ** N,
+        n: usize = 0,
+
+        const Self = @This();
+        fn push(self: *Self, kind_: LineKind, txt: []const u8, t: f32) void {
+            self.lines[self.n % N].set(kind_, txt, t);
+            self.n += 1;
+        }
+        /// 新しいものから i 番目(0 = いちばん新しい)
+        fn back(self: *const Self, i: usize) ?*const Line {
+            if (i >= @min(self.n, N)) return null;
+            return &self.lines[(self.n - 1 - i) % N];
+        }
+    };
+}
+
 /// 今の演技
 const State = struct {
     on: bool = false,
@@ -138,23 +190,32 @@ const State = struct {
     file_len: usize = 0,
     before: Paper = .{},
     after: Paper = .{},
-    /// 端末: 今の様子・打っているか・打ち始めた時刻
+    /// 端末: 今の様子・(AI が)考えているか・書く行・書き終えて空く時刻
     note: [64]u8 = undefined,
     note_len: usize = 0,
     typing: bool = false,
-    type_t: f32 = 0,
-    /// 触れている所(窓の中の座標)。draw で決める
+    term: Ring(32) = .{},
+    free_t: f32 = 0,
+    /// OS を見回る(キャラクターが自分でコマンドを書く)。終える時刻
+    monitor: bool = false,
+    monitor_end: f32 = 0,
+    /// ペン先の行き先(画面の座標)。draw で決める
     touch: ?[2]f32 = null,
 };
 
 var s: State = .{};
+/// 横の 2 枚(開き直しても続きから)
+var kern_lines: Ring(24) = .{};
+var shell_lines: Ring(24) = .{};
 
 /// 先に届いた終わり(zsh は始まりと終わりを裏で送るので、すぐ終わる cd などは順番が入れ替わる)
 var early: struct { cwd: [512]u8 = undefined, len: usize = 0, ok: bool = true, t: f32 = -100 } = .{};
 
 pub fn active(t: f32) bool {
     if (!s.on) return false;
+    if (s.monitor and s.closing_t == 0 and t > @max(s.monitor_end, s.free_t) + 1.2) s.closing_t = t; // 見回りを終えた
     // 終わったあとも、端末で作業している間は開いたまま(閉じるのは close: 端末・エディタ以外の窓へ移ったとき)
+    if (s.kind != .terminal and s.end_t > 0 and s.closing_t == 0 and t - s.end_t > AFTER) s.closing_t = t; // 終わって少ししたら片付ける(OS の見回りに戻る)
     if (s.closing_t > 0 and t - s.closing_t > 0.4) s.on = false;
     if (s.end_t == 0 and s.kind == .files and t - s.t0 > 8) s.on = false; // 終わりを送らない古いシェル
     if (!(s.kind != .files and s.end_t == 0) and t - @max(s.t0, s.end_t) > KEEP) s.on = false; // エディタを開いている間は別。何も打たないまま長くたった(窓の切り替えが分からない River 0.3 など)
@@ -166,27 +227,87 @@ pub fn close(t: f32) void {
     if (s.on and s.closing_t == 0) s.closing_t = t;
 }
 
-/// AI の端末を開く・続ける(character.zig が、AI が動いている間は毎コマ呼ぶ)。label: 道具の名前、note: 今の様子、typing: 打っているか
+/// AI の端末を開く・続ける(character.zig が、AI が動いている間は毎コマ呼ぶ)。label: 道具の名前、note: 今の様子、typing: 考えているか
 pub fn terminal(label: []const u8, note: []const u8, typing: bool, t: f32) void {
-    if (!active(t) or s.kind != .terminal or s.closing_t > 0) s = .{ .on = true, .kind = .terminal, .t0 = t };
-    s.arg_lens[0] = @intCast(@min(label.len, NAME));
-    @memcpy(s.args[0][0..s.arg_lens[0]], label[0..s.arg_lens[0]]);
+    if (!active(t) or s.kind != .terminal or s.monitor or s.closing_t > 0) s = .{ .on = true, .kind = .terminal, .t0 = t };
+    setLabel(label);
     s.note_len = @min(note.len, s.note.len);
     @memcpy(s.note[0..s.note_len], note[0..s.note_len]);
-    if (typing and !s.typing) s.type_t = t;
     s.typing = typing;
 }
 
-/// 操作している最中か(コマンドの間と、終わってからの切り替えの間)。キャラクターが手を伸ばすのはこの間だけ
+/// OS を見回る端末を開く(キャラクターが止まっている間の、いつもの作業)。dur 秒のあいだ、wantsCommand のたびにコマンドを書く
+pub fn monitor(label: []const u8, dur: f32, t: f32) void {
+    s = .{ .on = true, .kind = .terminal, .t0 = t, .monitor = true, .monitor_end = t + dur, .free_t = t + 0.6 };
+    setLabel(label);
+}
+
+fn setLabel(label: []const u8) void {
+    s.arg_lens[0] = @intCast(@min(label.len, NAME));
+    @memcpy(s.args[0][0..s.arg_lens[0]], label[0..s.arg_lens[0]]);
+}
+
+pub fn monitoring() bool {
+    return s.on and s.monitor;
+}
+
+/// 見回りで、次のコマンドを書く頃か(前の出力を読む間をおく)
+pub fn wantsCommand(t: f32) bool {
+    return active(t) and s.monitor and s.closing_t == 0 and t < s.monitor_end and t > s.free_t + 1.4;
+}
+
+/// 端末にコマンドを書く(ペンで 1 文字ずつ)。out: その出力(行ごと。書き終えてから出る)。前のものを書いている間は、その後に続ける
+pub fn run(cmd: []const u8, out: []const u8, t: f32) void {
+    if (!active(t) or s.kind != .terminal) return;
+    const start = @max(t, s.free_t);
+    const dur = writeDur(cmd.len);
+    s.term.push(.cmd, cmd, start);
+    var at = start + dur + 0.15;
+    var it = std.mem.splitScalar(u8, out, '\n');
+    var k: usize = 0;
+    while (it.next()) |l| : (k += 1) {
+        if (k >= 8) break;
+        if (std.mem.trim(u8, l, " \t\r").len == 0) continue; // 空の行は詰める
+        s.term.push(.out, l, at);
+        at += 0.06;
+    }
+    s.free_t = at + 0.2;
+}
+
+/// コマンドを書く長さ(秒)
+fn writeDur(n: usize) f32 {
+    return std.math.clamp(@as(f32, @floatFromInt(n)) * 0.055, 0.5, 2.4);
+}
+
+/// シェルの窓に 1 行(端末で打ったコマンド・その結果・AI が実行したもの)
+pub fn shell(k: LineKind, txt: []const u8, t: f32) void {
+    shell_lines.push(k, txt, t);
+}
+
+/// カーネルの窓に 1 行
+pub fn kern(k: LineKind, txt: []const u8, t: f32) void {
+    kern_lines.push(k, txt, t);
+}
+
+/// 操作している最中か(コマンドの間と、終わってからの切り替えの間)。キャラクターがペンを動かすのはこの間だけ
 pub fn busy(t: f32) bool {
-    if (s.kind == .terminal) return active(t) and s.closing_t == 0 and s.typing;
-    return active(t) and s.closing_t == 0 and (s.end_t == 0 or t - s.end_t < lingerAfterEnd());
+    if (!active(t) or s.closing_t != 0) return false;
+    if (s.kind == .terminal) return s.typing or (s.monitor and t < s.monitor_end) or t < s.free_t;
+    return s.end_t == 0 or t - s.end_t < lingerAfterEnd();
+}
+
+/// ペン先を届かせる所(画面の座標)。操作していないときは null
+pub fn pen(t: f32) ?[2]f32 {
+    return if (busy(t)) s.touch else null;
 }
 
 /// 今の窓を開いた時刻(窓の場所を決め直すかどうかに使う)
 pub fn openedAt() f32 {
     return s.t0;
 }
+
+/// コマンドが終わってから、窓を出しておく長さ(秒)
+const AFTER = 8;
 
 /// 何も打たないまま開いておく長さ(秒)
 const KEEP = 30 * 60;
@@ -199,7 +320,7 @@ pub fn kind() Kind {
 pub fn tap(t: f32) f32 {
     if (!s.on or s.kind != .files) return 0;
     const d = t - s.t0;
-    return pulse(d, 1.35) + if (s.end_t > 0) pulse(t - s.end_t, 0.15) else 0;
+    return pulse(d, touchTime()) + if (s.end_t > 0) pulse(t - s.end_t, 0.15) else 0;
 }
 
 fn pulse(d: f32, at: f32) f32 {
@@ -208,7 +329,32 @@ fn pulse(d: f32, at: f32) f32 {
 }
 
 fn lingerAfterEnd() f32 {
-    return if (s.kind == .editor) 3.2 else 2.6;
+    return if (s.kind == .editor) 3.2 else 2.8;
+}
+
+/// フォルダを開いてから、目当ての項目のページまでめくり、ペンで触れるまで(秒)
+fn touchTime() f32 {
+    return FLIP_AT + @as(f32, @floatFromInt(wantPage(&s.cur))) * FLIP_EACH + 0.3;
+}
+
+/// ページをめくり始める時刻(開いてから)と、1 枚の長さ
+const FLIP_AT: f32 = 0.95;
+const FLIP_EACH: f32 = 0.55;
+
+fn pages(L: *const Listing) usize {
+    return @max(1, (L.n + ROWS - 1) / ROWS);
+}
+
+/// 目当ての項目(引数の名前)の番号
+fn target(L: *const Listing) ?usize {
+    for (0..L.n) |i| if (isArg(L.name(i))) return i;
+    return null;
+}
+
+/// めくって行くページ: 目当ての項目のページ。一覧(ls)は最後まで
+fn wantPage(L: *const Listing) usize {
+    if (target(L)) |i| return i / ROWS;
+    return if (s.op == .list) pages(L) - 1 else 0;
 }
 
 /// 演技を始める(コマンドの前)。cwd: 端末の今のフォルダ
@@ -278,7 +424,7 @@ pub fn end(cwd: ?[]const u8, ok: bool, t: f32) void {
         early.t = t;
         return;
     }
-    s.end_t = @max(t, s.t0 + 1.6); // 触れてから切り替える
+    s.end_t = @max(t, s.t0 + touchTime() + 0.5); // 触れてから切り替える
     s.ok = ok;
     if (s.kind == .editor) {
         s.after.load(s.file[0..s.file_len]);
@@ -292,138 +438,355 @@ pub fn end(cwd: ?[]const u8, ok: bool, t: f32) void {
 
 // ---- 描く ----
 
-/// 窓 (x, y, w, h) と、指先 hand(同じ座標。無ければ光の線は引かない)
-pub fn draw(app: *App, cv: *gfx.Canvas, x: f32, y: f32, w: f32, h: f32, hand: ?[2]f32, t: f32) void {
+const GREEN = 0x5ee6a0;
+const RED = 0xff6b6b;
+const YELLOW = 0xffd479;
+
+/// m: 手元の窓 (x, y, w, h)、body: キャラクターの体の矩形、scr: 画面の大きさ(論理)、
+/// hand・wrist: ペンを持つ手の指先と手首(同じ座標。無ければペンは描かない)
+pub fn draw(app: *App, cv: *gfx.Canvas, m: [4]f32, body: [4]f32, scr: [2]f32, hand: ?[2]f32, wrist: ?[2]f32, t: f32) void {
     if (!active(t)) return;
     const d = t - s.t0;
     // 開く・閉じる(ふわっと拡大して)
     var a = ease(d / 0.35);
     if (s.closing_t > 0) a = @min(a, 1 - ease((t - s.closing_t) / 0.4));
     if (a <= 0.01) return;
-    const acc = if (!s.ok) Color.hex(0xff6b6b) else theme.accent(app);
-    cv.save();
-    defer cv.restore();
-    cv.opacity(a);
-    cv.scaleAbout(x + w / 2, y + h / 2, 0.92 + 0.08 * a);
-    var g = theme.glassStrong(app);
-    g.rim = acc.alpha(0.85);
-    cv.shadow(x, y + 8, w, h, 16, 24, Color.hex(0x000000).alpha(0.4));
-    cv.glass(x, y, w, h, 16, g);
-    cv.rect(x, y, w, h, 16, acc.alpha(0.06));
-    s.touch = null;
-    switch (s.kind) {
-        .files => drawFiles(app, cv, x, y, w, h, acc, t),
-        .editor => drawEditor(app, cv, x, y, w, h, acc, t),
-        .terminal => drawTerminal(app, cv, x, y, w, h, acc, t),
+    const acc = if (!s.ok) Color.hex(RED) else theme.accent(app);
+    const fg = theme.text(app);
+    // 横の 2 枚: カーネル(手元の窓の上、体から離れる側へ)・シェル(体の反対側)
+    const sd: f32 = if (m[0] + m[2] / 2 > body[0] + body[2] / 2) 1 else -1;
+    const kw = m[2] * 0.92;
+    const kh = m[3] * 0.78;
+    var ky = m[1] - kh - 14;
+    if (ky < 8) ky = m[1] + m[3] + 14;
+    const kr = fit(.{ m[0] + sd * m[2] * 0.4, ky, kw, kh }, scr);
+    const lw = m[2] * 0.86;
+    const lr = fit(.{ if (sd > 0) body[0] - body[2] * 0.7 - lw else body[0] + body[2] * 1.7, m[1] + m[3] * 0.2, lw, m[3] }, scr); // 体(芯の幅)の向こう、腕の外
+    var kb: [48]u8 = undefined;
+    if (open(cv, kr, a * ease((d - 0.15) / 0.35))) {
+        defer cv.restore();
+        panel(app, cv, kr, "KERNEL", "/proc", acc, fg, t);
+        _ = drawRing(cv, &kern_lines, kr[0] + 12, kr[1] + 34, kr[2] - 24, kr[3] - 40, 10.5, 14, fg, acc, t, false);
     }
-    // 指先(ペン先)から触れている所へ、光の線
-    if (busy(t)) if (hand) |hp| if (s.touch) |tp| {
-        const k = std.math.clamp((d - 0.4) / 0.5, 0, 1);
-        const ex = hp[0] + (tp[0] - hp[0]) * k;
-        const ey = hp[1] + (tp[1] - hp[1]) * k;
-        cv.line(hp[0], hp[1], ex, ey, 6, acc.alpha(0.18));
-        cv.line(hp[0], hp[1], ex, ey, 2, acc.alpha(0.85));
-        if (k >= 1) {
-            const r = 6 + 10 * tap(t);
-            cv.rect(tp[0] - r, tp[1] - r, r * 2, r * 2, r, acc.alpha(0.25 + 0.4 * tap(t)));
+    if (open(cv, lr, a * ease((d - 0.3) / 0.35))) {
+        defer cv.restore();
+        panel(app, cv, lr, "SHELL", std.fmt.bufPrint(&kb, "{d} 件", .{shell_lines.n}) catch "", acc, fg, t);
+        _ = drawRing(cv, &shell_lines, lr[0] + 12, lr[1] + 34, lr[2] - 24, lr[3] - 40, 11, 15, fg, acc, t, false);
+    }
+    // 手元の窓
+    s.touch = null;
+    if (open(cv, m, a)) {
+        defer cv.restore();
+        switch (s.kind) {
+            .files => {
+                panel(app, cv, m, "FILES", opLabel(), acc, fg, t);
+                drawFiles(cv, m[0], m[1], m[2], m[3], acc, fg, t);
+            },
+            .editor => {
+                panel(app, cv, m, "EDIT", std.fs.path.basename(s.file[0..s.file_len]), acc, fg, t);
+                drawEditor(cv, m[0], m[1], m[2], m[3], acc, fg, t);
+            },
+            .terminal => {
+                panel(app, cv, m, arg(0), s.note[0..s.note_len], acc, fg, t);
+                const keep = cv.clip;
+                defer cv.clip = keep;
+                cv.clipWithin(m[0] + 4, m[1] + 32, m[2] - 8, m[3] - 36);
+                s.touch = drawRing(cv, &s.term, m[0] + 14, m[1] + 36, m[2] - 28, m[3] - 44, 12, 17, fg, acc, t, true);
+                // 書いていない間は、最後の行の下で待つ
+                if (s.touch == null) s.touch = .{ m[0] + 40 + 8 * @sin(t * 0.9), m[1] + m[3] - 14 };
+            },
         }
-        if (s.kind == .editor) {
-            // ペン: 手から少し伸びた光る軸
-            const px = hp[0] + (tp[0] - hp[0]) * 0.12;
-            const py = hp[1] + (tp[1] - hp[1]) * 0.12;
-            cv.line(hp[0], hp[1], px, py, 5, Color.hex(0xffffff).alpha(0.9));
-        }
-    };
+    }
+    // ペン: 手に持ち、ペン先を書く所へ向ける(腕が届いていれば、ペン先がそのまま書く所に来る)
+    if (busy(t)) if (hand) |h| if (wrist) |wr| drawPen(cv, h, wr, s.touch, acc);
 }
 
-fn drawFiles(app: *App, cv: *gfx.Canvas, x: f32, y: f32, w: f32, h: f32, acc: Color, t: f32) void {
-    const d = t - s.t0;
-    const fg = theme.text(app);
-    // 切り替え(cd の行き先・コマンドの後の中身): 横へ滑らせる
-    const sw = if (s.has_next and s.end_t > 0) ease((t - s.end_t) / 0.45) else 0;
-    const show_next = sw > 0.5;
-    const L = if (show_next) &s.next else &s.cur;
-    // 見出し: フォルダの場所
-    var hb: [600]u8 = undefined;
-    const title = std.fmt.bufPrint(&hb, "{s}  {s}", .{ opLabel(), shortPath(L.path()) }) catch "";
-    _ = cv.text(x + 16, y + 26, 13, fg, title, .{ .bold = true, .max_w = w - 32 });
-    cv.rect(x + 12, y + 38, w - 24, 1, 0, fg.alpha(0.15));
-    // 中身: アイコンの格子
-    const cols: usize = 4;
-    const cw = (w - 24) / @as(f32, @floatFromInt(cols));
-    const chh: f32 = 64;
-    const gx = x + 12;
-    const gy = y + 48;
-    const slide = if (sw > 0) (if (show_next) (1 - sw) * 2 else -sw * 2) * w * 0.25 else 0;
+/// 窓の矩形を画面の中へ
+fn fit(r: [4]f32, scr: [2]f32) [4]f32 {
+    return .{ std.math.clamp(r[0], 8, @max(8, scr[0] - r[2] - 8)), std.math.clamp(r[1], 8, @max(8, scr[1] - r[3] - 8)), r[2], r[3] };
+}
+
+/// 窓を開く・閉じる動き(拡大して現れる)。描くなら true(呼んだ側が restore する)
+fn open(cv: *gfx.Canvas, r: [4]f32, a: f32) bool {
+    if (a <= 0.01) return false;
     cv.save();
-    cv.setClip(x + 4, y + 40, w - 8, h - 44);
-    defer cv.setClip(0, 0, 0, 0); // restore ではクリップは戻らない
-    const rows_fit: usize = @intFromFloat(@max(1, (h - 56) / chh));
-    const n = @min(L.n, rows_fit * cols);
-    for (0..n) |i| {
-        const cx = gx + cw * @as(f32, @floatFromInt(i % cols)) + cw / 2 + slide;
-        const cy = gy + chh * @as(f32, @floatFromInt(i / cols)) + 22;
-        var sc: f32 = 1;
-        var alpha: f32 = 1;
-        var tint = if (L.is_dir[i]) acc else fg.alpha(0.8);
+    cv.opacity(a);
+    cv.scaleAbout(r[0] + r[2] / 2, r[1] + r[3] / 2, 0.92 + 0.08 * a);
+    return true;
+}
+
+/// 浮かぶ操作卓の窓: ガラス・見出し・四隅の印・ゆっくり流れる走査線
+fn panel(app: *App, cv: *gfx.Canvas, r: [4]f32, title: []const u8, right: []const u8, acc: Color, fg: Color, t: f32) void {
+    const x = r[0];
+    const y = r[1];
+    const w = r[2];
+    const h = r[3];
+    // ホログラムの窓: 透けて、後ろに伸ばした腕が見える(ガラスは壁紙を写すので、腕を隠してしまう)
+    _ = app;
+    cv.rectBorder(x, y, w, h, 14, Color.hex(0x06101e).alpha(0.42), acc.alpha(0.7), 1.2);
+    cv.rect(x + 4, y + 4, w - 8, 24, 10, acc.alpha(0.1));
+    cv.rect(x + 4, y + 30, w - 8, h - 34, 10, Color.hex(0x03060c).alpha(0.22));
+    const c = acc.alpha(0.8);
+    for ([_][2]f32{ .{ x + 3, y + 3 }, .{ x + w - 15, y + 3 }, .{ x + 3, y + h - 5 }, .{ x + w - 15, y + h - 5 } }) |p| cv.rect(p[0], p[1], 12, 2, 1, c);
+    for ([_][2]f32{ .{ x + 3, y + 3 }, .{ x + w - 5, y + 3 }, .{ x + 3, y + h - 15 }, .{ x + w - 5, y + h - 15 } }) |p| cv.rect(p[0], p[1], 2, 12, 1, c);
+    cv.rect(x + 12, y + 12, 7, 7, 3.5, acc.alpha(0.55 + 0.4 * @sin(t * 3)));
+    _ = cv.text(x + 26, y + 21, 11.5, fg, title, .{ .bold = true, .max_w = w * 0.5 });
+    _ = cv.text(x + w - 14, y + 21, 10.5, fg.alpha(0.6), right, .{ .alignment = .right, .max_w = w * 0.42 });
+    cv.rect(x + 6, y + 30 + @mod(t * 0.18, 1.0) * (h - 36), w - 12, 1.5, 0, acc.alpha(0.12));
+}
+
+/// 端末の行を下から積む(見え始める前の行は出さない)。pen_on: いちばん新しいコマンドを、ペンで書いている途中なら少しずつ見せ、ペン先を返す
+fn drawRing(cv: *gfx.Canvas, ring: anytype, x: f32, y: f32, w: f32, h: f32, fs: f32, lh: f32, fg: Color, acc: Color, t: f32, pen_on: bool) ?[2]f32 {
+    const rows: usize = @intFromFloat(@max(1, h / lh));
+    var nib: ?[2]f32 = null;
+    var row: usize = 0;
+    var i: usize = 0;
+    while (row < rows) : (i += 1) {
+        const l = ring.back(i) orelse break;
+        if (l.t > t) continue;
+        const yy = y + h - lh * @as(f32, @floatFromInt(row)) - lh * 0.3;
+        row += 1;
+        const txt = l.text();
+        var tx = x;
+        if (l.kind == .cmd) {
+            _ = cv.text(x, yy, fs, acc, "❯", .{ .bold = true });
+            tx = x + fs * 1.3;
+        }
+        const col = switch (l.kind) {
+            .cmd => fg,
+            .out => fg.alpha(0.72),
+            .ok => Color.hex(GREEN),
+            .err => Color.hex(RED),
+            .info => acc.alpha(0.9),
+        };
+        const dur = writeDur(txt.len);
+        if (pen_on and l.kind == .cmd and t < l.t + dur) {
+            // ペンで書いている: ペン先まで見せ、ペン先にインクのにじみ
+            const tw = @min(cv.measure(txt, fs, false), x + w - tx);
+            const px = tx + tw * ease((t - l.t) / dur);
+            const keep = cv.clip;
+            cv.clipWithin(tx - 2, yy - lh, px - tx + 2, lh + 6);
+            _ = cv.text(tx, yy, fs, col, txt, .{ .max_w = x + w - tx });
+            cv.clip = keep;
+            cv.rect(px - 4, yy - fs * 0.45 - 4, 8, 8, 4, acc.alpha(0.35));
+            cv.rect(px - 1.5, yy - fs * 0.45 - 1.5, 3, 3, 1.5, acc);
+            nib = .{ px, yy - fs * 0.4 };
+        } else _ = cv.text(tx, yy, fs, col, txt, .{ .max_w = x + w - tx });
+    }
+    return nib;
+}
+
+/// ペン: 指先 hand で握り、ペン先を書く所 to へ向ける(届かなければ、その向きへ 26 だけ)。軸は手首の側へ
+fn drawPen(cv: *gfx.Canvas, hand: [2]f32, wrist: [2]f32, to: ?[2]f32, acc: Color) void {
+    var nib = hand;
+    var dx = wrist[0] - hand[0];
+    var dy = wrist[1] - hand[1] - 30;
+    if (to) |p| {
+        const tx = p[0] - hand[0];
+        const ty = p[1] - hand[1];
+        const tl = @sqrt(tx * tx + ty * ty);
+        if (tl > 1) {
+            const k = @min(tl, 26) / tl;
+            nib = .{ hand[0] + tx * k, hand[1] + ty * k };
+            dx = -tx / tl;
+            dy = -ty / tl - 0.6; // 上へ寝かせて持つ
+        }
+    }
+    const l = @sqrt(dx * dx + dy * dy);
+    if (l < 1e-3) return;
+    dx /= l;
+    dy /= l;
+    const len: f32 = 48;
+    const p0 = [2]f32{ nib[0] + dx * 7, nib[1] + dy * 7 };
+    const p1 = [2]f32{ nib[0] + dx * len, nib[1] + dy * len };
+    cv.line(p0[0], p0[1], p1[0], p1[1], 6, Color.hex(0x141a28).alpha(0.92));
+    cv.line(p0[0], p0[1], p1[0], p1[1], 2.5, Color.hex(0xe8eef8).alpha(0.85));
+    cv.line(nib[0] + dx * 30, nib[1] + dy * 30, nib[0] + dx * 34, nib[1] + dy * 34, 7, acc);
+    cv.line(nib[0], nib[1], p0[0], p0[1], 2.5, acc);
+    cv.rect(nib[0] - 4, nib[1] - 4, 8, 8, 4, acc.alpha(0.4));
+}
+
+/// フォルダの本: 引き出して開き、ページをめくって目当ての項目に触れる
+fn drawFiles(cv: *gfx.Canvas, x: f32, y: f32, w: f32, h: f32, acc: Color, fg: Color, t: f32) void {
+    const d = t - s.t0;
+    const e: f32 = if (s.end_t > 0 and t >= s.end_t) t - s.end_t else -1;
+    const bx = x + 12;
+    const by = y + 42;
+    const bw = w - 24;
+    const bh = h - 52;
+    const pw = bw / 2;
+    const spine = bx + pw;
+    var L: *const Listing = &s.cur;
+    var dd = d; // このフォルダを出してから
+    var open_k = ease((d - 0.45) / 0.4);
+    var drop = 1 - ease(d / 0.45); // 0 = 置いた所、1 = 下にしまってある
+    var lift: f32 = 0; // 上へ送る(git)
+    var fresh = false; // 終わった後の中身(行き先のフォルダ・作った・消した後)
+    if (e >= 0 and s.has_next) {
+        if (s.op == .open) {
+            if (e < 0.6) {
+                open_k = 1 - ease(e / 0.35);
+                drop = ease((e - 0.3) / 0.3);
+            } else {
+                L = &s.next;
+                dd = e - 0.6;
+                open_k = ease((dd - 0.45) / 0.4);
+                drop = 1 - ease(dd / 0.45);
+                fresh = true;
+            }
+        } else if (s.op == .send) {
+            open_k = 1 - ease((e - 0.2) / 0.4);
+            lift = ease((e - 0.55) / 0.6);
+        } else if (e > 0.5 or s.op == .create) {
+            L = &s.next;
+            fresh = true;
+        }
+    }
+    if (lift >= 0.99) return;
+    const oy = drop * bh * 0.8 - lift * bh * 0.9;
+    cv.save();
+    defer cv.restore();
+    const keep = cv.clip;
+    defer cv.clip = keep;
+    cv.clipWithin(x + 2, y + 32, w - 4, h - 34);
+    cv.opacity((1 - lift) * (1 - drop * 0.7));
+    cv.translate(0, oy);
+    // ページ: 行き先のフォルダは最初のページ。ほかは目当ての項目のページまでめくる
+    const wp: usize = if (fresh) (if (s.op == .open) 0 else if (target(L)) |i| i / ROWS else 0) else wantPage(L);
+    const pf = std.math.clamp((dd - FLIP_AT) / FLIP_EACH, 0, @as(f32, @floatFromInt(wp)));
+    const page: usize = @intFromFloat(@floor(pf));
+    const flip = pf - @floor(pf);
+    const paper = Color.hex(0xdfe8f5);
+    var touch: ?[2]f32 = null;
+    // 左のページ(表紙の裏): フォルダの名前・場所・中身の数
+    if (open_k > 0.5) {
+        const k = (open_k - 0.5) * 2;
+        cv.rectBorder(bx, by, pw - 2, bh, 6, paper.alpha(0.08 * k), acc.alpha(0.3 * k), 1);
+        const p = L.path();
+        _ = cv.text(bx + 12, by + 24, 13, fg.alpha(k), if (p.len > 1) std.fs.path.basename(p) else p, .{ .bold = true, .max_w = pw - 24 });
+        _ = cv.text(bx + 12, by + 42, 10, fg.alpha(0.55 * k), p, .{ .max_w = pw - 24 });
+        var nb: [48]u8 = undefined;
+        _ = cv.text(bx + 12, by + bh - 14, 10.5, acc.alpha(k), std.fmt.bufPrint(&nb, "{d} 項目 · {d}/{d}", .{ L.n, page + 1, pages(L) }) catch "", .{});
+    }
+    // 右のページ: 今のページ(めくっている間は、その下の次のページ)
+    cv.rectBorder(spine + 2, by, pw - 2, bh, 6, paper.alpha(0.08), acc.alpha(0.3), 1);
+    rowsOf(cv, L, if (flip > 0) page + 1 else page, spine + 2, by, pw - 2, bh, acc, fg, dd, e, fresh, true, &touch);
+    // めくっているページ: 右で細くなり、背を越えて左で広がる
+    if (flip > 0) {
+        if (flip < 0.5) {
+            const sw = (pw - 2) * (1 - flip * 2);
+            const k2 = cv.clip;
+            cv.clipWithin(spine + 2, by, sw, bh);
+            cv.rect(spine + 2, by, pw - 2, bh, 6, Color.hex(0x0b1220).alpha(0.9));
+            cv.rectBorder(spine + 2, by, pw - 2, bh, 6, paper.alpha(0.12), acc.alpha(0.3), 1);
+            rowsOf(cv, L, page, spine + 2, by, pw - 2, bh, acc, fg, dd, e, fresh, false, &touch);
+            cv.clip = k2;
+            cv.rect(spine + 2 + sw - 12, by, 12, bh, 0, Color.hex(0x000000).alpha(0.25 * flip * 2));
+        } else {
+            const sw = (pw - 2) * (flip * 2 - 1);
+            cv.rect(spine - sw, by, sw, bh, 6, Color.hex(0x0b1220).alpha(0.9));
+            cv.rectBorder(spine - sw, by, sw, bh, 6, paper.alpha(0.16), acc.alpha(0.3), 1);
+        }
+        touch = .{ spine + (pw - 2) * (1 - flip * 2) + 4, by + bh * 0.85 }; // ページの端をつまんでめくる
+    }
+    // 表紙: 右に閉じた表紙が、背を軸に左へ開く
+    if (open_k < 1) {
+        const cover = acc.mix(Color.hex(0x1a2234), 0.35);
+        if (open_k < 0.5) {
+            const cw = pw * (1 - open_k * 2);
+            cv.rect(spine + 10, by - 10, @min(cw, pw * 0.4), 14, 4, cover);
+            cv.rect(spine, by, cw, bh, 6, cover.alpha(0.95));
+            cv.rect(spine, by, cw, bh * 0.4, 6, Color.hex(0xffffff).alpha(0.06));
+            if (cw > pw * 0.6) {
+                const p = L.path();
+                _ = cv.text(spine + cw / 2, by + bh / 2, 13, Color.hex(0xffffff), if (p.len > 1) std.fs.path.basename(p) else p, .{ .bold = true, .alignment = .center, .max_w = cw - 16 });
+            }
+            touch = .{ spine + cw - 6, by + bh * 0.5 };
+        } else {
+            const cw = pw * (open_k * 2 - 1);
+            cv.rect(spine - cw, by, cw, bh, 6, cover.alpha(0.6));
+        }
+    }
+    if (touch == null) touch = .{ spine + pw * (0.3 + 0.4 * (0.5 + 0.5 * @sin(d * 1.6))), by + bh * 0.55 };
+    s.touch = .{ touch.?[0], touch.?[1] + oy };
+}
+
+/// 右のページの行(ROWS 行)。live: 目当ての項目の演技(触れる・線を引く・運ぶ・書く)をする
+fn rowsOf(cv: *gfx.Canvas, L: *const Listing, pg: usize, rx: f32, ry: f32, rw: f32, rh: f32, acc: Color, fg: Color, dd: f32, e: f32, fresh: bool, live: bool, touch: *?[2]f32) void {
+    const rowh = (rh - 16) / ROWS;
+    const tt = touchTime();
+    if (L.n == 0) _ = cv.text(rx + rw / 2, ry + rh / 2, 11, fg.alpha(0.5), "(空のフォルダ)", .{ .alignment = .center });
+    var i = pg * ROWS;
+    while (i < @min(L.n, (pg + 1) * ROWS)) : (i += 1) {
+        const r: f32 = @floatFromInt(i - pg * ROWS);
+        const yy = ry + 12 + rowh * (r + 0.72);
         const nm = L.name(i);
-        const hit = isArg(nm);
-        if (!show_next) switch (s.op) {
-            .list => {
-                const k = ease((d - 0.5 - @as(f32, @floatFromInt(i)) * 0.07) / 0.25);
-                sc = k;
-                alpha = k;
+        const hit = live and isArg(nm);
+        var col = if (L.is_dir[i]) acc else fg.alpha(0.85);
+        var alpha: f32 = 1;
+        var reveal: f32 = 1;
+        const ix = rx + 14;
+        const tx = rx + 28;
+        const tw = @min(cv.measure(nm, 11, false), rw - 40);
+        if (hit and !fresh) switch (s.op) {
+            .open => {
+                cv.rect(rx + 5, yy - rowh * 0.72, rw - 10, rowh, 4, acc.alpha(0.12 + 0.4 * pulse(dd, tt)));
+                touch.* = .{ tx + tw * 0.5, yy - 4 };
             },
-            .discard => if (hit) {
-                const k = ease((d - 1.4) / 0.8); // 触れてから、ほどけて消える
-                sc = 1 - k * 0.6;
-                alpha = 1 - k;
-                tint = Color.hex(0xff6b6b);
+            .discard => {
+                // 名前に線を引いて、消す
+                const k = ease((dd - tt) / 0.6);
+                col = Color.hex(RED);
+                cv.line(tx, yy - 4, tx + tw * k, yy - 4, 1.8, col);
+                if (k < 1) touch.* = .{ tx + tw * k, yy - 4 };
+                alpha = 1 - ease((dd - tt - 0.9) / 0.6);
             },
-            .move, .copy => if (hit) {
-                tint = Color.hex(0xffd479);
-            },
-            .send => {
-                const k = ease((d - 1.4 - @as(f32, @floatFromInt(i)) * 0.04) / 0.6);
-                tint = tint.mix(Color.hex(0x5ee6a0), k);
+            .move, .copy => {
+                // 持ち上げて、行き先へ運ぶ(行き先が同じページに無ければ、ページの外へ)
+                col = Color.hex(YELLOW);
+                const k = ease((dd - tt) / 0.9);
+                var to = [2]f32{ rx + rw + 24, ry + rh * 0.15 };
+                if (s.nargs >= 2) if (L.find(arg(1))) |di| if (di / ROWS == pg) {
+                    to = .{ rx + 28, ry + 12 + rowh * (@as(f32, @floatFromInt(di - pg * ROWS)) + 0.72) };
+                };
+                if (k > 0) {
+                    const px = tx + (to[0] - tx) * k;
+                    const py = yy + (to[1] - yy) * k - @sin(k * std.math.pi) * 26;
+                    cv.rect(px - 6, py - 14, tw + 14, 18, 5, Color.hex(YELLOW).alpha(0.22));
+                    _ = cv.text(px, py, 11, Color.hex(YELLOW), nm, .{ .max_w = rw - 40 });
+                    touch.* = .{ px + tw * 0.3, py - 5 };
+                    if (s.op == .move) alpha = 1 - k * 0.75;
+                } else touch.* = .{ tx + tw * 0.5, yy - 4 };
             },
             else => {},
         };
-        if (show_next and s.op == .create and isArg(nm)) {
-            const k = ease((t - s.end_t - 0.3) / 0.5);
-            sc = 0.4 + 0.6 * k;
-            tint = Color.hex(0x5ee6a0);
+        if (live and !fresh and s.op == .send) col = col.mix(Color.hex(GREEN), ease((dd - tt - r * 0.06) / 0.5));
+        if (live and !fresh and s.op == .list and touch.* == null and dd > FLIP_AT) {
+            // 上から順に指でなぞって読む
+            if (@as(usize, @intFromFloat(@mod((dd - FLIP_AT) / 0.2, @as(f32, ROWS)))) == i - pg * ROWS) {
+                cv.rect(rx + 5, yy - rowh * 0.72, rw - 10, rowh, 4, acc.alpha(0.12));
+                touch.* = .{ tx + tw, yy - 4 };
+            }
+        }
+        if (live and fresh and s.op == .create and isArg(nm)) {
+            // 新しい名前を書き込む
+            reveal = ease((e - 0.2) / 0.8);
+            col = Color.hex(GREEN);
+            if (reveal < 1) touch.* = .{ tx + tw * reveal, yy - 4 };
         }
         if (alpha <= 0.02) continue;
         cv.save();
+        defer cv.restore();
         cv.opacity(alpha);
-        cv.scaleAbout(cx, cy, sc);
-        icon(cv, cx, cy, L.is_dir[i], tint);
-        _ = cv.text(cx, cy + 30, 11, fg.alpha(0.9), nm, .{ .alignment = .center, .max_w = cw - 6 });
-        cv.restore();
-        // 触れる所: 行き先のフォルダ・消す・運ぶファイル
-        if (!show_next and hit and s.touch == null) s.touch = .{ cx, cy };
+        if (L.is_dir[i]) {
+            cv.rect(ix - 7, yy - 12, 6, 3, 1, col);
+            cv.rect(ix - 7, yy - 10, 14, 10, 2, col.alpha(0.85));
+        } else cv.rect(ix - 5, yy - 12, 10, 13, 1.5, col.alpha(0.7));
+        const keep = cv.clip;
+        defer cv.clip = keep;
+        if (reveal < 1) cv.clipWithin(tx - 2, yy - 16, tw * reveal + 2, 22);
+        _ = cv.text(tx, yy, 11, if (L.is_dir[i] and col.r == acc.r) fg else col, nm, .{ .max_w = rw - 40 });
     }
-    cv.restore();
-    // 運ぶ: 選んだファイルが行き先(フォルダならその上・無ければ右下)へ飛ぶ
-    if (!show_next and (s.op == .move or s.op == .copy) and s.nargs >= 2) {
-        if (s.cur.find(arg(0))) |si| {
-            const from = cellPos(si, gx, gy, cw, chh, cols);
-            const to = if (s.cur.find(arg(1))) |di| cellPos(di, gx, gy, cw, chh, cols) else [2]f32{ x + w - 40, y + h - 40 };
-            const k = ease((d - 1.4) / 0.9);
-            const px = from[0] + (to[0] - from[0]) * k;
-            const py = from[1] + (to[1] - from[1]) * k - @sin(k * std.math.pi) * 30;
-            icon(cv, px, py, s.cur.is_dir[si], Color.hex(0xffd479));
-            s.touch = .{ px, py };
-        }
-    }
-    // 何も選ばない操作(ls・作る・送る): 窓の真ん中あたりを撫でる
-    if (s.touch == null) s.touch = .{ x + w * (0.3 + 0.4 * (0.5 + 0.5 * @sin(d * 1.6))), y + h * 0.55 };
-    if (L.n == 0) _ = cv.text(x + w / 2, y + h / 2, 12, fg.alpha(0.5), "(空のフォルダ)", .{ .alignment = .center });
-}
-
-fn cellPos(i: usize, gx: f32, gy: f32, cw: f32, chh: f32, cols: usize) [2]f32 {
-    return .{ gx + cw * @as(f32, @floatFromInt(i % cols)) + cw / 2, gy + chh * @as(f32, @floatFromInt(i / cols)) + 22 };
 }
 
 fn isArg(nm: []const u8) bool {
@@ -433,56 +796,35 @@ fn isArg(nm: []const u8) bool {
 
 fn opLabel() []const u8 {
     return switch (s.op) {
-        .open => "移動",
-        .list => "一覧",
-        .discard => "削除",
-        .move => "移動・名前を変える",
-        .copy => "コピー",
+        .open => "cd",
+        .list => "ls",
+        .discard => "rm",
+        .move => "mv",
+        .copy => "cp",
         .create => "作る",
-        .send => "送る",
+        .send => "git",
         .write, .none => "",
     };
 }
 
-/// ホームを ~ に
-fn shortPath(p: []const u8) []const u8 {
-    return p; // shortcut: ホームを ~ に縮めない(バッファが要る)。長いときは max_w で「…」になる
-}
-
-/// フォルダ(つまみの付いた板)・ファイル(角を折った紙)
-fn icon(cv: *gfx.Canvas, cx: f32, cy: f32, is_dir: bool, col: Color) void {
-    if (is_dir) {
-        cv.rect(cx - 18, cy - 15, 15, 6, 2, col.alpha(0.9));
-        cv.rect(cx - 18, cy - 11, 36, 25, 4, col.alpha(0.85));
-        cv.rect(cx - 18, cy - 6, 36, 20, 4, col.alpha(0.55));
-    } else {
-        cv.rect(cx - 13, cy - 16, 26, 32, 3, col.alpha(0.75));
-        cv.rect(cx - 8, cy - 6, 16, 2, 1, Color.hex(0x000000).alpha(0.25));
-        cv.rect(cx - 8, cy, 16, 2, 1, Color.hex(0x000000).alpha(0.25));
-        cv.rect(cx - 8, cy + 6, 11, 2, 1, Color.hex(0x000000).alpha(0.25));
-    }
-}
-
-fn drawEditor(app: *App, cv: *gfx.Canvas, x: f32, y: f32, w: f32, h: f32, acc: Color, t: f32) void {
-    const fg = theme.text(app);
+/// エディタ: ペンで 1 行ずつ書き直す(書いている行はペン先まで見せ、まだの行は薄く)
+fn drawEditor(cv: *gfx.Canvas, x: f32, y: f32, w: f32, h: f32, acc: Color, fg: Color, t: f32) void {
     const d = t - s.t0;
-    _ = cv.text(x + 16, y + 26, 13, fg, std.fs.path.basename(s.file[0..s.file_len]), .{ .bold = true, .max_w = w - 32 });
-    cv.rect(x + 12, y + 38, w - 24, 1, 0, fg.alpha(0.15));
     const lh: f32 = 19;
     const fs: f32 = 12;
     const lx = x + 18;
-    const ly = y + 58;
-    const rows: usize = @intFromFloat(@max(1, (h - 70) / lh));
+    const ly = y + 56;
+    const rows: usize = @intFromFloat(@max(1, (h - 66) / lh));
     const done = s.end_t > 0 and t >= s.end_t;
     const P = if (done) &s.after else &s.before;
     const n = @min(@max(P.n, 1), rows);
-    // 書いている行: 書き終えるまで、上から順に 1 行ずつペンでなぞる(繰り返し)
+    // 書いている行: 書き終えるまで、上から順に 1 行ずつ(繰り返し)
     const per: f32 = 1.6;
     const cur_line: usize = if (done) n else @as(usize, @intFromFloat(@mod(@max(d - 0.6, 0) / per, @as(f32, @floatFromInt(n)))));
     const frac = if (done) 1 else @mod(@max(d - 0.6, 0) / per, 1.0);
-    cv.save();
-    cv.setClip(x + 4, y + 40, w - 8, h - 44);
-    defer cv.setClip(0, 0, 0, 0); // restore ではクリップは戻らない
+    const keep = cv.clip;
+    defer cv.clip = keep;
+    cv.clipWithin(x + 4, y + 32, w - 8, h - 36);
     for (0..n) |i| {
         const yy = ly + lh * @as(f32, @floatFromInt(i));
         const txt = if (i < P.n) P.line(i) else "";
@@ -491,53 +833,25 @@ fn drawEditor(app: *App, cv: *gfx.Canvas, x: f32, y: f32, w: f32, h: f32, acc: C
             const k = 1 - ease((t - s.end_t - 0.2) / 1.8);
             cv.rect(x + 10, yy - 14, w - 20, lh, 4, acc.alpha(0.12 + 0.3 * k));
         }
-        _ = cv.text(lx, yy, fs, if (changed) acc else fg.alpha(0.8), txt, .{ .max_w = w - 36 });
+        const col = if (changed) acc else if (!done and i > cur_line) fg.alpha(0.3) else fg.alpha(0.85);
         if (!done and i == cur_line) {
-            // ペンの通った所まで、光る下線
-            const tw = @min(cv.measure(txt, fs, false), w - 36);
-            const px = lx + @max(tw, 40) * frac;
-            cv.rect(lx, yy + 4, px - lx, 2, 1, acc.alpha(0.8));
-            s.touch = .{ px, yy };
-        }
+            const tw = @max(@min(cv.measure(txt, fs, false), w - 36), 40);
+            const px = lx + tw * frac;
+            _ = cv.text(lx, yy, fs, fg.alpha(0.3), txt, .{ .max_w = w - 36 });
+            const k2 = cv.clip;
+            cv.clipWithin(lx - 2, yy - lh, px - lx + 2, lh + 6);
+            _ = cv.text(lx, yy, fs, fg, txt, .{ .max_w = w - 36 });
+            cv.clip = k2;
+            cv.rect(px - 4, yy - fs * 0.45 - 4, 8, 8, 4, acc.alpha(0.35));
+            s.touch = .{ px, yy - fs * 0.4 };
+        } else _ = cv.text(lx, yy, fs, col, txt, .{ .max_w = w - 36 });
     }
-    cv.restore();
     if (done) {
         var nb: [64]u8 = undefined;
         const nch = changedCount();
         const msg = if (nch > 0) std.fmt.bufPrint(&nb, "書き直した行 {d}", .{nch}) catch "" else "変わっていません";
-        _ = cv.text(x + w - 16, y + 26, 11, acc, msg, .{ .alignment = .right });
-        if (s.touch == null) s.touch = .{ x + w - 60, y + 22 };
-    }
-}
-
-/// AI の端末: 打った行が光の帯で下から積もっていく(中身の文字は分からないので、文字らしいものは書かない)
-fn drawTerminal(app: *App, cv: *gfx.Canvas, x: f32, y: f32, w: f32, h: f32, acc: Color, t: f32) void {
-    const fg = theme.text(app);
-    cv.rect(x + 6, y + 38, w - 12, h - 44, 11, Color.hex(0x05070d).alpha(0.55));
-    for ([_]u32{ 0xff6b6b, 0xffd479, 0x5ee6a0 }, 0..) |col, i| cv.rect(x + 16 + 15 * @as(f32, @floatFromInt(i)), y + 16, 9, 9, 4.5, Color.hex(col).alpha(0.85));
-    _ = cv.text(x + 68, y + 26, 13, fg, arg(0), .{ .bold = true, .max_w = w * 0.45 });
-    _ = cv.text(x + w - 16, y + 26, 12, acc, s.note[0..s.note_len], .{ .alignment = .right });
-    const lh: f32 = 18;
-    const per: f32 = 1.3; // 1 行を打つ秒数
-    const rows: usize = @intFromFloat(@max(2, (h - 66) / lh));
-    const at = if (s.typing) @max(t - s.type_t - 0.6, 0) / per else 0;
-    const cur: usize = @intFromFloat(at);
-    const first = cur -| (rows - 1);
-    for (first..cur + 1) |n| {
-        const yy = y + 60 + lh * @as(f32, @floatFromInt(n - first));
-        // 行ごとに決まった長さと字下げ(番号から作る)
-        const hash = std.hash.Wyhash.hash(7, std.mem.asBytes(&n));
-        const indent: f32 = @floatFromInt(hash % 3 * 14);
-        const full = (w - 70 - indent) * (0.3 + 0.7 * @as(f32, @floatFromInt(hash >> 8 & 255)) / 255);
-        const done = n < cur;
-        const len = if (done) full else full * (at - @floor(at));
-        if (n % 4 == 0) _ = cv.text(x + 16, yy + 4, 12, acc, "❯", .{});
-        cv.rect(x + 32 + indent, yy - 3, len, 6, 3, if (n % 4 == 0) acc.alpha(0.75) else fg.alpha(0.38));
-        if (!done) {
-            // カーソル(打っていない間は点滅)と、指の触れる所
-            if (s.typing or @mod(t, 1.1) < 0.6) cv.rect(x + 34 + indent + len, yy - 7, 7, 14, 1, acc.alpha(0.95));
-            s.touch = .{ x + 37 + indent + len, yy };
-        }
+        _ = cv.text(x + w - 16, y + h - 12, 11, acc, msg, .{ .alignment = .right });
+        if (s.touch == null) s.touch = .{ x + w - 60, y + h - 16 };
     }
 }
 
@@ -586,7 +900,69 @@ test "フォルダを読み、cd の行き先へ切り替え、エディタで�
     try tt.expect(!begin(.write, "relative", "vim x", 0)); // 端末の場所が分からないときはしない
 }
 
-test "AI の端末: 打っている間だけ忙しく、ファイルの窓とは別に開いたまま" {
+/// Claude Code の PreToolUse の JSON から、端末に書く 1 行(Bash はコマンド、ほかは「道具 対象」)。
+/// 長い JSON は途中で切れて届くので、JSON として読まずに、キーの後ろの文字列を拾う
+pub fn toolLine(json: []const u8, buf: []u8) ?[]const u8 {
+    var nb: [48]u8 = undefined;
+    const tool = jsonStr(json, "tool_name", &nb) orelse return null;
+    var w = std.io.fixedBufferStream(buf);
+    if (!std.mem.eql(u8, tool, "Bash")) w.writer().print("{s} ", .{tool}) catch {};
+    const at = w.pos;
+    for ([_][]const u8{ "command", "file_path", "pattern", "url", "description" }) |k| {
+        if (jsonStr(json, k, buf[at..])) |v| return buf[0 .. at + v.len];
+    }
+    return std.mem.trimRight(u8, buf[0..at], " ");
+}
+
+/// "key": "…" の中身(\n などは空白に、\" \\ はそのまま 1 文字に。\u は ? に)。終わりの " が無ければそこまで
+fn jsonStr(json: []const u8, key: []const u8, out: []u8) ?[]const u8 {
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, json, from, key)) |i| {
+        from = i + key.len;
+        if (i == 0 or json[i - 1] != '"' or from >= json.len or json[from] != '"') continue;
+        var j = from + 1;
+        while (j < json.len and (json[j] == ' ' or json[j] == ':')) j += 1;
+        if (j >= json.len or json[j] != '"') continue;
+        j += 1;
+        var n: usize = 0;
+        while (j < json.len and json[j] != '"' and n < out.len) : (j += 1) {
+            var ch = json[j];
+            if (ch == '\\' and j + 1 < json.len) {
+                j += 1;
+                ch = switch (json[j]) {
+                    'n', 't', 'r' => ' ',
+                    'u' => blk: {
+                        j += @min(4, json.len - 1 - j);
+                        break :blk '?';
+                    },
+                    else => json[j],
+                };
+            }
+            out[n] = ch;
+            n += 1;
+        }
+        while (n > 0 and !std.unicode.utf8ValidateSlice(out[0..n])) n -= 1;
+        return out[0..n];
+    }
+    return null;
+}
+
+test "AI の道具の 1 行: Bash はコマンド、ほかは道具と対象。途中で切れた JSON も" {
+    const tt = std.testing;
+    var b: [128]u8 = undefined;
+    try tt.expectEqualStrings("ls -la \"x\" zig build", toolLine(
+        \\{"session_id":"a","tool_name":"Bash","tool_input":{"command":"ls -la \"x\"\nzig build","description":"見る"}}
+    , &b).?);
+    try tt.expectEqualStrings("Edit /home/u/a.zig", toolLine(
+        \\{"tool_name": "Edit", "tool_input": {"file_path": "/home/u/a.zig", "old_string": "x"}}
+    , &b).?);
+    try tt.expectEqualStrings("Write /tmp/lo", toolLine(
+        \\{"tool_name":"Write","tool_input":{"file_path":"/tmp/lo
+    , &b).?);
+    try tt.expect(toolLine("{}", &b) == null);
+}
+
+test "AI の端末: 考えている間だけ忙しく、ファイルの窓とは別に開いたまま" {
     const tt = std.testing;
     terminal("Claude Code", "考えています…", true, 100);
     try tt.expect(busy(100.5) and kind() == .terminal);
@@ -595,4 +971,34 @@ test "AI の端末: 打っている間だけ忙しく、ファイルの窓とは
     try tt.expect(active(3701) and !busy(3701) and openedAt() == 100);
     close(3702);
     try tt.expect(!active(3703));
+}
+
+test "見回り: コマンドを書き終えてから出力が出て、時間が来たら閉じる" {
+    const tt = std.testing;
+    monitor("kernel", 10, 0);
+    try tt.expect(!wantsCommand(0.5) and wantsCommand(2.1));
+    run("cat /proc/loadavg", "0.52 0.40 0.31 2/612 4410\n", 2.1);
+    try tt.expectEqual(@as(usize, 2), s.term.n); // 空の最後の行は数えない
+    const out = s.term.back(0).?;
+    try tt.expect(out.kind == .out and out.t > 2.1 + writeDur(17));
+    try tt.expect(busy(3) and !wantsCommand(3));
+    try tt.expect(active(9));
+    try tt.expect(active(11.5)); // 閉じ始める
+    try tt.expect(!active(12));
+}
+
+test "行の輪: 古いものから押し出し、長い行は文字の途中で切らない" {
+    const tt = std.testing;
+    var r: Ring(4) = .{};
+    for (0..6) |i| {
+        var b: [8]u8 = undefined;
+        r.push(.out, std.fmt.bufPrint(&b, "{d}", .{i}) catch "", 0);
+    }
+    try tt.expectEqualStrings("5", r.back(0).?.text());
+    try tt.expectEqualStrings("2", r.back(3).?.text());
+    try tt.expect(r.back(4) == null);
+    var l: Line = .{};
+    l.set(.out, "a\tb" ++ "あ" ** 40, 0);
+    try tt.expect(l.len <= COLS and std.unicode.utf8ValidateSlice(l.text()));
+    try tt.expectEqual(@as(u8, ' '), l.text()[1]);
 }

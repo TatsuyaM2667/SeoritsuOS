@@ -499,7 +499,7 @@ fn handle(app: *App, line: []const u8, out: []u8) []const u8 {
             const sub = std.mem.trim(u8, rest[2..], " ");
             const sp = std.mem.indexOfScalar(u8, sub, ' ') orelse sub.len;
             if (!app.cfg.char_ai) return "ok";
-            return if (character.aiEvent(app, sub[0..sp], std.mem.trim(u8, sub[sp..], " "))) "ok" else "error: character ai begin [名前] | think | ask | done | end";
+            return if (character.aiEvent(app, sub[0..sp], std.mem.trim(u8, sub[sp..], " "))) "ok" else "error: character ai begin [名前] | think | tool <JSON> | ask | done | end";
         }
         // 一緒に作業(ポモドーロ): pomodoro start | stop | toggle
         if (eq(u8, arg, "pomodoro")) {

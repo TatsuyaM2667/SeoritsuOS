@@ -341,6 +341,119 @@ pub fn cpuTemp() ?f32 {
     return best;
 }
 
+// ---------------- カーネルの動き(キャラクターの横の端末に出す) ----------------
+
+/// /proc/stat などの数(足していく数は、前の値との差で「1 秒あたり」にする)
+pub const Kernel = struct {
+    /// 文脈の切り替え・割り込み・作ったプロセスの、起動からの数
+    ctxt: u64 = 0,
+    intr: u64 = 0,
+    forks: u64 = 0,
+    running: u32 = 0,
+    blocked: u32 = 0,
+    load: [3]f32 = .{ 0, 0, 0 },
+    mem_total_kb: u64 = 0,
+    mem_avail_kb: u64 = 0,
+};
+
+var kbuf: [64 * 1024]u8 = undefined;
+
+/// ファイルを全部読む(/proc は 1 回の read で返す量が限られる)
+fn readAll(path: [*:0]const u8, buf: []u8) ?[]const u8 {
+    const fd = c.open(path, c.O_RDONLY | c.O_CLOEXEC);
+    if (fd < 0) return null;
+    defer _ = c.close(fd);
+    var n: usize = 0;
+    while (n < buf.len) {
+        const got = c.read(fd, buf[n..].ptr, buf.len - n);
+        if (got <= 0) break;
+        n += @intCast(got);
+    }
+    return if (n > 0) buf[0..n] else null;
+}
+
+pub fn kernel() ?Kernel {
+    if (is_bsd) return null; // shortcut: FreeBSD は vm.stats の sysctl で読める。キャラクターの端末に出したくなったら bsd.zig に
+    var k = Kernel{};
+    const s = readAll("/proc/stat", &kbuf) orelse return null;
+    var lines = std.mem.splitScalar(u8, s, '\n');
+    while (lines.next()) |l| {
+        var it = std.mem.tokenizeScalar(u8, l, ' ');
+        const key = it.next() orelse continue;
+        const v = std.fmt.parseInt(u64, it.next() orelse continue, 10) catch continue;
+        if (std.mem.eql(u8, key, "ctxt")) k.ctxt = v else if (std.mem.eql(u8, key, "intr")) k.intr = v else if (std.mem.eql(u8, key, "processes")) k.forks = v else if (std.mem.eql(u8, key, "procs_running")) k.running = @intCast(@min(v, 1 << 31)) else if (std.mem.eql(u8, key, "procs_blocked")) k.blocked = @intCast(@min(v, 1 << 31));
+    }
+    var lb: [128]u8 = undefined;
+    if (readFile("/proc/loadavg", &lb)) |la| {
+        var it = std.mem.tokenizeScalar(u8, la, ' ');
+        for (&k.load) |*x| x.* = std.fmt.parseFloat(f32, it.next() orelse break) catch 0;
+    }
+    var mb: [2048]u8 = undefined;
+    if (readFile("/proc/meminfo", &mb)) |mi| {
+        var ml = std.mem.splitScalar(u8, mi, '\n');
+        while (ml.next()) |l| {
+            var it = std.mem.tokenizeAny(u8, l, ": ");
+            const key = it.next() orelse continue;
+            const v = std.fmt.parseInt(u64, it.next() orelse continue, 10) catch continue;
+            if (std.mem.eql(u8, key, "MemTotal")) k.mem_total_kb = v;
+            if (std.mem.eql(u8, key, "MemAvailable")) k.mem_avail_kb = v;
+        }
+    }
+    return k;
+}
+
+/// 今あるプロセスの番号(小さい順に out へ。返すのは数)
+pub fn pids(out: []u32) usize {
+    if (is_bsd) return 0;
+    var d = std.fs.openDirAbsolute("/proc", .{ .iterate = true }) catch return 0;
+    defer d.close();
+    var n: usize = 0;
+    var it = d.iterate();
+    while (it.next() catch null) |e| {
+        if (n >= out.len) break;
+        out[n] = std.fmt.parseInt(u32, e.name, 10) catch continue;
+        n += 1;
+    }
+    std.mem.sort(u32, out[0..n], {}, std.sort.asc(u32));
+    return n;
+}
+
+/// プロセスの名前(/proc/<pid>/comm)
+pub fn procName(pid: u32, buf: []u8) ?[]const u8 {
+    if (is_bsd) return null;
+    var p: [48]u8 = undefined;
+    return readFile(std.fmt.bufPrintZ(&p, "/proc/{d}/comm", .{pid}) catch return null, buf);
+}
+
+/// キャラクターが端末で「読んで見せる」ファイル(コマンドの形と、その中身を読む所・先頭から何行か)。
+/// 中身はその場で本物を読む。読めないもの(無い・権限が無い)は飛ばす
+pub const Probe = struct { cmd: []const u8, path: [:0]const u8, lines: u8 };
+pub const probes: []const Probe = if (is_bsd) &.{} else &.{
+    .{ .cmd = "cat /proc/loadavg", .path = "/proc/loadavg", .lines = 1 },
+    .{ .cmd = "head -5 /proc/meminfo", .path = "/proc/meminfo", .lines = 5 },
+    .{ .cmd = "cat /proc/pressure/cpu", .path = "/proc/pressure/cpu", .lines = 2 },
+    .{ .cmd = "cat /proc/pressure/io", .path = "/proc/pressure/io", .lines = 2 },
+    .{ .cmd = "cat /proc/version", .path = "/proc/version", .lines = 1 },
+    .{ .cmd = "head -4 /proc/interrupts", .path = "/proc/interrupts", .lines = 4 },
+    .{ .cmd = "cat /sys/class/thermal/thermal_zone0/temp", .path = "/sys/class/thermal/thermal_zone0/temp", .lines = 1 },
+    .{ .cmd = "cat /sys/class/power_supply/BAT0/capacity", .path = "/sys/class/power_supply/BAT0/capacity", .lines = 1 },
+    .{ .cmd = "head -6 /proc/self/status", .path = "/proc/self/status", .lines = 6 },
+    .{ .cmd = "cat /proc/sys/kernel/osrelease", .path = "/proc/sys/kernel/osrelease", .lines = 1 },
+    .{ .cmd = "head -3 /proc/vmstat", .path = "/proc/vmstat", .lines = 3 },
+    .{ .cmd = "cat /proc/sys/fs/file-nr", .path = "/proc/sys/fs/file-nr", .lines = 1 },
+};
+
+/// probe の中身(先頭の lines 行)。読めなければ null
+pub fn probe(p: Probe, buf: []u8) ?[]const u8 {
+    const s = readAll(p.path, buf) orelse return null;
+    var n: usize = 0;
+    var end: usize = 0;
+    while (end < s.len and n < p.lines) : (n += 1) {
+        end = if (std.mem.indexOfScalarPos(u8, s, end, '\n')) |i| i + 1 else s.len;
+    }
+    return std.mem.trimRight(u8, s[0..end], "\n ");
+}
+
 // ---------------- 子プロセス ----------------
 
 /// argv を実行し、標準出力を buf に取り込んで返す(同期・短時間コマンド専用)。
