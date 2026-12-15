@@ -3,6 +3,9 @@
 //   ame-config check [ファイル]   文法と値を確かめる。問題があれば「ファイル:行: 内容」を標準エラーへ
 //                                 終了コード 0 問題なし / 1 警告あり / 2 読めない
 //   ame-config path               使う設定ファイルの場所($AME_CONFIG → $XDG_CONFIG_HOME → ~/.config)
+//   ame-config claude-hooks <settings.json> <JSON>
+//                                 Claude Code の設定にキャラクターのフックを足した JSON を標準出力へ
+//                                 (ame-character claude-hooks install が使う。jq が無くても足せるように)
 //
 // ファイルを省くと path の場所。ame-shell は警告があっても起動する(分からない行は無視する)ので、
 // 保存したあとに `ame-config check` で確かめると、効いていない行が分かる。
@@ -13,6 +16,7 @@ fn usage() noreturn {
     std.io.getStdErr().writeAll(
         \\使い方: ame-config check [ファイル]
         \\        ame-config path
+        \\        ame-config claude-hooks <settings.json> <足すフックの JSON>
         \\
     ) catch {};
     std.process.exit(2);
@@ -44,6 +48,25 @@ pub fn main() !void {
     if (eq(u8, args[1], "path")) {
         if (args.len != 2) usage();
         try std.io.getStdOut().writer().print("{s}\n", .{config.userPath(&pb)});
+        return;
+    }
+    if (eq(u8, args[1], "claude-hooks")) {
+        // Claude Code の設定にフックを足した JSON を標準出力へ(書き換えは呼んだ側: ame-character claude-hooks install)
+        if (args.len != 4) usage();
+        var arena = std.heap.ArenaAllocator.init(a);
+        const aa = arena.allocator();
+        const cur = std.fs.cwd().readFileAlloc(aa, args[2], 4 << 20) catch |e| switch (e) {
+            error.FileNotFound => "",
+            else => {
+                std.io.getStdErr().writer().print("ame-config: {s} を読めません({s})\n", .{ args[2], @errorName(e) }) catch {};
+                std.process.exit(2);
+            },
+        };
+        const out = @import("ame_lib").claudehooks.merge(aa, cur, args[3]) catch {
+            std.io.getStdErr().writer().print("ame-config: {s} を JSON として読めません\n", .{args[2]}) catch {};
+            std.process.exit(2);
+        };
+        try std.io.getStdOut().writer().print("{s}\n", .{out});
         return;
     }
     if (!eq(u8, args[1], "check") or args.len > 3) usage();

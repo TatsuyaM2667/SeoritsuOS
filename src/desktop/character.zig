@@ -1122,14 +1122,14 @@ fn gesturePose(g: Gesture, base: Pose, d: f32) Pose {
             // エディタはペンを持って書く(手首を小さく動かす)。窓が閉じたら手を下ろす
             const on = ease(d / 0.5) * (1 - ease((d - st.gest_dur + 0.6) / 0.6));
             // どの窓もペンで: 右手にペンを持って窓へ伸ばし(届かせるのは penReach)、書く間は手首を小さく動かす。
-            // 左手は胸の前で窓の縁を支えるように
+            // 左手は腰の前で軽く控える(胸の前へ寄せると、窓へ伸ばす右腕と交差する)
             const tp = stage.tap(st.time);
             const w: f32 = if (stage.busy(st.time)) 1.0 else 0.3;
             p.arm[R] = mixArr(p.arm[R], [3]f32{ 1.15, 0.15, 0.9 }, on);
             p.elbow[R] = mixArr(p.elbow[R], [2]f32{ 0.9 + @sin(d * 2.1) * 0.05 * w + 0.2 * tp, @sin(d * 7) * 0.06 * w }, on);
             p.wrist[R] = mixArr(p.wrist[R], [2]f32{ -0.3 + @sin(d * 11) * 0.08 * w - 0.2 * tp, @sin(d * 5) * 0.1 * w }, on);
-            p.arm[L] = mixArr(p.arm[L], [3]f32{ 0.7, 0.35, 1.05 }, on);
-            p.elbow[L] = mixArr(p.elbow[L], [2]f32{ 1.1, 0 }, on);
+            p.arm[L] = mixArr(p.arm[L], [3]f32{ 0.35, 0.05, 1.25 }, on);
+            p.elbow[L] = mixArr(p.elbow[L], [2]f32{ 0.75, 0 }, on);
             p.head = .{ -0.13 * on, 0, -0.04 * on };
         },
         .strike => {

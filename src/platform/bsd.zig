@@ -77,6 +77,25 @@ pub fn memory() ?struct { used: f64, total: f64 } {
     return .{ .used = (total - avail) * page, .total = total * page };
 }
 
+/// カーネルの数(キャラクターの横の端末): 文脈の切り替え・割り込み・fork の起動からの数と、負荷
+pub fn counters() ?struct { ctxt: u64, intr: u64, forks: u64, load: [3]f32 } {
+    const sw = int("vm.stats.sys.v_swtch") orelse return null;
+    // struct loadavg { fixpt_t ldavg[3]; long fscale; }
+    const La = extern struct { ldavg: [3]u32, fscale: c_long };
+    var la: La = undefined;
+    var len: usize = @sizeOf(La);
+    var load = [3]f32{ 0, 0, 0 };
+    if (sysctlbyname("vm.loadavg", &la, &len, null, 0) == 0 and la.fscale > 0) {
+        for (&load, la.ldavg) |*l, v| l.* = @as(f32, @floatFromInt(v)) / @as(f32, @floatFromInt(la.fscale));
+    }
+    return .{
+        .ctxt = @intCast(@max(sw, 0)),
+        .intr = @intCast(@max(int("vm.stats.sys.v_intr") orelse 0, 0)),
+        .forks = @intCast(@max(int("vm.stats.vm.v_forks") orelse 0, 0)),
+        .load = load,
+    };
+}
+
 /// dev.cpu.0.temperature(単位は 0.1 K。coretemp(4) / amdtemp(4) が読み込まれているとき)
 pub fn cpuTemp() ?f32 {
     const dk = int("dev.cpu.0.temperature") orelse return null;
