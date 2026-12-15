@@ -41,6 +41,17 @@ pub fn main() !u8 {
         std.mem.replaceScalar(u8, line_buf[start..len], '\n', 0x1f);
     }
 
+    // Claude Code の PreToolUse: 標準入力の JSON(道具の名前と中身)を 1 行にして付ける。入り切らない分は捨てる(ame-shell は途中までで読む)
+    if (std.mem.eql(u8, line_buf[0..len], "character ai tool")) {
+        line_buf[len] = ' ';
+        len += 1;
+        const start = len;
+        len += std.io.getStdIn().readAll(line_buf[len..]) catch 0;
+        for (line_buf[start..len]) |*ch| if (ch.* == '\n' or ch.* == '\r') {
+            ch.* = ' ';
+        };
+    }
+
     var pbuf: [256]u8 = undefined;
     const path = ipc_path.socketPath(&pbuf) orelse {
         std.debug.print("ame-ctl: XDG_RUNTIME_DIR が未設定です\n", .{});
