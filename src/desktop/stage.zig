@@ -708,7 +708,8 @@ fn drawFiles(cv: *gfx.Canvas, x: f32, y: f32, w: f32, h: f32, acc: Color, fg: Co
         }
     }
     if (touch == null) touch = .{ spine + pw * (0.3 + 0.4 * (0.5 + 0.5 * @sin(d * 1.6))), by + bh * 0.55 };
-    s.touch = .{ touch.?[0], touch.?[1] + oy };
+    // 送ったフォルダが上へ飛んでいく間は、手を追わせない(見送る)
+    if (lift == 0) s.touch = .{ touch.?[0], touch.?[1] + oy };
 }
 
 /// 右のページの行(ROWS 行)。live: 目当ての項目の演技(触れる・線を引く・運ぶ・書く)をする

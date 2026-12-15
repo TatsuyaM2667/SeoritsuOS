@@ -373,7 +373,18 @@ fn readAll(path: [*:0]const u8, buf: []u8) ?[]const u8 {
 }
 
 pub fn kernel() ?Kernel {
-    if (is_bsd) return null; // shortcut: FreeBSD は vm.stats の sysctl で読める。キャラクターの端末に出したくなったら bsd.zig に
+    if (is_bsd) {
+        const b = bsd.counters() orelse return null;
+        const m = bsd.memory();
+        return .{
+            .ctxt = b.ctxt,
+            .intr = b.intr,
+            .forks = b.forks,
+            .load = b.load,
+            .mem_total_kb = if (m) |x| @intFromFloat(x.total / 1024) else 0,
+            .mem_avail_kb = if (m) |x| @intFromFloat((x.total - x.used) / 1024) else 0,
+        };
+    }
     var k = Kernel{};
     const s = readAll("/proc/stat", &kbuf) orelse return null;
     var lines = std.mem.splitScalar(u8, s, '\n');
@@ -404,7 +415,7 @@ pub fn kernel() ?Kernel {
 
 /// 今あるプロセスの番号(小さい順に out へ。返すのは数)
 pub fn pids(out: []u32) usize {
-    if (is_bsd) return 0;
+    if (is_bsd) return 0; // shortcut: FreeBSD は /proc が無いのが普通。プロセスの出入りも出したくなったら kern.proc.all の sysctl で
     var d = std.fs.openDirAbsolute("/proc", .{ .iterate = true }) catch return 0;
     defer d.close();
     var n: usize = 0;
@@ -427,8 +438,20 @@ pub fn procName(pid: u32, buf: []u8) ?[]const u8 {
 
 /// キャラクターが端末で「読んで見せる」ファイル(コマンドの形と、その中身を読む所・先頭から何行か)。
 /// 中身はその場で本物を読む。読めないもの(無い・権限が無い)は飛ばす
-pub const Probe = struct { cmd: []const u8, path: [:0]const u8, lines: u8 };
-pub const probes: []const Probe = if (is_bsd) &.{} else &.{
+/// from: 中身の読み方(ファイル・文字列の sysctl・整数の sysctl。FreeBSD は sysctl)
+pub const Probe = struct { cmd: []const u8, path: [:0]const u8, lines: u8, from: enum { file, sysctl_str, sysctl_int } = .file };
+pub const probes: []const Probe = if (is_bsd) &.{
+    .{ .cmd = "sysctl -n kern.osrelease", .path = "kern.osrelease", .lines = 1, .from = .sysctl_str },
+    .{ .cmd = "sysctl -n kern.version", .path = "kern.version", .lines = 1, .from = .sysctl_str },
+    .{ .cmd = "sysctl -n hw.model", .path = "hw.model", .lines = 1, .from = .sysctl_str },
+    .{ .cmd = "sysctl -n hw.ncpu", .path = "hw.ncpu", .lines = 1, .from = .sysctl_int },
+    .{ .cmd = "sysctl -n hw.physmem", .path = "hw.physmem", .lines = 1, .from = .sysctl_int },
+    .{ .cmd = "sysctl -n vm.stats.sys.v_swtch", .path = "vm.stats.sys.v_swtch", .lines = 1, .from = .sysctl_int },
+    .{ .cmd = "sysctl -n vm.stats.sys.v_intr", .path = "vm.stats.sys.v_intr", .lines = 1, .from = .sysctl_int },
+    .{ .cmd = "sysctl -n kern.openfiles", .path = "kern.openfiles", .lines = 1, .from = .sysctl_int },
+    .{ .cmd = "sysctl -n kern.lastpid", .path = "kern.lastpid", .lines = 1, .from = .sysctl_int },
+    .{ .cmd = "sysctl -n hw.acpi.battery.life", .path = "hw.acpi.battery.life", .lines = 1, .from = .sysctl_int },
+} else &.{
     .{ .cmd = "cat /proc/loadavg", .path = "/proc/loadavg", .lines = 1 },
     .{ .cmd = "head -5 /proc/meminfo", .path = "/proc/meminfo", .lines = 5 },
     .{ .cmd = "cat /proc/pressure/cpu", .path = "/proc/pressure/cpu", .lines = 2 },
@@ -445,6 +468,11 @@ pub const probes: []const Probe = if (is_bsd) &.{} else &.{
 
 /// probe の中身(先頭の lines 行)。読めなければ null
 pub fn probe(p: Probe, buf: []u8) ?[]const u8 {
+    switch (p.from) {
+        .file => {},
+        .sysctl_str => return if (is_bsd) bsd.str(p.path, buf) else null,
+        .sysctl_int => return if (is_bsd) std.fmt.bufPrint(buf, "{d}", .{bsd.int(p.path) orelse return null}) catch null else null,
+    }
     const s = readAll(p.path, buf) orelse return null;
     var n: usize = 0;
     var end: usize = 0;

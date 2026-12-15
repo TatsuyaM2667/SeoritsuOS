@@ -18,6 +18,7 @@ pub const vmdcam = @import("vmdcam.zig");
 pub const vmdik = @import("vmdik.zig");
 pub const aup = @import("aup.zig");
 pub const vmdset = @import("vmdset.zig");
+pub const claudehooks = @import("claudehooks.zig");
 
 test {
     _ = lrc;
@@ -38,4 +39,5 @@ test {
     _ = vmdik;
     _ = aup;
     _ = vmdset;
+    _ = claudehooks;
 }

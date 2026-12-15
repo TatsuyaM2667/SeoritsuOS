@@ -187,8 +187,15 @@ EOF
         exit 0
     fi
     grep -q 'ame-ctl character ai tool' "$SETTINGS" && { echo "もう入っています: $SETTINGS"; exit 0; }
-    command -v jq >/dev/null 2>&1 || die "jq が無いので足せません。ame-character claude-hooks の出力を $SETTINGS の \"hooks\" に手で足してください"
     tmp="$SETTINGS.ame-tmp"
+    if command -v ame-config >/dev/null 2>&1; then
+        # 今あるフックは残し、前の版で足した ame-ctl character ai のものは入れ替える(ame-config が JSON を読む)
+        ame-config claude-hooks "$SETTINGS" "$HOOKS" > "$tmp" || { rm -f "$tmp"; die "$SETTINGS を読めません(JSON として正しいか確かめてください)"; }
+        cp "$SETTINGS" "$SETTINGS.bak-ame" && mv "$tmp" "$SETTINGS"
+        echo "足しました: $SETTINGS(元のものは $SETTINGS.bak-ame)"
+        exit 0
+    fi
+    command -v jq >/dev/null 2>&1 || die "ame-config も jq も無いので足せません。ame-character claude-hooks の出力を $SETTINGS の \"hooks\" に手で足してください"
     # 今あるフックは残し、同じ出来事のところに足す(前の版で足した ame-ctl character ai のものは入れ替える)
     jq --argjson h "$HOOKS" '.hooks = ((.hooks // {}) | with_entries(.value |= map(select([.hooks[]?.command // "" | contains("ame-ctl character ai")] | any | not)))) | .hooks = (reduce ($h | to_entries[]) as $e ((.hooks // {}); .[$e.key] = ((.[$e.key] // []) + $e.value)))' "$SETTINGS" > "$tmp" || { rm -f "$tmp"; die "$SETTINGS を読めません(JSON として正しいか確かめてください)"; }
     cp "$SETTINGS" "$SETTINGS.bak-ame" && mv "$tmp" "$SETTINGS"
