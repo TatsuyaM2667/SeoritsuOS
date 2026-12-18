@@ -69,3 +69,18 @@ pub const Action = enum(u32) {
 };
 
 pub const PointerKind = enum(u32) { motion = 0, press = 1, release = 2, leave = 3, scroll_up = 4, scroll_down = 5, _ };
+
+/// 株価の帯(ticker ウィジェット)の表。ウィジェットが ame_ticker() でアドレスを教え、ホスト(オペレーションスペース)が書く。
+/// Store とは別にしてある: Store を大きくすると、前の版の Store で作ったウィジェットのメモリを壊すため
+pub const TickQuote = extern struct {
+    sym_len: u32 = 0,
+    sym: [16]u8 = [_]u8{0} ** 16,
+    name_len: u32 = 0,
+    name: [40]u8 = [_]u8{0} ** 40,
+    price: f32 = 0,
+    chg: f32 = 0,
+};
+pub const Ticker = extern struct {
+    n: u32 = 0,
+    q: [32]TickQuote = [_]TickQuote{.{}} ** 32,
+};

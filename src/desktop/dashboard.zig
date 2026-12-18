@@ -65,7 +65,7 @@ pub const Dashboard = struct {
     // ウィジェットの読み込みとホットリロード
     // ---------------------------------------------------------------------
 
-    fn widgetPath(self: *Dashboard, name: []const u8, buf: []u8) ?[]const u8 {
+    pub fn widgetPath(self: *Dashboard, name: []const u8, buf: []u8) ?[]const u8 {
         const home = std.posix.getenv("HOME") orelse "";
         const cfg_dir = std.posix.getenv("XDG_CONFIG_HOME");
         const user = if (cfg_dir) |d|

@@ -402,22 +402,290 @@ pub fn parseKev(a: std.mem.Allocator, json: []const u8, since: i64) ![]Kev {
     return out.items;
 }
 
-pub const Quote = struct { price: f32, change_pct: f32, spark: []f32 };
+pub const Quote = struct { sym: []const u8, price: f32, change_pct: f32, spark: []f32 };
 
-/// Yahoo Finance の chart API(v8)の返事: 今の値・前日比(%)・その日の終値の並び(null は除く)
-pub fn parseChart(a: std.mem.Allocator, json: []const u8) !Quote {
-    const C = struct { chart: struct { result: ?[]const struct {
-        meta: struct { regularMarketPrice: f32 = 0, chartPreviousClose: f32 = 0, previousClose: f32 = 0 },
-        indicators: struct { quote: []const struct { close: []const ?f32 = &.{} } = &.{} } = .{},
-    } = null } };
-    const p = try std.json.parseFromSliceLeaky(C, a, json, .{ .ignore_unknown_fields = true });
-    const r = (p.chart.result orelse return error.NoData);
-    if (r.len == 0) return error.NoData;
-    const m = r[0].meta;
-    const prev = if (m.chartPreviousClose != 0) m.chartPreviousClose else m.previousClose;
-    var sp = std.ArrayList(f32).init(a);
-    if (r[0].indicators.quote.len > 0) for (r[0].indicators.quote[0].close) |v| if (v) |x| try sp.append(x);
-    return .{ .price = m.regularMarketPrice, .change_pct = if (prev != 0) (m.regularMarketPrice - prev) / prev * 100 else 0, .spark = sp.items };
+fn fnum(v: std.json.Value) ?f32 {
+    return switch (v) {
+        .float => |f| @floatCast(f),
+        .integer => |n| @floatFromInt(n),
+        else => null,
+    };
+}
+
+/// Yahoo Finance の spark API(1 回 20 銘柄まで)の返事: 銘柄ごとの今の値・前日比(%)・その日の終値の並び
+pub fn parseSpark(a: std.mem.Allocator, json: []const u8) ![]Quote {
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
+    if (v != .object) return error.NoData;
+    var out = std.ArrayList(Quote).init(a);
+    var it = v.object.iterator();
+    while (it.next()) |e| {
+        if (e.value_ptr.* != .object) continue;
+        const o = e.value_ptr.object;
+        var sp = std.ArrayList(f32).init(a);
+        if (o.get("close")) |cl| if (cl == .array) for (cl.array.items) |x| if (fnum(x)) |f| try sp.append(f);
+        if (sp.items.len == 0) continue;
+        const price = sp.items[sp.items.len - 1];
+        const prev = (if (o.get("chartPreviousClose")) |p| fnum(p) else null) orelse (if (o.get("previousClose")) |p| fnum(p) else null) orelse 0;
+        try out.append(.{ .sym = e.key_ptr.*, .price = price, .change_pct = if (prev != 0) (price - prev) / prev * 100 else 0, .spark = sp.items });
+    }
+    return out.items;
+}
+
+/// CNN の文字だけの版(lite.cnn.com)の見出し: <li class="card--lite"> の <a href="/2026/12/18/…">見出し</a>。
+/// 日付は URL から(その日の 0 時 UTC)。リンクは edition.cnn.com の絶対 URL にして link_buf に書く
+pub fn cnnLite(html: []const u8, out: []Item, link_buf: []u8) usize {
+    var n: usize = 0;
+    var used: usize = 0;
+    var p: usize = 0;
+    while (n < out.len) {
+        const li = std.mem.indexOfPos(u8, html, p, "class=\"card--lite\"") orelse break;
+        const a = std.mem.indexOfPos(u8, html, li, "<a href=\"") orelse break;
+        const q = std.mem.indexOfScalarPos(u8, html, a + 9, '"') orelse break;
+        const gt = std.mem.indexOfScalarPos(u8, html, q, '>') orelse break;
+        const e = std.mem.indexOfPos(u8, html, gt, "</a>") orelse break;
+        p = e;
+        const path = html[a + 9 .. q];
+        const title = std.mem.trim(u8, html[gt + 1 .. e], " \t\r\n");
+        if (path.len < 12 or path[0] != '/' or title.len == 0) continue;
+        const link = std.fmt.bufPrint(link_buf[used..], "https://edition.cnn.com{s}", .{path}) catch break;
+        used += link.len;
+        // /2026/12/18/…
+        var date: i64 = 0;
+        if (path.len > 11 and path[5] == '/' and path[8] == '/') {
+            var db: [10]u8 = undefined;
+            @memcpy(db[0..4], path[1..5]);
+            db[4] = '-';
+            @memcpy(db[5..7], path[6..8]);
+            db[7] = '-';
+            @memcpy(db[8..10], path[9..11]);
+            date = parseDate(&db) orelse 0;
+        }
+        out[n] = .{ .title = title, .link = link, .date = date };
+        n += 1;
+    }
+    return n;
+}
+
+/// CNN の URL の分野(/europe/・/business/ など)→ cat。国際・経済・IT 以外(スポーツ・芸能・旅・健康・米国の地域の話など)は null
+pub fn cnnCat(link: []const u8) ?[]const u8 {
+    const map = [_][2][]const u8{
+        .{ "/business/", "market" }, .{ "/economy/", "market" },   .{ "/investing/", "market" }, .{ "/markets/", "market" },
+        .{ "/tech/", "it" },         .{ "/world/", "world" },      .{ "/europe/", "world" },     .{ "/asia/", "world" },
+        .{ "/china/", "world" },     .{ "/middleeast/", "world" }, .{ "/africa/", "world" },     .{ "/americas/", "world" },
+        .{ "/uk/", "world" },        .{ "/india/", "world" },      .{ "/australia/", "world" },  .{ "/politics/", "world" },
+    };
+    for (map) |m| if (std.mem.indexOf(u8, link, m[0]) != null) return m[1];
+    return null;
+}
+
+/// 見出し・本文に出てくる言語・フレームワーク・サービス・会社 → Simple Icons(CC0)の名前。
+/// 先に書いたものが勝つ(「Google Chrome」は chrome より前の googlechrome)
+const logos = [_][2][]const u8{
+    .{ "Google Chrome", "googlechrome" }, .{ "Chrome", "googlechrome" },     .{ "Chromium", "googlechrome" },
+    .{ "Azure", "microsoftazure" },       .{ "Windows", "windows" },         .{ "Microsoft", "microsoft" },
+    .{ "Exchange", "microsoft" },         .{ "Office", "microsoft" },        .{ "Oracle", "oracle" },
+    .{ "Java", "java" },                  .{ "OpenJDK", "java" },            .{ "Cisco", "cisco" },
+    .{ "Fortinet", "fortinet" },          .{ "FortiOS", "fortinet" },        .{ "FortiGate", "fortinet" },
+    .{ "Palo Alto", "paloaltonetworks" }, .{ "PAN-OS", "paloaltonetworks" }, .{ "VMware", "vmware" },
+    .{ "Citrix", "citrix" },              .{ "NetScaler", "citrix" },        .{ "SAP", "sap" },
+    .{ "Linux", "linux" },                .{ "Ubuntu", "ubuntu" },           .{ "Red Hat", "redhat" },
+    .{ "Debian", "debian" },              .{ "Apple", "apple" },             .{ "iOS", "ios" },
+    .{ "iPhone", "apple" },               .{ "macOS", "apple" },             .{ "Safari", "apple" },
+    .{ "Android", "android" },            .{ "Google", "google" },           .{ "Firefox", "firefox" },
+    .{ "Python", "python" },              .{ "PyPI", "python" },             .{ "Rust", "rust" },
+    .{ "Golang", "go" },                  .{ "TypeScript", "typescript" },   .{ "JavaScript", "javascript" },
+    .{ "npm", "npm" },                    .{ "Node.js", "nodedotjs" },       .{ "React", "react" },
+    .{ "Next.js", "nextdotjs" },          .{ "PHP", "php" },                 .{ "WordPress", "wordpress" },
+    .{ "Kubernetes", "kubernetes" },      .{ "Docker", "docker" },           .{ "OpenSSL", "openssl" },
+    .{ "nginx", "nginx" },                .{ "Apache", "apache" },           .{ "Jenkins", "jenkins" },
+    .{ "Jira", "jira" },                  .{ "Confluence", "confluence" },   .{ "Atlassian", "atlassian" },
+    .{ "GitHub", "github" },              .{ "GitLab", "gitlab" },           .{ "AWS", "amazonaws" },
+    .{ "Amazon", "amazonaws" },           .{ "OpenAI", "openai" },           .{ "ChatGPT", "openai" },
+    .{ "NVIDIA", "nvidia" },              .{ "Nvidia", "nvidia" },           .{ "Intel", "intel" },
+    .{ "AMD", "amd" },                    .{ "Samsung", "samsung" },         .{ "Meta", "meta" },
+    .{ "Tesla", "tesla" },                .{ "Zig", "zig" },
+};
+
+/// 見出し・本文から 1 つ選ぶ(語の頭から一致するものだけ。Javascript の中の Java や Metal の Meta は取らない)
+pub fn logo(s: []const u8) ?[]const u8 {
+    for (logos) |l| {
+        var p: usize = 0;
+        while (std.mem.indexOfPos(u8, s, p, l[0])) |i| {
+            p = i + 1;
+            const before_ok = i == 0 or !std.ascii.isAlphanumeric(s[i - 1]);
+            const e = i + l[0].len;
+            const after_ok = e >= s.len or !std.ascii.isAlphanumeric(s[e]);
+            if (before_ok and after_ok) return l[1];
+        }
+    }
+    return null;
+}
+
+/// 戦線(DeepStateMap の GeoJSON から): 占領地域の輪郭・中を埋める点・部隊・攻撃の方向
+pub const Front = struct {
+    /// 輪郭: 緯度・経度の組の並び。輪ごとの点の数は ring_len
+    rings: []f32,
+    ring_len: []u32,
+    /// 占領地域の中の点(0.2° ごと。緯度・経度の組)
+    fill: []f32,
+    /// 部隊: 緯度・経度・大きさ(1 大隊 … 5 軍)
+    units: []f32,
+    /// 攻撃の矢印: 始まり(占領側)の緯度・経度、先の緯度・経度
+    arrows: []f32,
+};
+
+fn insideRing(ring: []const [2]f32, lat: f32, lon: f32) bool {
+    var in = false;
+    var j = ring.len - 1;
+    for (ring, 0..) |p, i| {
+        const q = ring[j];
+        if ((p[0] > lat) != (q[0] > lat) and lon < (q[1] - p[1]) * (lat - p[0]) / (q[0] - p[0]) + p[1]) in = !in;
+        j = i;
+    }
+    return in;
+}
+
+pub fn parseFront(a: std.mem.Allocator, json: []const u8) !Front {
+    const V = std.json.Value;
+    const v = try std.json.parseFromSliceLeaky(V, a, json, .{});
+    const map = (if (v == .object) v.object.get("map") else null) orelse v;
+    const feats = (if (map == .object) map.object.get("features") else null) orelse return error.NoData;
+    var rings = std.ArrayList(f32).init(a);
+    var ring_len = std.ArrayList(u32).init(a);
+    var polys = std.ArrayList([]const [2]f32).init(a);
+    var units = std.ArrayList(f32).init(a);
+    var targets = std.ArrayList([2]f32).init(a);
+    for (feats.array.items) |f| {
+        if (f != .object) continue;
+        const props = f.object.get("properties") orelse continue;
+        const name = if (props == .object) (if (props.object.get("name")) |nv| (if (nv == .string) nv.string else "") else "") else "";
+        const g = f.object.get("geometry") orelse continue;
+        if (g != .object) continue;
+        const ty = (g.object.get("type") orelse continue).string;
+        const co = g.object.get("coordinates") orelse continue;
+        if (std.mem.eql(u8, ty, "Polygon") and std.mem.indexOf(u8, name, "geoJSON.status.occupied") != null) {
+            for (co.array.items, 0..) |ring, ri| {
+                var pts = std.ArrayList([2]f32).init(a);
+                for (ring.array.items) |pt| {
+                    const lon = fnum(pt.array.items[0]) orelse continue;
+                    const lat = fnum(pt.array.items[1]) orelse continue;
+                    // 0.02° より近い点は飛ばす(輪郭を軽く)
+                    if (pts.items.len > 0) {
+                        const l = pts.items[pts.items.len - 1];
+                        if (@abs(l[0] - lat) + @abs(l[1] - lon) < 0.02) continue;
+                    }
+                    try pts.append(.{ lat, lon });
+                }
+                if (pts.items.len < 4) continue;
+                // 外側の輪だけ描く・埋める(穴は小さいので省く)
+                if (ri == 0) try polys.append(pts.items);
+                if (ri > 0) continue;
+                for (pts.items) |p| try rings.appendSlice(&p);
+                try ring_len.append(@intCast(pts.items.len));
+            }
+        } else if (std.mem.eql(u8, ty, "Point")) {
+            const lon = fnum(co.array.items[0]) orelse continue;
+            const lat = fnum(co.array.items[1]) orelse continue;
+            const sizes = [_]struct { []const u8, f32 }{ .{ "units.army", 5 }, .{ "units.division", 4 }, .{ "units.brigade", 3 }, .{ "units.regiment", 2 }, .{ "units.battalion", 1 }, .{ "units.", 1 } };
+            for (sizes) |s| if (std.mem.indexOf(u8, name, s[0]) != null) {
+                try units.appendSlice(&.{ lat, lon, s[1] });
+                break;
+            };
+            if (std.mem.indexOf(u8, name, "attack_direction") != null) try targets.append(.{ lat, lon });
+        }
+    }
+    // 中を埋める点(地球儀に赤い点で塗る)
+    var fill = std.ArrayList(f32).init(a);
+    for (polys.items) |poly| {
+        var lo = [2]f32{ 90, 180 };
+        var hi = [2]f32{ -90, -180 };
+        for (poly) |p| {
+            lo = .{ @min(lo[0], p[0]), @min(lo[1], p[1]) };
+            hi = .{ @max(hi[0], p[0]), @max(hi[1], p[1]) };
+        }
+        var lat = @ceil(lo[0] / 0.2) * 0.2;
+        while (lat < hi[0]) : (lat += 0.2) {
+            var lon = @ceil(lo[1] / 0.2) * 0.2;
+            while (lon < hi[1]) : (lon += 0.2) if (insideRing(poly, lat, lon)) try fill.appendSlice(&.{ lat, lon });
+        }
+    }
+    // 攻撃の方向: 一番近い占領地域の点から、その点を越えて少し先まで
+    var arrows = std.ArrayList(f32).init(a);
+    for (targets.items) |t| {
+        var best: ?[2]f32 = null;
+        var bd: f32 = 1e9;
+        var k: usize = 0;
+        while (k + 1 < fill.items.len) : (k += 2) {
+            const d = @abs(fill.items[k] - t[0]) + @abs(fill.items[k + 1] - t[1]);
+            if (d < bd) {
+                bd = d;
+                best = .{ fill.items[k], fill.items[k + 1] };
+            }
+        }
+        const s = best orelse continue;
+        if (bd > 3) continue;
+        try arrows.appendSlice(&.{ s[0], s[1], t[0] + (t[0] - s[0]) * 0.4, t[1] + (t[1] - s[1]) * 0.4 });
+    }
+    return .{ .rings = rings.items, .ring_len = ring_len.items, .fill = fill.items, .units = units.items, .arrows = arrows.items };
+}
+
+/// DShield の「よく攻撃されたポート」(前日分): {"0":{"targetport":23,"records":342155},…} → ポートと件数
+pub fn parsePorts(a: std.mem.Allocator, json: []const u8) ![][2]u32 {
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
+    if (v != .object) return error.NoData;
+    var out = std.ArrayList([2]u32).init(a);
+    var it = v.object.iterator();
+    while (it.next()) |e| {
+        if (e.value_ptr.* != .object) continue;
+        const o = e.value_ptr.object;
+        const port = fnum(o.get("targetport") orelse continue) orelse continue;
+        const rec = fnum(o.get("records") orelse continue) orelse continue;
+        try out.append(.{ @intFromFloat(port), @intFromFloat(rec) });
+    }
+    return out.items;
+}
+
+/// 無料の翻訳(translate.googleapis.com の gtx)の返事: [[["訳","元",…],…],…] の訳をつなげる(改行はそのまま残る)
+pub fn gtxText(a: std.mem.Allocator, json: []const u8) ![]u8 {
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
+    if (v != .array or v.array.items.len == 0 or v.array.items[0] != .array) return error.NoData;
+    var out = std.ArrayList(u8).init(a);
+    for (v.array.items[0].array.items) |seg| {
+        if (seg != .array or seg.array.items.len == 0 or seg.array.items[0] != .string) continue;
+        try out.appendSlice(seg.array.items[0].string);
+    }
+    return out.items;
+}
+
+/// URL のクエリに入れる形(UTF-8 はバイトごとに %XX)
+pub fn pctEncode(a: std.mem.Allocator, s: []const u8) ![]u8 {
+    var out = std.ArrayList(u8).init(a);
+    for (s) |ch| {
+        if (std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '.' or ch == '_' or ch == '~') try out.append(ch) else try out.writer().print("%{X:0>2}", .{ch});
+    }
+    return out.items;
+}
+
+/// SNS の投稿の重要度(AI を使わないとき): 重大な語と、反応(いいね・再投稿)の多さ
+pub fn postLevel(s: []const u8, likes: u32, reposts: u32) u8 {
+    const big = [_][]const u8{ "announc", "Announc", "launch", "Launch", "release", "Release", "acquir", "Acquir", "breach", "outage", "Outage", "layoff", "IPO", "resign", "step down", "CEO", "open source", "open-source", "GPT", "Gemini", "Claude", "AI model", "vulnerab", "exploit", "zero-day", "発表", "公開", "買収", "障害", "退任" };
+    var lv: u8 = textLevel(s);
+    var kw = false;
+    for (big) |w| if (std.mem.indexOf(u8, s, w) != null) {
+        kw = true;
+        break;
+    };
+    // 重大な語の無い投稿は、よほど広まったもの(反応 3 万以上)だけ
+    const eng = likes + reposts * 3;
+    if (kw) lv = @max(lv, @as(u8, if (eng >= 3000) 2 else 1));
+    if (eng >= 30000) lv = @max(lv, 1);
+    return lv;
+}
+
+/// 見出しがライブ・速報か(並べるときに先頭へ)
+pub fn isLive(title: []const u8) bool {
+    for ([_][]const u8{ "LIVE", "Live:", "live:", "ライブ", "速報", "BREAKING", "Breaking" }) |w| if (std.mem.indexOf(u8, title, w) != null) return true;
+    return false;
 }
 
 test "rss items: CDATA, thumbnail, enclosure" {
@@ -489,10 +757,75 @@ test "nvd, kev, chart" {
     const ks = try parseKev(a, kev, 1797000000);
     try std.testing.expectEqual(@as(usize, 1), ks.len);
     try std.testing.expectEqualStrings("CVE-1", ks[0].id);
-    const ch =
-        \\{"chart":{"result":[{"meta":{"regularMarketPrice":110,"chartPreviousClose":100},"indicators":{"quote":[{"close":[100,null,105,110]}]}}]}}
+    const sp =
+        \\{"AAPL":{"timestamp":[1,2,3,4],"close":[100,null,105,110],"chartPreviousClose":100},"X":{"close":[]}}
     ;
-    const q = try parseChart(a, ch);
-    try std.testing.expectEqual(@as(f32, 10), q.change_pct);
-    try std.testing.expectEqual(@as(usize, 3), q.spark.len);
+    const qs = try parseSpark(a, sp);
+    try std.testing.expectEqual(@as(usize, 1), qs.len);
+    try std.testing.expectEqualStrings("AAPL", qs[0].sym);
+    try std.testing.expectEqual(@as(f32, 10), qs[0].change_pct);
+    try std.testing.expectEqual(@as(usize, 3), qs[0].spark.len);
+    const ports = try parsePorts(a, "{\"0\":{\"rank\":1,\"targetport\":23,\"records\":342155},\"1\":{\"targetport\":22,\"records\":278232}}");
+    try std.testing.expectEqual(@as(usize, 2), ports.len);
+    try std.testing.expectEqual(@as(u32, 23), ports[0][0]);
+}
+
+test "gtx, pct, post level" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const js =
+        \\[[["一行目。\n","Line one.\n",null],["二行目。","Line two.",null]],null,"en"]
+    ;
+    try std.testing.expectEqualStrings("一行目。\n二行目。", try gtxText(a, js));
+    try std.testing.expectEqualStrings("a%20b%E3%81%82", try pctEncode(a, "a b\xe3\x81\x82"));
+    try std.testing.expectEqual(@as(u8, 0), postLevel("lunch was nice", 10, 0));
+    try std.testing.expectEqual(@as(u8, 0), postLevel("this tote, modeled here by a cat", 4000, 300));
+    try std.testing.expectEqual(@as(u8, 2), postLevel("We are announcing a new model today", 5000, 800));
+}
+
+test "cnn lite" {
+    const html =
+        \\<ul><li class="card--lite">
+        \\    <a href="/2026/12/18/business/fed-rates">
+        \\        Fed &amp; markets
+        \\    </a>
+        \\</li><li class="card--lite"><a href="/2026/12/17/europe/x">Europe story</a></li></ul>
+    ;
+    var out: [4]Item = undefined;
+    var lb: [256]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 2), cnnLite(html, &out, &lb));
+    try std.testing.expectEqualStrings("https://edition.cnn.com/2026/12/18/business/fed-rates", out[0].link);
+    try std.testing.expectEqualStrings("Fed &amp; markets", out[0].title);
+    try std.testing.expectEqual(@as(i64, 1797552000), out[0].date);
+    try std.testing.expectEqualStrings("market", cnnCat(out[0].link).?);
+    try std.testing.expectEqualStrings("world", cnnCat(out[1].link).?);
+    try std.testing.expect(cnnCat("https://edition.cnn.com/2026/12/17/sport/x") == null);
+    try std.testing.expectEqualStrings("googlechrome", logo("Google patches Chrome zero-day").?);
+    try std.testing.expectEqualStrings("javascript", logo("Malicious JavaScript in npm").?);
+    try std.testing.expect(logo("Metal prices") == null);
+    try std.testing.expectEqualStrings("oracle", logo("Oracle Critical Patch Update").?);
+    try std.testing.expect(isLive("LIVE: rescuers race"));
+    try std.testing.expect(!isLive("A quiet day"));
+}
+
+test "deepstate front" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // 1°×1° の占領地域・その中の部隊・外の攻撃の方向
+    const js =
+        \\{"id":1,"map":{"type":"FeatureCollection","features":[
+        \\{"type":"Feature","properties":{"name":"Окуповано /// Occupied /// geoJSON.status.occupied"},"geometry":{"type":"Polygon","coordinates":[[[37,48,0],[38,48,0],[38,49,0],[37,49,0],[37,48,0]]]}},
+        \\{"type":"Feature","properties":{"name":"x /// geoJSON.units.brigade.1"},"geometry":{"type":"Point","coordinates":[37.5,48.5,0]}},
+        \\{"type":"Feature","properties":{"name":"Direction of attack /// geoJSON.status.attack_direction"},"geometry":{"type":"Point","coordinates":[38.3,48.5,0]}},
+        \\{"type":"Feature","properties":{"name":"Liberated /// geoJSON.status.dismissed"},"geometry":{"type":"Polygon","coordinates":[[[30,50,0],[31,50,0],[31,51,0],[30,50,0]]]}}]}}
+    ;
+    const f = try parseFront(arena.allocator(), js);
+    try std.testing.expectEqual(@as(usize, 1), f.ring_len.len);
+    try std.testing.expectEqual(@as(u32, 5), f.ring_len[0]);
+    try std.testing.expect(f.fill.len >= 2 * 16);
+    try std.testing.expectEqualSlices(f32, &.{ 48.5, 37.5, 3 }, f.units);
+    try std.testing.expectEqual(@as(usize, 4), f.arrows.len);
+    // 矢印は占領地域の中から外へ
+    try std.testing.expect(f.arrows[1] < 38 and f.arrows[3] > 38.3);
 }

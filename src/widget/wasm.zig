@@ -184,6 +184,18 @@ pub const Widget = struct {
         return .{ .cmds = ptr[0..n], .animating = (ret & 1) != 0 };
     }
 
+    /// ウィジェットが追加で持つ表(ame_ticker など、引数なしで u32 のアドレスを返す関数)を size バイト分だけ取る。
+    /// 無い・メモリの外を指すときは null
+    pub fn exportSlice(self: *Widget, name: [*:0]const u8, size: usize) ?[]u8 {
+        if (self.failed) return null;
+        var f: c.IM3Function = null;
+        if (c.m3_FindFunction(&f, self.rt, name) != null) return null;
+        const off = call0(f) catch return null;
+        const mem = self.memory();
+        if (@as(usize, off) + size > mem.len) return null;
+        return mem[off .. off + size];
+    }
+
     /// コマンドが指す文字列を、ウィジェットのメモリから境界チェック付きで取り出す
     pub fn str(self: *Widget, ptr: u32, len: u32) []const u8 {
         const mem = self.memory();
