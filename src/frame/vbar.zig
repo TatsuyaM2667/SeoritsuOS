@@ -19,9 +19,10 @@ pub const Pop = enum { none, window, clock, volume, network, bluetooth, battery 
 const TAGS = 9;
 const SLOT: f32 = 28;
 
-const HitKind = enum(u8) { logo, tag, special, window, clock, volume, network, bluetooth, battery, power };
+const HitKind = enum(u8) { logo, tag, special, ops, window, clock, volume, network, bluetooth, battery, power };
 /// 特別なワークスペース(スクラッチパッド。Discord が開く場所)のタグ
 const SPECIAL: u32 = 1 << 20;
+const ops = @import("../desktop/ops.zig");
 const Hit = struct { kind: HitKind, idx: u8 = 0, y: f32, h: f32 };
 
 pub const Bar = struct {
@@ -153,17 +154,19 @@ pub const Bar = struct {
         {
             // 特別なワークスペース(スクラッチパッド。Discord が開く場所): 窓があるか、そこにいるときだけ
             // 番号の列の最後に ✦ を足す(押すと出入り)。そこにいる間は番号の方の選択の印は出さない
+            // オペレーションスペースは番号の下にいつも出す(◎。押すと出入り)
+            const in_ops = f.out.focused_tags == ops.TAG;
             const in_special = f.out.focused_tags == SPECIAL;
-            if (!in_special and f.out.focused_tags != 0) self.last_normal_tags = f.out.focused_tags;
+            if (!in_special and !in_ops and f.out.focused_tags != 0) self.last_normal_tags = f.out.focused_tags;
             const show_special = in_special or f.out.view_tags & SPECIAL != 0;
-            const rows: f32 = if (show_special) TAGS + 1 else TAGS;
+            const rows: f32 = if (show_special) TAGS + 2 else TAGS + 1;
             cv.rect(cx - 15, ws_y - 4, 30, SLOT * rows + 8, 15, Color.hex(0xffffff).alpha(0.04));
             const a_ = @min(self.lead.x, self.trail.x);
             const b_ = @max(self.lead.x, self.trail.x);
             const iw: f32 = 24 - @min(b_ - a_, 1.0) * 4 + self.squish.x * 3;
             const iy = ws_y + a_ * SLOT + 2;
             const ih = (b_ - a_) * SLOT + SLOT - 4;
-            if (!in_special) {
+            if (!in_special and !in_ops) {
                 cv.shadow(cx - iw / 2, iy, iw, ih, iw / 2, 9, acc.alpha(0.45));
                 cv.rectGrad(cx - iw / 2, iy, iw, ih, iw / 2, acc.lighten(0.25), acc);
             }
@@ -172,7 +175,7 @@ pub const Bar = struct {
                 const ty = ws_y + fi * SLOT;
                 const hi = self.addHit(.tag, @intCast(i), ty, SLOT);
                 const hv = self.hov(hi);
-                const on = if (in_special) 0 else std.math.clamp(1 - @abs(fi - self.lead.x), 0, 1);
+                const on = if (in_special or in_ops) 0 else std.math.clamp(1 - @abs(fi - self.lead.x), 0, 1);
                 const occ = self.occupied[i].x;
                 const urgent = (f.out.urgent_tags >> @intCast(i)) & 1 == 1;
                 if (hv > 0.01) cv.rect(cx - 12, ty + 2, 24, SLOT - 4, 12, Color.hex(0xffffff).alpha(0.10 * hv));
@@ -185,8 +188,21 @@ pub const Bar = struct {
                     cv.rect(cx - 2, ty + SLOT / 2 - 2, 4, 4, 2, sub.alpha(0.45));
                 }
             }
+            {
+                const oy = ws_y + SLOT * TAGS;
+                const hi = self.addHit(.ops, 0, oy, SLOT);
+                const hv = self.hov(hi);
+                const warn = theme.danger(app);
+                if (in_ops) {
+                    cv.shadow(cx - 12, oy + 2, 24, SLOT - 4, 12, 9, warn.alpha(0.45));
+                    cv.rectGrad(cx - 12, oy + 2, 24, SLOT - 4, 12, warn.lighten(0.25), warn);
+                } else if (hv > 0.01) cv.rect(cx - 12, oy + 2, 24, SLOT - 4, 12, Color.hex(0xffffff).alpha(0.10 * hv));
+                _ = cv.text(cx, oy + SLOT / 2 + 6, 15, if (in_ops) dark else Color.mix(txt, warn, 0.35), "\u{F01E7}", .{ .alignment = .center });
+                // まだ見ていない速報がある
+                if (!in_ops and ops.alerting()) cv.rect(cx + 6, oy + 4, 6, 6, 3, warn);
+            }
             if (show_special) {
-                const sy = ws_y + SLOT * TAGS;
+                const sy = ws_y + SLOT * (TAGS + 1);
                 const hi = self.addHit(.special, 0, sy, SLOT);
                 const hv = self.hov(hi);
                 if (in_special) {
@@ -340,6 +356,10 @@ pub const Bar = struct {
                     .bluetooth => f.toggleNet(1),
                     .battery => f.toggleUtilities(),
                     .power => f.toggleSession(),
+                    .ops => {
+                        _ = ops.command(app, "toggle");
+                        self.squish.kick(30);
+                    },
                     .special => {
                         app.focusTags(if (f.out.focused_tags == SPECIAL) self.last_normal_tags else SPECIAL);
                         self.squish.kick(30);

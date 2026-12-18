@@ -560,6 +560,8 @@ pub const Notifs = struct {
     /// 通知を開く: アプリに「押された」を伝え(default の操作)、そのアプリの窓があるワークスペースへ移る
     pub fn open(self: *Notifs, n: *const Notif) void {
         if (n.has_default_action) self.emitAction(n.id, "default");
+        // オペレーションスペースの速報: そのワークスペースへ
+        if (std.mem.eql(u8, n.appName(), @import("ops.zig").APP_NAME)) return @import("ops.zig").show(self.app);
         _ = self.app.focusApp(&.{ n.entryName(), n.appName() });
     }
 

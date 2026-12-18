@@ -191,6 +191,7 @@ fn netArgv(arg: []const u8) ?[]const []const u8 {
 const help =
     \\commands:
     \\  launcher toggle|open|close
+    \\  ops toggle|show|hide|status   (オペレーションスペース: ニュース・脆弱性・相場の作戦室。Super+O)
     \\  share-pick             (画面共有で見せる画面・窓を選ぶ。候補を標準入力から。xdg-desktop-portal-wlr が使う)
     \\  dashboard toggle|open|close|dashboard|media|performance|workspaces
     \\  volume up|down|mute|<0-100>
@@ -245,6 +246,8 @@ fn handle(app: *App, line: []const u8, out: []u8) []const u8 {
             const q = std.mem.trim(u8, rest[@min(rest.len, arg.len)..], " ");
             if (q.len > 0) app.launcher.setQuery(q);
         } else if (eq(u8, arg, "close")) app.launcher.close() else app.launcher.toggle();
+    } else if (eq(u8, cmd, "ops")) {
+        return @import("../desktop/ops.zig").command(app, arg);
     } else if (eq(u8, cmd, "widget")) {
         // ホーム画面のウィジェット: widget music top-left|top-right|bottom-left|bottom-right|on|off|toggle|status
         if (!eq(u8, arg, "music")) return "error: widget music <corner|on|off|toggle|status>";

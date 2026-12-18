@@ -50,6 +50,9 @@ riverctl map normal None Print spawn "ame-ctl screenshot region"
 riverctl map normal Shift Print spawn "ame-ctl screenshot full"
 riverctl map normal Super Print spawn "ame-ctl screenshot clip"
 
+# オペレーションスペース(ニュース・脆弱性・相場の作戦室。もう一度押すと前のワークスペースへ)
+riverctl map normal Super O spawn "ame-ctl ops toggle"
+
 # メディアキー(OSD 付き)。ロック中でも効くよう locked モードにも割り当てる
 for mode in normal locked; do
     riverctl map $mode None XF86AudioRaiseVolume spawn "ame-ctl volume up"

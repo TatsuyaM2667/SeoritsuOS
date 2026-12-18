@@ -73,6 +73,8 @@ const fixed = [_]Bind{
     .{ .keysym = c.XKB_KEY_0, .mods = SUPER | SHIFT, .action = .{ .move_tags = ALL_TAGS } },
     .{ .keysym = c.XKB_KEY_p, .mods = SUPER, .action = .{ .toggle_tags = SCRATCH } },
     .{ .keysym = c.XKB_KEY_p, .mods = SUPER | SHIFT, .action = .{ .move_tags = SCRATCH } },
+    // オペレーションスペース(ニュース・脆弱性・相場の作戦室。もう一度押すと前のワークスペースへ)
+    .{ .keysym = c.XKB_KEY_o, .mods = SUPER, .action = .{ .ame = "ops toggle" } },
     // スクリーンショット
     .{ .keysym = c.XKB_KEY_Print, .mods = NONE, .action = .{ .ame = "screenshot region" } },
     .{ .keysym = c.XKB_KEY_Print, .mods = SHIFT, .action = .{ .ame = "screenshot full" } },
