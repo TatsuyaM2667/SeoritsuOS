@@ -58,6 +58,11 @@ pub extern fn ame_dominant_color(rgba: [*]const u8, pixel_count: i32, stride_px:
 /// 面積平均で縮小する(anim/image.odin。乗算済みアルファ)。tmp は f32 で sh·dw·4 個
 pub extern fn ame_scale_rgba(src: [*]const u8, sw: i32, sh: i32, dst: [*]u8, ostride: i32, ox: i32, oy: i32, dw: i32, dh: i32, sx0: f32, sy0: f32, scale: f32, tmp: [*]f32) void;
 
+/// 地球儀(anim/geo.odin): n 個の単位球の点(x,y,z)を行列 m(3x3)で回し、画面の (x, y, 奥行き) を out へ
+pub extern fn ame_geo_project(pts: [*]const f32, n: i32, m: *const [9]f32, cx: f32, cy: f32, r: f32, out: [*]f32) void;
+/// a から b への弧(n 点、真ん中の高さ lift)を画面の (x, y, 奥行き) で out へ。返り値は書いた数(反対側どうしは 0)
+pub extern fn ame_geo_arc(a: *const [3]f32, b: *const [3]f32, lift: f32, n: i32, m: *const [9]f32, cx: f32, cy: f32, r: f32, out: [*]f32) i32;
+
 pub fn fuzzy(pat: []const u8, text: []const u8) i32 {
     return ame_fuzzy_score(pat.ptr, @intCast(pat.len), text.ptr, @intCast(text.len));
 }

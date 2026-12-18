@@ -74,6 +74,8 @@ pub const Output = struct {
         // キャラクターのワークスペースに入った・出た
         if (self.wall) |w| w.characterChanged();
         if (self.frame) |f| f.bar.tagsChanged(f);
+        // オペレーションスペースに入った・出た: 曲のカード(壁紙のすぐ上の層)を隠す・戻す
+        if (self.app.musicw) |m| m.update();
         watch_events.emit(.{ .event = "workspace", .output = self.name.get(), .workspace = watch_events.workspaceOf(self.focused_tags), .tags = self.focused_tags, .occupied = self.view_tags });
     }
 

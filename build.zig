@@ -266,7 +266,7 @@ pub fn build(b: *std.Build) void {
     });
     const abi_mod = b.createModule(.{ .root_source_file = b.path("src/widget/widget_abi.zig") });
     const wasm_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
-    for ([_][]const u8{ "clock", "sysmon", "media", "calendar", "controls" }) |name| {
+    for ([_][]const u8{ "clock", "sysmon", "media", "calendar", "controls", "ticker" }) |name| {
         const w = b.addExecutable(.{
             .name = name,
             .root_source_file = b.path(b.fmt("widgets/{s}.zig", .{name})),
@@ -449,6 +449,7 @@ fn addOdinObject(b: *std.Build, out_name: []const u8, flags: []const []const u8)
     odin.addFileInput(b.path("anim/anim.odin"));
     odin.addFileInput(b.path("anim/fft.odin"));
     odin.addFileInput(b.path("anim/image.odin"));
+    odin.addFileInput(b.path("anim/geo.odin"));
     return out;
 }
 

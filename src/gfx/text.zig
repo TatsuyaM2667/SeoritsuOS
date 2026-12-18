@@ -50,8 +50,10 @@ pub const Fonts = struct {
     alloc: std.mem.Allocator,
     ft: c.FT_Library,
     faces: std.ArrayList(Face),
-    /// 字体ごとのチェーン: [regular の顔番号..], [bold の顔番号..]
-    chains: [2]std.ArrayList(u16),
+    /// 字体ごとのチェーン: [regular の顔番号..], [bold の顔番号..], [見出しの極太明朝..](無ければ空)
+    chains: [3]std.ArrayList(u16),
+    /// 見出しの明朝で描く(オペレーションスペースが描く間だけ true にする。明朝が無ければ効かない)
+    display: bool = false,
     cache: std.AutoHashMap(u64, ?Glyph),
     /// 「この文字はどの顔で描くか」のキャッシュ(フォールバック探索を毎回しない)
     cp_face: std.AutoHashMap(u64, u16),
@@ -78,7 +80,7 @@ pub const Fonts = struct {
             .alloc = alloc,
             .ft = lib,
             .faces = std.ArrayList(Face).init(alloc),
-            .chains = .{ std.ArrayList(u16).init(alloc), std.ArrayList(u16).init(alloc) },
+            .chains = .{ std.ArrayList(u16).init(alloc), std.ArrayList(u16).init(alloc), std.ArrayList(u16).init(alloc) },
             .cache = std.AutoHashMap(u64, ?Glyph).init(alloc),
             .cp_face = std.AutoHashMap(u64, u16).init(alloc),
             .hb_buf = c.hb_buffer_create().?,
@@ -102,6 +104,16 @@ pub const Fonts = struct {
             // 最後の砦: 日本語の sans-serif
             if (self.loadPattern("sans-serif:lang=ja")) |i| try self.chains[bold].append(i);
         }
+        // 見出しの極太明朝(MAGI の画面のような)。fontconfig は無い名前でも別のフォントを返すので、明朝のときだけ
+        for ([_][:0]const u8{ "Noto Serif CJK JP:weight=black", "Shippori Mincho B1:weight=extrabold", "Zen Old Mincho:weight=black", "serif:lang=ja:weight=black" }) |pat| {
+            const i = self.loadPattern(pat) orelse continue;
+            const fam = std.mem.span(self.faces.items[i].ft.*.family_name orelse continue);
+            const is_serif = std.mem.indexOf(u8, fam, "Serif") != null or std.mem.indexOf(u8, fam, "Mincho") != null or std.mem.indexOf(u8, fam, "明朝") != null;
+            if (!is_serif or c.FT_Get_Char_Index(self.faces.items[i].ft, 0x3042) == 0) continue;
+            try self.chains[2].append(i);
+            if (self.loadPattern("sans-serif:lang=ja")) |j| try self.chains[2].append(j);
+            break;
+        }
         if (self.chains[0].items.len == 0) return error.NoFonts;
         if (!self.chainHas(0, NERD_PROBE)) {
             std.log.warn("fonts: Nerd Font のアイコン(U+{X})を持つフォントがありません。バーのアイコンが豆腐(☒)になります。" ++
@@ -117,7 +129,7 @@ pub const Fonts = struct {
     const NERD_PROBE: u32 = 0xF075A;
 
     /// チェーンのどれかのフォントがこの文字を持っているか
-    fn chainHas(self: *Fonts, chain: u1, cp: u32) bool {
+    fn chainHas(self: *Fonts, chain: u2, cp: u32) bool {
         for (self.chains[chain].items) |fi| {
             if (c.FT_Get_Char_Index(self.faces.items[fi].ft, cp) != 0) return true;
         }
@@ -160,7 +172,7 @@ pub const Fonts = struct {
     }
 
     /// codepoint を描ける顔をチェーンから探す。無ければ fontconfig に聞いて追加。
-    pub fn faceFor(self: *Fonts, chain: u1, cp: u32) u16 {
+    pub fn faceFor(self: *Fonts, chain: u2, cp: u32) u16 {
         const key = (@as(u64, chain) << 32) | cp;
         if (self.cp_face.get(key)) |f| return f;
         var found: ?u16 = null;
@@ -199,7 +211,7 @@ pub const Fonts = struct {
     pub fn shape(self: *Fonts, str: []const u8, bold: bool) struct { glyphs: []Placed, width: f32 } {
         self.scratch.clearRetainingCapacity();
         if (str.len == 0) return .{ .glyphs = self.scratch.items, .width = 0 };
-        const chain: u1 = @intFromBool(bold and self.chains[1].items.len > 0);
+        const chain: u2 = if (self.display and self.chains[2].items.len > 0) 2 else @intFromBool(bold and self.chains[1].items.len > 0);
         var pen: f32 = 0;
         // 同じ顔で描ける区間(ラン)ごとに HarfBuzz に渡す。
         var i: usize = 0;

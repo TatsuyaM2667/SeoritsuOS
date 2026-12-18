@@ -22,6 +22,7 @@ const surface = @import("../core/surface.zig");
 const Surface = surface.Surface;
 const framedata = @import("../frame/data.zig");
 const musiccard = @import("musiccard.zig");
+const ops = @import("../desktop/ops.zig");
 
 const log = std.log.scoped(.musicwidget);
 
@@ -86,6 +87,9 @@ pub const MusicWidget = struct {
     }
 
     fn wanted(self: *const MusicWidget) bool {
+        // オペレーションスペースは壁紙に描くので、BOTTOM の層のカードはその上に重なってしまう: その間は出さない
+        const o = self.out orelse self.app.activeOutput();
+        if (o) |out| if (ops.visibleOn(out)) return false;
         return self.app.cfg.music_widget and !self.hidden and self.app.media.status != .none;
     }
 
