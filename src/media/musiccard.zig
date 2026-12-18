@@ -50,7 +50,16 @@ pub const Hits = struct {
     vol: [4]f32 = .{ 0, 0, 0, 0 },
     mute: [4]f32 = .{ 0, 0, 0, 0 },
     seek: [4]f32 = .{ 0, 0, 0, 0 },
+    /// 広げた「再生中」の歌詞ボタンと、右に出す歌詞の欄(歌詞が無い・閉じているときは幅 0)
+    lyr: [4]f32 = .{ 0, 0, 0, 0 },
+    lyr_panel: [4]f32 = .{ 0, 0, 0, 0 },
 };
+
+/// 歌詞を出せる曲か(同期歌詞か、時刻の無い歌詞がある)
+fn lyricsAvail(app: *App) bool {
+    const st = app.media.lyrics.state;
+    return app.media.status != .none and (st == .synced or st == .plain) and app.media.lyrics.lines.items.len > 0;
+}
 
 pub const Card = struct {
     /// 0 = 止まっている / 1 = 再生中(レコードが滑り出る・アイコンが替わる)
@@ -64,6 +73,14 @@ pub const Card = struct {
     vol_sent: f32 = -1,
     vol_sent_ms: u64 = 0,
     hits: Hits = .{},
+    /// 広げた「再生中」で歌詞を出す(Mac のミュージックのように、ジャケットを左へ寄せて右に歌詞)
+    lyr_on: bool = false,
+    lyr_s: Spring = Spring.init(0, 0.45, 0.9),
+    /// 歌詞の欄の位置(行の番号。同期歌詞は今の行へなめらかに追い、時刻の無い歌詞はホイールで動かす)
+    lyr_pos: f32 = 0,
+    lyr_scroll: f32 = 0,
+    /// 今の歌詞の目印(変わったら=曲が替わったら、送った位置を戻す)
+    lyr_key: usize = 0,
 
     /// カードの高さ(幅は呼ぶ側が決める。400 * k くらいがちょうどよい)
     pub fn height(k: f32) f32 {
@@ -85,7 +102,22 @@ pub const Card = struct {
         }
         self.play_s.set(if (playing) 1 else 0);
         _ = self.play_s.step(dt);
-        return playing or self.play_s.moving();
+        self.lyr_s.set(if (self.lyr_on and lyricsAvail(app)) 1 else 0);
+        _ = self.lyr_s.step(dt);
+        const ly = app.media.lyrics;
+        const key = @intFromPtr(ly.lines.items.ptr) +% ly.lines.items.len;
+        if (key != self.lyr_key) {
+            self.lyr_key = key;
+            self.lyr_scroll = 0;
+            self.lyr_pos = 0;
+        }
+        if (ly.state == .synced) {
+            const cur = ly.current(app.media.position());
+            const want: f32 = if (cur.idx) |i| @floatFromInt(i) else 0;
+            // 1 行ずつはなめらかに、シークで遠くへ飛んだらその場へ
+            if (@abs(want - self.lyr_pos) > 6) self.lyr_pos = want else self.lyr_pos += (want - self.lyr_pos) * (1 - @exp(-dt * 9));
+        }
+        return playing or self.play_s.moving() or self.lyr_s.moving() or (self.lyr_s.x > 0.01 and ly.state == .synced);
     }
 
     /// (px0, cy0) から幅 pw・高さ height(k) に描く。spectrum は液体のビジュアライザーの値(null なら静か)
@@ -220,10 +252,17 @@ pub const Card = struct {
     /// vis は見えている割合。open の間だけ hits を大きな方に置き換える(閉じていく途中は小さなカードのまま)
     pub fn drawNowPlaying(self: *Card, app: *App, cv: *gfx.Canvas, W: f32, H: f32, top: f32, e: f32, vis: f32, from: [4]f32, open: bool, acc: Color) void {
         const k2 = std.math.clamp(@min(W / 1280, H / 800), 0.8, 1.4);
-        const ctrl_h: f32 = 250 * k2;
-        const S = std.math.clamp(@min(H - 56 - top - ctrl_h, W * 0.6), 120, 420 * k2);
-        const bx = W / 2 - S / 2;
+        const avail = lyricsAvail(app);
+        // 歌詞を出している割合: 0 = ジャケットが真ん中 / 1 = ジャケットと操作が左、歌詞が右
+        const L = std.math.clamp(self.lyr_s.x, 0, 1.05);
+        const ctrl_h: f32 = (250 + @as(f32, if (avail) 54 else 0)) * k2;
+        const S0 = std.math.clamp(@min(H - 56 - top - ctrl_h, W * 0.6), 120, 420 * k2);
+        const S = lerp(S0, @min(S0, W * 0.34), L);
+        const ccx = lerp(W / 2, W * 0.27, L);
+        const bx = ccx - S / 2;
         const by = top;
+        self.hits.lyr = .{ 0, 0, 0, 0 };
+        self.hits.lyr_panel = .{ 0, 0, 0, 0 };
         // 小さなジャケットの場所から(分からなければ真ん中の小さな四角から)
         const f = if (from[2] > 0) from else [4]f32{ W / 2 - 40, by + S / 2 - 40, 80, 80 };
         const ax = lerp(f[0], bx, e);
@@ -246,15 +285,88 @@ pub const Card = struct {
         const ce = clamp01((vis - 0.35) / 0.65);
         if (ce > 0.01) {
             const saved = self.hits;
-            const cw = @max(S, @min(440 * k2, W - 48));
+            const cw0 = @max(S0, @min(440 * k2, W - 48));
+            const cw = lerp(cw0, @min(cw0, W * 0.4), L);
             cv.save();
             cv.opacity(ce);
             cv.translate(0, (1 - ce) * 24);
-            _ = self.drawExpanded(app, cv, W / 2, by + S + 20 * k2, cw, k2, acc);
+            const hh = self.drawExpanded(app, cv, ccx, by + S + 20 * k2, cw, k2, acc);
+            // 歌詞のボタン(下の方に。歌詞を出せない曲では出さない)
+            if (avail) {
+                const bw: f32 = 92 * k2;
+                const bh: f32 = 34 * k2;
+                const btx = ccx - bw / 2;
+                const bty = by + S + 20 * k2 + hh + 18 * k2;
+                const on = self.lyr_on;
+                cv.rect(btx, bty, bw, bh, bh / 2, if (on) white.alpha(0.92) else white.alpha(0.16));
+                _ = cv.text(ccx, bty + bh * 0.68, 15 * k2, if (on) black.alpha(0.85) else white.alpha(0.9), "歌詞", .{ .bold = true, .alignment = .center });
+                self.hits.lyr = .{ btx, bty, bw, bh };
+            }
             cv.restore();
             if (!open) self.hits = saved;
         }
+        // 右の歌詞(左から少し滑り込む)
+        if (L > 0.01 and avail) {
+            const px = W * 0.5 + (1 - clamp01(L)) * 60 * k2;
+            const pw = W - 64 * k2 - W * 0.5;
+            const ph = H - 100 * k2 - top; // 下の「キーを押すか…」と重ならないように
+            self.drawLyricsPanel(app, cv, px, top, pw, ph, k2, clamp01(L) * clamp01(vis));
+            if (open and L > 0.5) self.hits.lyr_panel = .{ W * 0.5, top, pw, ph };
+        }
         if (open) self.hits.art = .{ bx, by, S, S };
+    }
+
+    /// 広げた「再生中」の右の歌詞(Mac のミュージックのように、左ぞろえの大きな太字で全部の行を並べる)。
+    /// 同期歌詞は今の行を欄の上から 1/3 に置いて明るく、ほかは薄く。時刻の無い歌詞は上から並べてホイールで送る
+    fn drawLyricsPanel(self: *Card, app: *App, cv: *gfx.Canvas, x: f32, y: f32, w: f32, h: f32, k: f32, alpha: f32) void {
+        const ly = app.media.lyrics;
+        const ls = ly.lines.items;
+        if (ls.len == 0 or alpha < 0.01) return;
+        const synced = ly.state == .synced;
+        const sz: f32 = 30 * k;
+        const lh = sz * 1.28;
+        const gap: f32 = 22 * k;
+        const cur_idx: ?usize = if (synced) ly.current(app.media.position()).idx else null;
+        const pos = std.math.clamp(if (synced) self.lyr_pos else self.lyr_scroll, 0, @as(f32, @floatFromInt(ls.len - 1)));
+        const anchor = if (synced) y + h * 0.34 else y + 12 * k;
+        const base: usize = @intFromFloat(@floor(pos));
+        const lineH = struct {
+            fn f(c: *gfx.Canvas, s: []const u8, size: f32, mw: f32, l: f32, g: f32) f32 {
+                return @as(f32, @floatFromInt(@max(c.wrapCount(s, size, mw, 3), 1))) * l + g;
+            }
+        }.f;
+        const textOf = struct {
+            fn f(s: []const u8) []const u8 {
+                return if (s.len > 0) s else "♪";
+            }
+        }.f;
+        const oc = cv.clip;
+        defer cv.clip = oc;
+        cv.clipWithin(x, y, w, h);
+        cv.save();
+        cv.opacity(alpha);
+        const y_base = anchor - (pos - @floor(pos)) * lineH(cv, textOf(ls[base].text), sz, w, lh, gap);
+        // 下へ(今の行から)、上へ(前の行)の順に、欄から出るところまで
+        var yy = y_base;
+        var i = base;
+        while (i < ls.len and yy < y + h) : (i += 1) {
+            const s = textOf(ls[i].text);
+            const fade = clamp01((yy - y) / (70 * k) + 0.15) * clamp01((y + h - yy) / (90 * k));
+            const col = if (!synced) white.alpha(0.88) else if (cur_idx != null and cur_idx.? == i) white else white.alpha(0.3);
+            _ = cv.textWrapOpts(x, yy + sz, sz, col.alpha(col.a * fade), s, w, 3, lh, .{ .bold = true });
+            yy += lineH(cv, s, sz, w, lh, gap);
+        }
+        yy = y_base;
+        i = base;
+        while (i > 0 and yy > y) {
+            i -= 1;
+            const s = textOf(ls[i].text);
+            yy -= lineH(cv, s, sz, w, lh, gap);
+            const fade = clamp01((yy - y) / (70 * k) + 0.15);
+            const col = if (synced) white.alpha(0.3) else white.alpha(0.88);
+            _ = cv.textWrapOpts(x, yy + sz, sz, col.alpha(col.a * fade), s, w, 3, lh, .{ .bold = true });
+        }
+        cv.restore();
     }
 
     /// 広げた「再生中」の大きなジャケットの下の部分: 曲名・アーティスト・再生位置と時間・前/再生/次・音量。
@@ -336,7 +448,12 @@ pub const Card = struct {
         switch (ev.kind) {
             .press => {
                 if (ev.button != 0x110) return false;
-                if (inRectPad(h.prev, ev.x, ev.y, 0)) {
+                if (inRectPad(h.lyr, ev.x, ev.y, 4)) {
+                    self.lyr_on = !self.lyr_on;
+                    return true;
+                } else if (inRectPad(h.lyr_panel, ev.x, ev.y, 0)) {
+                    return true; // 歌詞の欄を押しても閉じない
+                } else if (inRectPad(h.prev, ev.x, ev.y, 0)) {
                     app.media.prev();
                     return true;
                 } else if (inRectPad(h.play, ev.x, ev.y, 0)) {
@@ -369,6 +486,13 @@ pub const Card = struct {
                 return true;
             },
             .scroll => {
+                if (inRectPad(h.lyr_panel, ev.x, ev.y, 0)) {
+                    // 時刻の無い歌詞はホイールで送る(同期歌詞は再生に合わせて動くので何もしない)
+                    const n = app.media.lyrics.lines.items.len;
+                    if (app.media.lyrics.state == .plain and n > 0)
+                        self.lyr_scroll = std.math.clamp(self.lyr_scroll + ev.scroll * 0.06, 0, @as(f32, @floatFromInt(n - 1)));
+                    return true;
+                }
                 if (!inRectPad(h.card, ev.x, ev.y, 0) or ev.scroll == 0) return false;
                 // タッチパッドは細かい値が続けて来るので、wpctl は 60ms に 1 回まで
                 if (now -% self.vol_sent_ms < 60) return true;

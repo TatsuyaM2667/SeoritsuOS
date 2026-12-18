@@ -285,8 +285,13 @@ pub const Player = struct {
         self.* = .{ .mpv = m, .rc = rc.?, .pipe_r = fds[0], .pipe_w = fds[1], .max_w = max_w, .max_h = max_h };
         a.rc_set_update_callback(self.rc, onMpvUpdate, self);
         a.set_wakeup_callback(m, onMpvUpdate, self);
-        var pz: [600]u8 = undefined;
-        const p = std.fmt.bufPrintZ(&pz, "{s}", .{path}) catch return self;
+        // ライブ中継の HLS の URL は 1000 字を超える(短い箱だと読み込みを頼めず、ずっと「接続中」だった)
+        var pz: [4096]u8 = undefined;
+        const p = std.fmt.bufPrintZ(&pz, "{s}", .{path}) catch {
+            last_error = "動画の場所が長すぎます";
+            self.failed = true;
+            return self;
+        };
         const cmd = [_]?[*:0]const u8{ "loadfile", p.ptr, null };
         _ = a.command(m, &cmd);
         return self;
@@ -507,7 +512,7 @@ const Ff = struct {
     const ReadResult = enum { none, frame, eof };
 
     fn spawn(alloc: std.mem.Allocator, path: []const u8, w: c_int, h: c_int) ?*Ff {
-        var pz: [600]u8 = undefined;
+        var pz: [4096]u8 = undefined;
         const in = std.fmt.bufPrintZ(&pz, "{s}", .{path}) catch return null;
         // まず VA-API(GPU で復号・縮小。4K でも CPU は軽い)、使えなければ CPU で復号する。
         // どちらも画面を覆うように拡大して切り抜く(壁紙のシェーダの cover と同じ見た目)。動画のパスは $1 で渡す
