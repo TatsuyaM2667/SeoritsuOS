@@ -491,6 +491,7 @@ sh scripts/install-apps.sh --uninstall     # この script が入れたものだ
 | `ame-copy` / `ame-paste` | クリップボードに入れる・出す・見張る(履歴) | wl-copy・wl-paste | |
 | `ame-weather` | 今の天気 | | |
 | `ame-intel` | ニュース・脆弱性・相場・ライブ中継・戦線・サイバー攻撃・Bluesky の投稿を集めて JSON の行で流し続ける(オペレーションスペース用。`--once` で 1 周だけ。`AME_INTEL_AI=1` で要約を AI に) | | |
+| `ame-track` | 航空機(OpenSky・adsb.lol)・船(Digitraffic の AIS)の今の位置を集めて JSON の行で流す(`air` / `sea`。オペレーションスペースの航空・船舶の地図用。鍵は要らない) | | |
 | `ame-lyrics` | 曲の同期歌詞(LRC)を探す | | |
 | `ame-ai` / `ame-agent` | AI と話す / コーディング CLI の出力を共通の JSON の行に | | |
 | `ame-keyring` | 鍵束(`org.freedesktop.secrets`) | gnome-keyring | |
