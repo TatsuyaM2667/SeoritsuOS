@@ -467,6 +467,20 @@ pub fn cnnLite(html: []const u8, out: []Item, link_buf: []u8) usize {
 }
 
 /// CNN の URL の分野(/europe/・/business/ など)→ cat。国際・経済・IT 以外(スポーツ・芸能・旅・健康・米国の地域の話など)は null
+/// 記事の URL の道筋がスポーツ・芸能・暮らしのもの(全部入りの配信から除く)
+pub fn offTopic(link: []const u8) bool {
+    const paths = [_][]const u8{ "/sport", "/football", "/soccer", "/entertainment", "/culture/", "/lifestyle", "/travel/", "/food/", "/style/", "/arts/", "/fashion", "/well/", "/gaming/" };
+    for (paths) |p| if (std.mem.indexOf(u8, link, p) != null) return true;
+    return false;
+}
+
+test "off topic" {
+    try std.testing.expect(offTopic("https://www.aljazeera.com/sports/2026/12/18/x"));
+    try std.testing.expect(offTopic("https://www.bbc.com/sport/football/123"));
+    try std.testing.expect(!offTopic("https://www.aljazeera.com/news/2026/12/18/x"));
+    try std.testing.expect(!offTopic("https://www.wsj.com/tech/ai/x"));
+}
+
 pub fn cnnCat(link: []const u8) ?[]const u8 {
     const map = [_][2][]const u8{
         .{ "/business/", "market" }, .{ "/economy/", "market" },   .{ "/investing/", "market" }, .{ "/markets/", "market" },

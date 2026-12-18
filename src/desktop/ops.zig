@@ -38,7 +38,7 @@ const cat_label = [_][]const u8{ "脆弱性", "サイバー", "国際", "国内"
 
 const Item = struct {
     id: Str(96) = .{},
-    cat: Cat = .world,
+    cat: Cat = .cve, // 0 にしておく(表がゼロで .bss に入る。使うときは必ず入れる)
     src: Str(32) = .{},
     sev: u8 = 0,
     title: Str(400) = .{},
@@ -52,6 +52,8 @@ const Item = struct {
     lat: f32 = 0,
     lon: f32 = 0,
     score: f32 = 0,
+    /// 情報源の信用度(0〜100。ame-intel の表)。高いものほど上に長く残る(0 のままにする: 表が .bss に入る)
+    cred: u8 = 0,
     /// 見出しがライブ・速報
     live: bool = false,
     /// 届いた時刻(app.timeSec)。地球儀の光り始め
@@ -79,7 +81,7 @@ fn Str(comptime N: usize) type {
 
 const Quote = struct { sym: Str(16) = .{}, name: Str(40) = .{}, price: f32 = 0, chg: f32 = 0, spark: [48]f32 = undefined, n: usize = 0 };
 
-const MAX = 400;
+const MAX = 800;
 var items: [MAX]Item = [_]Item{.{}} ** MAX;
 var quotes: [32]Quote = [_]Quote{.{}} ** 32;
 var n_quotes: usize = 0;
@@ -253,6 +255,7 @@ const Line = struct {
     lat: f32 = 0,
     lon: f32 = 0,
     score: f32 = 0,
+    cred: u8 = 60,
     new: bool = false,
     live: bool = false,
     sym: []const u8 = "",
@@ -326,7 +329,7 @@ fn handleLine(app: *App, ln: []const u8) bool {
     // 速報の順番待ちと動画が古い項目を指さないように
     dropAlert(slot);
     if (clip_idx == slot) clip_idx = MAX;
-    it.* = .{ .cat = cat, .sev = v.sev, .t = v.t, .geo = v.geo, .lat = v.lat, .lon = v.lon, .score = v.score, .live = v.live, .born = app.timeSec(), .used = true };
+    it.* = .{ .cat = cat, .sev = v.sev, .t = v.t, .geo = v.geo, .lat = v.lat, .lon = v.lon, .score = v.score, .cred = v.cred, .live = v.live, .born = app.timeSec(), .used = true };
     it.id.set(v.id);
     it.src.set(v.src);
     it.title.set(v.title);
@@ -708,15 +711,16 @@ var n_land: usize = 0;
 var coast: [5200]Vec3 = undefined;
 var coast_len: [200]u16 = undefined;
 var n_coast: [2]usize = .{ 0, 0 };
-var border: [3200]Vec3 = undefined;
-var border_len: [400]u16 = undefined;
+/// 国境(Natural Earth 50m を 0.12° に間引いたもの)
+var border: [11000]Vec3 = undefined;
+var border_len: [480]u16 = undefined;
 var n_border: [2]usize = .{ 0, 0 };
 var geo_ready = false;
 
 // 画面に写した点(Odin が書く)
 var pr_land: [72000 * 3]f32 = undefined;
 var pr_coast: [5200 * 3]f32 = undefined;
-var pr_border: [3200 * 3]f32 = undefined;
+var pr_border: [11000 * 3]f32 = undefined;
 var pr_ring: [FR_PTS * 3]f32 = undefined;
 var pr_fill: [2000 * 3]f32 = undefined;
 
@@ -887,7 +891,9 @@ fn drawGlobe(cv: *gfx.Canvas, g: *const Globe, u: f32, t: f32) void {
     g.projAll(coast[0..n_coast[0]], &pr_coast);
     polylines(cv, &pr_coast, coast_len[0..n_coast[1]], 1.3 * u, AMBER.alpha(0.75));
     g.projAll(border[0..n_border[0]], &pr_border);
-    polylines(cv, &pr_border, border_len[0..n_border[1]], 0.9 * u, ORANGE.alpha(0.35));
+    // 国境は陸の粒(琥珀)と見分けられるよう、明るい白っぽい線を光らせて重ねる
+    polylines(cv, &pr_border, border_len[0..n_border[1]], 2.6 * u, Color.hex(0xfff0d0).alpha(0.10));
+    polylines(cv, &pr_border, border_len[0..n_border[1]], 1.0 * u, Color.hex(0xfff4e0).alpha(0.8));
 
     drawFront(cv, g, u, t);
     drawConflicts(cv, g, u, t);
@@ -1100,6 +1106,11 @@ fn prio(it: *const Item, now: i64) u8 {
 }
 
 /// 項目を並べる(cats が null なら全部)。返り値は数
+/// 並べる時刻: 信用度の高い情報源ほど新しい扱い(信用度 90 なら 2 時間 40 分、50 以下はそのまま)
+fn rankTime(it: *const Item) i64 {
+    return it.t + @as(i64, @max(@as(i64, it.cred) - 50, 0)) * 240;
+}
+
 fn sortedBy(out: []usize, cats: ?[]const Cat) usize {
     var n: usize = 0;
     for (&items, 0..) |*it, i| {
@@ -1113,7 +1124,7 @@ fn sortedBy(out: []usize, cats: ?[]const Cat) usize {
             const pa = prio(&items[a], now);
             const pb = prio(&items[b], now);
             if (pa != pb) return pa > pb;
-            return items[a].t > items[b].t;
+            return rankTime(&items[a]) > rankTime(&items[b]);
         }
     }.f);
     return n;

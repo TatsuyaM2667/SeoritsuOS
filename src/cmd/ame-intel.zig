@@ -38,35 +38,72 @@ const Source = struct {
     og: bool = false,
     /// 会社の脆弱性の勧告(いつも注意以上。Oracle の Security Alert・Critical Patch Update は緊急)
     vendor: bool = false,
+    /// 信用度(0〜100)
+    cred: u8 = 60,
     due: i64 = 0,
     first: bool = true,
 };
 
+/// cred は情報源の信用度(0〜100)。並べるとき高いものほど上に長く残る。目安: 公的機関・会社の勧告 95、
+/// 編集と訂正の体制がある大手(公共放送・通信系・経済紙)90 前後、大手の報道・テック専門誌 75〜85、まとめ・個人 50〜65
 var sources = [_]Source{
     // ライブ中継を最初に(いちばん新しい)
-    .{ .kind = .live, .cat = "world", .name = "LIVE", .every = 7200 },
-    .{ .kind = .rss, .cat = "world", .name = "BBC", .url = "https://feeds.bbci.co.uk/news/world/rss.xml", .every = 300 },
-    .{ .kind = .cnn, .cat = "world", .name = "CNN", .url = "https://lite.cnn.com/", .every = 300, .og = true },
-    .{ .kind = .rss, .cat = "market", .name = "BBC Business", .url = "https://feeds.bbci.co.uk/news/business/rss.xml", .every = 600 },
-    .{ .kind = .rss, .cat = "it", .name = "BBC Tech", .url = "https://feeds.bbci.co.uk/news/technology/rss.xml", .every = 600 },
-    .{ .kind = .youtube, .cat = "world", .name = "BBC News", .url = "UC16niRr50-MSBwiO3YDb3RA", .every = 600 },
-    .{ .kind = .youtube, .cat = "world", .name = "CNN", .url = "UCupvZG-5ko_eiXAupbDfxWw", .every = 600 },
-    .{ .kind = .rss, .cat = "world", .name = "NHK 国際", .url = "https://www.nhk.or.jp/rss/news/cat6.xml", .every = 600, .og = true },
-    .{ .kind = .rss, .cat = "market", .name = "NHK 経済", .url = "https://www.nhk.or.jp/rss/news/cat5.xml", .every = 600, .og = true },
-    .{ .kind = .rss, .cat = "it", .name = "ITmedia", .url = "https://rss.itmedia.co.jp/rss/2.0/news_bursts.xml", .every = 900, .og = true },
-    .{ .kind = .rss, .cat = "cyber", .name = "The Hacker News", .url = "https://feeds.feedburner.com/TheHackersNews", .every = 900 },
-    .{ .kind = .rss, .cat = "cyber", .name = "JPCERT/CC", .url = "https://www.jpcert.or.jp/rss/jpcert.rdf", .every = 900 },
-    .{ .kind = .rss, .cat = "cve", .name = "Oracle", .url = "https://www.oracle.com/ocom/groups/public/@otn/documents/webcontent/rss-otn-sec.xml", .every = 3600, .vendor = true },
-    .{ .kind = .rss, .cat = "cve", .name = "Microsoft", .url = "https://api.msrc.microsoft.com/update-guide/rss", .every = 1800, .vendor = true },
-    .{ .kind = .rss, .cat = "cve", .name = "Cisco", .url = "https://sec.cloudapps.cisco.com/security/center/psirtrss20/CiscoSecurityAdvisory.xml", .every = 1800, .vendor = true },
-    .{ .kind = .rss, .cat = "cve", .name = "CISA", .url = "https://www.cisa.gov/cybersecurity-advisories/all.xml", .every = 1800, .vendor = true },
-    .{ .kind = .nvd, .cat = "cve", .name = "NVD", .url = "CRITICAL", .every = 1200 },
-    .{ .kind = .nvd, .cat = "cve", .name = "NVD", .url = "HIGH", .every = 1200 },
-    .{ .kind = .kev, .cat = "cve", .name = "CISA KEV", .url = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json", .every = 3600 },
-    .{ .kind = .spark, .cat = "market", .name = "Yahoo Finance", .every = 300 },
-    .{ .kind = .front, .cat = "world", .name = "DeepStateMap", .url = "https://deepstatemap.live/api/history/last", .every = 3600 },
-    .{ .kind = .attacks, .cat = "cyber", .name = "DShield", .every = 1800 },
-    .{ .kind = .bsky, .cat = "it", .name = "Bluesky", .every = 300 },
+    .{ .kind = .live, .cat = "world", .name = "LIVE", .every = 7200, .cred = 85 },
+    // 国際
+    .{ .kind = .rss, .cat = "world", .name = "BBC", .url = "https://feeds.bbci.co.uk/news/world/rss.xml", .every = 300, .cred = 90 },
+    .{ .kind = .cnn, .cat = "world", .name = "CNN", .url = "https://lite.cnn.com/", .every = 300, .og = true, .cred = 80 },
+    .{ .kind = .rss, .cat = "world", .name = "NHK 国際", .url = "https://www.nhk.or.jp/rss/news/cat6.xml", .every = 600, .og = true, .cred = 90 },
+    .{ .kind = .rss, .cat = "world", .name = "WSJ", .url = "https://feeds.content.dowjones.io/public/rss/RSSWorldNews", .every = 600, .og = true, .cred = 90 },
+    .{ .kind = .rss, .cat = "world", .name = "NYT", .url = "https://rss.nytimes.com/services/xml/rss/nyt/World.xml", .every = 600, .cred = 87 },
+    .{ .kind = .rss, .cat = "world", .name = "FT", .url = "https://www.ft.com/world?format=rss", .every = 900, .og = true, .cred = 90 },
+    .{ .kind = .rss, .cat = "world", .name = "The Economist", .url = "https://www.economist.com/international/rss.xml", .every = 1800, .og = true, .cred = 88 },
+    .{ .kind = .rss, .cat = "world", .name = "DW", .url = "https://rss.dw.com/rdf/rss-en-world", .every = 900, .og = true, .cred = 85 },
+    .{ .kind = .rss, .cat = "world", .name = "NPR", .url = "https://feeds.npr.org/1004/rss.xml", .every = 900, .og = true, .cred = 85 },
+    .{ .kind = .rss, .cat = "world", .name = "FRANCE 24", .url = "https://www.france24.com/en/rss", .every = 900, .cred = 80 },
+    .{ .kind = .rss, .cat = "world", .name = "Al Jazeera", .url = "https://www.aljazeera.com/xml/rss/all.xml", .every = 900, .og = true, .cred = 75 },
+    .{ .kind = .youtube, .cat = "world", .name = "BBC News", .url = "UC16niRr50-MSBwiO3YDb3RA", .every = 600, .cred = 90 },
+    .{ .kind = .youtube, .cat = "world", .name = "CNN", .url = "UCupvZG-5ko_eiXAupbDfxWw", .every = 600, .cred = 80 },
+    // 経済・市場
+    .{ .kind = .rss, .cat = "market", .name = "日経", .url = "https://assets.wor.jp/rss/rdf/nikkei/news.rdf", .every = 600, .og = true, .cred = 90 },
+    .{ .kind = .rss, .cat = "market", .name = "NHK 経済", .url = "https://www.nhk.or.jp/rss/news/cat5.xml", .every = 600, .og = true, .cred = 90 },
+    .{ .kind = .rss, .cat = "market", .name = "WSJ Markets", .url = "https://feeds.content.dowjones.io/public/rss/RSSMarketsMain", .every = 600, .og = true, .cred = 90 },
+    .{ .kind = .rss, .cat = "market", .name = "Bloomberg", .url = "https://feeds.bloomberg.com/markets/news.rss", .every = 600, .cred = 90 },
+    .{ .kind = .rss, .cat = "market", .name = "BBC Business", .url = "https://feeds.bbci.co.uk/news/business/rss.xml", .every = 600, .cred = 90 },
+    .{ .kind = .rss, .cat = "market", .name = "NYT Business", .url = "https://rss.nytimes.com/services/xml/rss/nyt/Business.xml", .every = 900, .cred = 87 },
+    .{ .kind = .rss, .cat = "market", .name = "CNBC", .url = "https://www.cnbc.com/id/100003114/device/rss/rss.html", .every = 900, .og = true, .cred = 80 },
+    .{ .kind = .rss, .cat = "market", .name = "MarketWatch", .url = "https://feeds.content.dowjones.io/public/rss/mw_topstories", .every = 900, .cred = 78 },
+    // IT
+    .{ .kind = .rss, .cat = "it", .name = "日経クロステック", .url = "https://xtech.nikkei.com/rss/index.rdf", .every = 900, .og = true, .cred = 85 },
+    .{ .kind = .rss, .cat = "it", .name = "BBC Tech", .url = "https://feeds.bbci.co.uk/news/technology/rss.xml", .every = 600, .cred = 90 },
+    .{ .kind = .rss, .cat = "it", .name = "WSJ Tech", .url = "https://feeds.content.dowjones.io/public/rss/RSSWSJD", .every = 900, .og = true, .cred = 90 },
+    .{ .kind = .rss, .cat = "it", .name = "Bloomberg Tech", .url = "https://feeds.bloomberg.com/technology/news.rss", .every = 900, .cred = 90 },
+    .{ .kind = .rss, .cat = "it", .name = "NYT Tech", .url = "https://rss.nytimes.com/services/xml/rss/nyt/Technology.xml", .every = 900, .cred = 87 },
+    .{ .kind = .rss, .cat = "it", .name = "MIT Tech Review", .url = "https://www.technologyreview.com/feed/", .every = 1800, .og = true, .cred = 82 },
+    .{ .kind = .rss, .cat = "it", .name = "Ars Technica", .url = "https://feeds.arstechnica.com/arstechnica/index", .every = 900, .og = true, .cred = 82 },
+    .{ .kind = .rss, .cat = "it", .name = "WIRED", .url = "https://www.wired.com/feed/rss", .every = 900, .cred = 78 },
+    .{ .kind = .rss, .cat = "it", .name = "The Verge", .url = "https://www.theverge.com/rss/index.xml", .every = 900, .og = true, .cred = 75 },
+    .{ .kind = .rss, .cat = "it", .name = "TechCrunch", .url = "https://techcrunch.com/feed/", .every = 900, .og = true, .cred = 75 },
+    .{ .kind = .rss, .cat = "it", .name = "The Register", .url = "https://www.theregister.com/headlines.atom", .every = 900, .og = true, .cred = 75 },
+    .{ .kind = .rss, .cat = "it", .name = "PC Watch", .url = "https://pc.watch.impress.co.jp/data/rss/1.0/pcw/feed.rdf", .every = 1800, .og = true, .cred = 75 },
+    .{ .kind = .rss, .cat = "it", .name = "ITmedia", .url = "https://rss.itmedia.co.jp/rss/2.0/news_bursts.xml", .every = 900, .og = true, .cred = 75 },
+    // サイバー
+    .{ .kind = .rss, .cat = "cyber", .name = "JPCERT/CC", .url = "https://www.jpcert.or.jp/rss/jpcert.rdf", .every = 900, .cred = 95 },
+    .{ .kind = .rss, .cat = "cyber", .name = "Krebs on Security", .url = "https://krebsonsecurity.com/feed/", .every = 1800, .og = true, .cred = 85 },
+    .{ .kind = .rss, .cat = "cyber", .name = "BleepingComputer", .url = "https://www.bleepingcomputer.com/feed/", .every = 900, .og = true, .cred = 80 },
+    .{ .kind = .rss, .cat = "cyber", .name = "The Hacker News", .url = "https://feeds.feedburner.com/TheHackersNews", .every = 900, .cred = 65 },
+    // 脆弱性
+    .{ .kind = .rss, .cat = "cve", .name = "Oracle", .url = "https://www.oracle.com/ocom/groups/public/@otn/documents/webcontent/rss-otn-sec.xml", .every = 3600, .vendor = true, .cred = 95 },
+    .{ .kind = .rss, .cat = "cve", .name = "Microsoft", .url = "https://api.msrc.microsoft.com/update-guide/rss", .every = 1800, .vendor = true, .cred = 95 },
+    .{ .kind = .rss, .cat = "cve", .name = "Cisco", .url = "https://sec.cloudapps.cisco.com/security/center/psirtrss20/CiscoSecurityAdvisory.xml", .every = 1800, .vendor = true, .cred = 95 },
+    .{ .kind = .rss, .cat = "cve", .name = "CISA", .url = "https://www.cisa.gov/cybersecurity-advisories/all.xml", .every = 1800, .vendor = true, .cred = 95 },
+    .{ .kind = .nvd, .cat = "cve", .name = "NVD", .url = "CRITICAL", .every = 1200, .cred = 95 },
+    .{ .kind = .nvd, .cat = "cve", .name = "NVD", .url = "HIGH", .every = 1200, .cred = 95 },
+    .{ .kind = .kev, .cat = "cve", .name = "CISA KEV", .url = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json", .every = 3600, .cred = 95 },
+    // 数値・地図
+    .{ .kind = .spark, .cat = "market", .name = "Yahoo Finance", .every = 300, .cred = 80 },
+    .{ .kind = .front, .cat = "world", .name = "DeepStateMap", .url = "https://deepstatemap.live/api/history/last", .every = 3600, .cred = 70 },
+    .{ .kind = .attacks, .cat = "cyber", .name = "DShield", .every = 1800, .cred = 80 },
+    .{ .kind = .bsky, .cat = "it", .name = "Bluesky", .every = 300, .cred = 50 },
 };
 
 /// IT 大手の経営者・技術者・研究者・セキュリティの専門家・テック報道の Bluesky(公開 API は鍵なしで読める)。
@@ -161,6 +198,8 @@ fn article(a: std.mem.Allocator, pend: *std.ArrayList(Pend), s: *const Source, c
     const link = intel.clean(it.link, &lb);
     const id = if (it.video.len > 0) it.video else link;
     if (!fresh(id)) return;
+    // 国際・経済・IT に絞る(全部入りの配信からスポーツ・芸能・暮らしを除く)
+    if (intel.offTopic(link)) return;
     var tb: [600]u8 = undefined;
     const title = intel.clean(it.title, &tb);
     if (title.len == 0) return;
@@ -611,7 +650,7 @@ const Out = struct { cat: []const u8, id: []const u8, sev: u8, title: []const u8
 
 fn emitItem(a: std.mem.Allocator, s: *const Source, o: Out) !void {
     const is_new = !s.first and o.t > now - 6 * 3600;
-    try line(a, .{ .k = "item", .id = o.id, .cat = o.cat, .src = s.name, .sev = o.sev, .title = o.title, .url = o.url, .img = o.img, .clip = o.clip, .t = o.t, .geo = o.geo != null, .lat = if (o.geo) |p| p.lat else 0, .lon = if (o.geo) |p| p.lon else 0, .score = o.score, .new = is_new, .live = intel.isLive(o.title), .sum = o.sum, .logo = o.logo });
+    try line(a, .{ .k = "item", .id = o.id, .cat = o.cat, .src = s.name, .sev = o.sev, .title = o.title, .url = o.url, .img = o.img, .clip = o.clip, .t = o.t, .geo = o.geo != null, .lat = if (o.geo) |p| p.lat else 0, .lon = if (o.geo) |p| p.lon else 0, .score = o.score, .cred = s.cred, .new = is_new, .live = intel.isLive(o.title), .sum = o.sum, .logo = o.logo });
 }
 
 fn line(a: std.mem.Allocator, v: anytype) !void {
