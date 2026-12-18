@@ -15,6 +15,7 @@ const gfx = @import("../gfx/gfx.zig");
 const pixels = @import("ame_lib").pixels;
 const theme = @import("../gfx/theme.zig");
 const character = @import("character.zig");
+const ops = @import("ops.zig");
 const scene = @import("scene.zig");
 const appmod = @import("../core/app.zig");
 const App = appmod.App;
@@ -135,7 +136,7 @@ pub const Wallpaper = struct {
 
     fn animated(self: *Wallpaper) bool {
         // ステージの雲などが動く間も描き続ける(止まっている所の絵とぼかしは使い回す)
-        return self.wallAnimated() or self.charVisible() or self.stageMoving();
+        return self.wallAnimated() or self.charVisible() or self.opsVisible() or self.stageMoving();
     }
 
     fn stageMoving(self: *Wallpaper) bool {
@@ -144,13 +145,19 @@ pub const Wallpaper = struct {
 
     /// この出力でキャラクター(character.zig)を描くか。全画面の窓で覆われている間は描かない
     fn charVisible(self: *Wallpaper) bool {
-        return !self.covered and character.visibleOn(self.app, self.out);
+        return !self.covered and !ops.visibleOn(self.out) and character.visibleOn(self.app, self.out);
+    }
+
+    /// オペレーションスペース(ops.zig)を描くか。そのワークスペースにいて、全画面の窓で覆われていないとき
+    fn opsVisible(self: *Wallpaper) bool {
+        return !self.covered and ops.visibleOn(self.out);
     }
 
     /// ワークスペースが変わった・モデルを選び直した: キャラクターを描き始める・やめる
     /// 壁紙の上のキャラクターへのクリック・ホバー(会釈する・首をかしげる)
     fn pointer(ctx: *anyopaque, _: *Surface, ev: surface.PointerEvent) void {
         const self: *Wallpaper = @ptrCast(@alignCast(ctx));
+        if (self.opsVisible()) return ops.pointer(self.app, ev);
         character.pointerEvent(self.app, self.out, ev.kind, ev.x, ev.y);
     }
 
@@ -168,7 +175,7 @@ pub const Wallpaper = struct {
         const refresh: f32 = if (self.out.refresh_mhz <= 0) 60 else @as(f32, @floatFromInt(self.out.refresh_mhz)) / 1000.0;
         const want = if (on_ac) cfg.wall_fps else cfg.wall_battery_fps;
         // キャラクターがいる間はバッテリーでも 30 を下回らない(12 では動きがカクカクして、震えて見える)
-        return @min(if (self.charVisible()) @max(want, 30) else want, refresh);
+        return @min(if (self.charVisible() or self.opsVisible()) @max(want, 30) else want, refresh);
     }
 
     fn updateTimer(self: *Wallpaper) void {
@@ -507,6 +514,11 @@ pub const Wallpaper = struct {
         if ((self.mode == .image or self.mode == .video) and !transitioning) scale = 1.0;
         // 動画: 新しいコマを描いてから、そのテクスチャを「画像」としてシーンに渡す
         if (to_screen and (self.player != null or self.prev_player != null)) app.gpu.makeCurrent(s.egl_surf);
+        const ops_on = to_screen and self.opsVisible();
+        if (ops_on) {
+            app.gpu.makeCurrent(s.egl_surf);
+            ops.renderVideo(app, self.out);
+        }
         if (self.player) |p| {
             p.render();
             if (p.tex != 0) {
@@ -527,7 +539,7 @@ pub const Wallpaper = struct {
         const ph: c_int = @intFromFloat(@as(f32, @floatFromInt(s.height * @as(u32, @intCast(s.scale)))) * scale);
         const char_on = to_screen and self.charVisible();
         // キャラクターだけが動いている(壁紙は止まっている)ときは、前に描いた壁紙とブラーをそのまま使う
-        const wall_still = char_on and !self.wallAnimated() and !transitioning and self.player == null and self.prev_player == null and
+        const wall_still = (char_on or ops_on) and !self.wallAnimated() and !transitioning and self.player == null and self.prev_player == null and
             self.first_frames >= 2 and pw == self.last_pw and ph == self.last_ph;
         self.last_pw = pw;
         self.last_ph = ph;
@@ -579,6 +591,10 @@ pub const Wallpaper = struct {
             const ptr = if (app.wm) |w| w.pointerOn(self.out) else null;
             _ = character.draw(app, self.out, fw, fh, ptr, cv);
         } else if (to_screen) character.release(self.out);
+        // オペレーションスペース: 壁紙を暗くして、その上に作戦室を描く
+        if (ops_on) {
+            if (cv) |canvas| ops.draw(app, self.out, canvas, @floatFromInt(s.width), @floatFromInt(s.height));
+        } else if (to_screen) ops.leave(app, self.out);
         if (to_screen and (char_on or !character.dancing())) @import("pv.zig").draw(app, fw, fh); // PV の歌詞・飾り(踊っていなければ片付け)
 
         if (!transitioning and (self.prev_img.tex != 0 or self.prev_player != null)) self.dropPrev();
