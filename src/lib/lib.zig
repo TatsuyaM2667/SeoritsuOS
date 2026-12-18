@@ -20,6 +20,7 @@ pub const aup = @import("aup.zig");
 pub const vmdset = @import("vmdset.zig");
 pub const claudehooks = @import("claudehooks.zig");
 pub const intel = @import("intel.zig");
+pub const track = @import("track.zig");
 
 test {
     _ = lrc;
@@ -42,4 +43,5 @@ test {
     _ = vmdset;
     _ = claudehooks;
     _ = intel;
+    _ = track;
 }

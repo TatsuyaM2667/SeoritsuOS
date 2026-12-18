@@ -18,6 +18,7 @@
 | `ame-config check [ファイル]` / `path` | 設定ファイルの文法と値を確かめる・場所を出す | → 「ファイル:行: 内容」。終了コード 0 / 1 警告 / 2 読めない |
 | `ame-weather [--json] [場所]` | 今の天気(wttr.in) | → 「12°C 晴れ(場所)」/ JSON。終了コード 0 / 1 分からない / 2 つながらない |
 | `ame-intel [--once]` | オペレーションスペースの情報(RSS・CNN・YouTube のライブと動画・NVD・KEV・会社の勧告・Yahoo Finance・DeepStateMap・DShield・Feodo・Bluesky)を集め、英語は日本語に | → 1 行 1 つの JSON(item / live / quote / front / attacks)を流し続ける。初めて見たものだけ。親が閉じると終わる |
+| `ame-track air\|sea` | 航空機(OpenSky の世界の全機を 15 分ごと + 見ている辺りを adsb.lol で 10 秒ごと)・船(Digitraffic の AIS、バルト海)の位置を集める。見る場所は `$XDG_RUNTIME_DIR/ame-track.view` | → 1 行 1 つの JSON(air / near / sea)。親が閉じると終わる |
 | `ame-airpods head` / `battery` / `find` | AirPods の頭の動き・電池・接続中のもの(AAP、Linux) | → 1 行 1 つの JSON(head は止めるまで流し続ける) |
 | `ame-handtrack [-d カメラ]` | カメラに映った手の形と位置・関節 21 点(ame-hand で推論) | → 1 行 1 つの JSON(status / frame。止めるまで流し続ける) |
 | `ame-keyring` / `ame-keyring list` | 鍵束(org.freedesktop.secrets)。Zed などが API キー・パスワードをしまう(gnome-keyring の代わり) | D-Bus の Secret Service / 名前と属性の一覧 |
