@@ -21,6 +21,7 @@ const icons = @import("../gfx/icons.zig");
 const loop = @import("../platform/loop.zig");
 const sys = @import("../platform/sys.zig");
 const video = @import("video.zig");
+const trk = @import("opstrack.zig");
 const surface = @import("../core/surface.zig");
 const wasm = @import("../widget/wasm.zig");
 const abi = @import("../widget/widget_abi.zig");
@@ -149,7 +150,7 @@ const List = struct { off: f32 = 0, target: f32 = 0, max: f32 = 0, rect: [4]f32 
 var lists: [3]List = [_]List{.{}} ** 3;
 
 // クリックできる所(描くたびに作り直す)
-const HitKind = enum { item, live, front, home };
+const HitKind = enum { item, live, front, home, mode };
 const Hit = struct { x: f32, y: f32, w: f32, h: f32, kind: HitKind, idx: usize };
 var hits: [192]Hit = undefined;
 var n_hits: usize = 0;
@@ -561,6 +562,7 @@ pub fn show(app: *App) void {
 pub fn leave(app: *App, out: *Output) void {
     if (player_out == out) stopPlayer(app);
     for (app.outputs.items) |o| if (visibleOn(o)) return;
+    trk.setMode(app, .news);
     for (&items) |*it| if (it.tex != 0) {
         c.glDeleteTextures(1, &it.tex);
         it.tex = 0;
@@ -797,7 +799,7 @@ const Globe = struct {
         return .{ g.cx + g.r * x, g.cy - g.r * y, z };
     }
 
-    fn projDeg(g: *const Globe, lat: f32, lon: f32) [3]f32 {
+    pub fn projDeg(g: *const Globe, lat: f32, lon: f32) [3]f32 {
         return g.proj(unit(lat, lon));
     }
 
@@ -849,8 +851,9 @@ fn drawGlobe(cv: *gfx.Canvas, g: *const Globe, u: f32, t: f32) void {
     if (!geo_ready) buildGeo();
     const zs = @sqrt(zoom);
     // 球と光の縁
-    cv.shadow(g.cx - g.r, g.cy - g.r, g.r * 2, g.r * 2, g.r, 40 * u, ORANGE.alpha(0.28));
-    cv.rect(g.cx - g.r, g.cy - g.r, g.r * 2, g.r * 2, g.r, Color.hex(0x120804).alpha(0.92));
+    const LC = trk.landColor();
+    cv.shadow(g.cx - g.r, g.cy - g.r, g.r * 2, g.r * 2, g.r, 40 * u, (if (trk.mode == .news) ORANGE else LC).alpha(0.28));
+    cv.rect(g.cx - g.r, g.cy - g.r, g.r * 2, g.r * 2, g.r, trk.seaColor().alpha(0.92));
     cv.arc(g.cx, g.cy, g.r + 6 * u, 1.6 * u, 1, ORANGE.alpha(0.55), ORANGE.alpha(0));
     // 回る目盛り(寄っていないときだけ)
     if (zoom < 1.3) for (0..72) |k| {
@@ -886,14 +889,21 @@ fn drawGlobe(cv: *gfx.Canvas, g: *const Globe, u: f32, t: f32) void {
         if (p[2] <= 0.02) continue;
         // 細かい粒子: 寄るほど粒は大きく、薄く
         const d = (0.7 + 0.7 * p[2]) * u * zs;
-        cv.rect(p[0] - d / 2, p[1] - d / 2, d, d, 0, AMBER.alpha((0.16 + 0.6 * p[2]) / zs));
+        cv.rect(p[0] - d / 2, p[1] - d / 2, d, d, 0, if (trk.mode == .news) LC.alpha((0.16 + 0.6 * p[2]) / zs) else LC.alpha((0.14 + 0.4 * p[2]) / @sqrt(zs)));
     }
     g.projAll(coast[0..n_coast[0]], &pr_coast);
-    polylines(cv, &pr_coast, coast_len[0..n_coast[1]], 1.3 * u, AMBER.alpha(0.75));
+    polylines(cv, &pr_coast, coast_len[0..n_coast[1]], 1.3 * u, LC.alpha(0.75));
     g.projAll(border[0..n_border[0]], &pr_border);
     // 国境は陸の粒(琥珀)と見分けられるよう、明るい白っぽい線を光らせて重ねる
     polylines(cv, &pr_border, border_len[0..n_border[1]], 2.6 * u, Color.hex(0xfff0d0).alpha(0.10));
-    polylines(cv, &pr_border, border_len[0..n_border[1]], 1.0 * u, Color.hex(0xfff4e0).alpha(0.8));
+    polylines(cv, &pr_border, border_len[0..n_border[1]], 1.0 * u, Color.hex(0xfff4e0).alpha(if (trk.mode == .news) 0.8 else 0.45));
+
+    // 航空・船舶の地図: ニュースの印の代わりに機体・船を描く
+    if (trk.mode != .news) {
+        _ = trk.draw(cv, g, u, zoom);
+        if (trk.waiting()) _ = cv.text(g.cx, g.cy, 14 * u, LC, "受信中…", .{ .alignment = .center, .bold = true });
+        return;
+    }
 
     drawFront(cv, g, u, t);
     drawConflicts(cv, g, u, t);
@@ -1731,24 +1741,39 @@ pub fn draw(app: *App, out: *Output, cv: *gfx.Canvas, W: f32, H: f32) void {
         cv.restore();
         cv.clip = oc;
     }
-    if (ease >= 1) drawCallouts(cv, &g, .{ cx0, top, cw, globe_bottom - top }, u, t);
+    if (ease >= 1 and trk.mode == .news) drawCallouts(cv, &g, .{ cx0, top, cw, globe_bottom - top }, u, t);
+    trk.setView(view_lat, @mod(view_lon + 180, 360) - 180, zoom);
     cv.save();
     cv.opacity(ease);
     // 操作の札(全体・戦線)と、今の向き
     {
-        var bx = gcx - 110 * u;
+        // 全体・戦線はニュースの地図へ、航空・船舶はその地図へ(もう一度押すとニュースへ)
+        var bx = gcx - 230 * u;
         const by = top + 4 * u;
-        for ([_]struct { []const u8, HitKind }{ .{ "全体", .home }, .{ "戦線", .front } }) |b| {
+        for ([_]struct { []const u8, HitKind, usize }{ .{ "全体", .home, 0 }, .{ "戦線", .front, 0 }, .{ "航空", .mode, 1 }, .{ "船舶", .mode, 2 } }) |b| {
             if (b[1] == .front and fr_npts == 0) continue;
-            cv.rect(bx, by, 100 * u, 24 * u, 0, ORANGE.alpha(0.18));
-            cv.rectBorder(bx, by, 100 * u, 24 * u, 0, .{ .a = 0 }, ORANGE.alpha(0.7), 1 * u);
-            _ = cv.text(bx + 50 * u, by + 17 * u, 12 * u, AMBER, b[0], .{ .bold = true, .alignment = .center });
-            addHit(bx, by, 100 * u, 24 * u, b[1], 0);
-            bx += 120 * u;
+            const on = b[1] == .mode and @intFromEnum(trk.mode) == b[2];
+            const bc = if (b[1] == .mode) trk.landColorOf(@enumFromInt(b[2])) else ORANGE;
+            cv.rect(bx, by, 100 * u, 24 * u, 0, bc.alpha(if (on) 0.55 else 0.18));
+            cv.rectBorder(bx, by, 100 * u, 24 * u, 0, .{ .a = 0 }, bc.alpha(0.7), 1 * u);
+            _ = cv.text(bx + 50 * u, by + 17 * u, 12 * u, if (on) INK else if (b[1] == .mode) bc.lighten(0.3) else AMBER, b[0], .{ .bold = true, .alignment = .center });
+            addHit(bx, by, 100 * u, 24 * u, b[1], b[2]);
+            bx += 115 * u;
         }
         var lb: [96]u8 = undefined;
         _ = cv.text(cx1, globe_bottom - 4 * u, 11 * u, DIM, std.fmt.bufPrint(&lb, "LAT {d:.0}° LON {d:.0}° ×{d:.1}  TRACK {d}  ドラッグで回す · ホイールで寄る", .{ view_lat, @mod(view_lon + 180, 360) - 180, zoom, count() }) catch "", .{ .alignment = .right });
-        if (at_n > 0) _ = cv.text(cx0, globe_bottom - 4 * u, 10 * u, DIM, "攻撃の弧: DShield の攻撃元 → 観測網(行き先は表示用)", .{});
+        if (trk.mode != .news) {
+            var tb: [200]u8 = undefined;
+            _ = cv.text(cx0, globe_bottom - 4 * u, 10 * u, trk.landColor().lighten(0.3), trk.caption(&tb), .{});
+            // 船の色の凡例
+            if (trk.mode == .sea) {
+                var gx = cx0;
+                for (trk.ship_label, 0..) |l, i| {
+                    cv.rect(gx, globe_bottom - 30 * u, 8 * u, 8 * u, 4 * u, trk.shipColor(i));
+                    gx += 12 * u + cv.text(gx + 12 * u, globe_bottom - 22 * u, 10 * u, INK.alpha(0.8), l, .{}) + 10 * u;
+                }
+            }
+        } else if (at_n > 0) _ = cv.text(cx0, globe_bottom - 4 * u, 10 * u, DIM, "攻撃の弧: DShield の攻撃元 → 観測網(行き先は表示用)", .{});
     }
 
     // MAGI の 3 つの判定
@@ -1829,6 +1854,8 @@ fn updateView(t: f32, dt: f32, alert: ?usize) void {
             view_lat += (f[0] - view_lat) * @min(dt * 3, 1);
             zoom_target = f[2];
             if (@abs(d) < 0.05 and @abs(f[0] - view_lat) < 0.05) focus_to = null;
+        } else if (trk.mode != .news) {
+            // 航空・船舶の地図では、見ている所をそのままにする(速報へ回らない・寄りを戻さない)
         } else if (alert != null and items[alert.?].geo and idle > 10) {
             const it = &items[alert.?];
             const d = @mod(it.lon - view_lon + 540, 360) - 180;
@@ -1939,10 +1966,19 @@ fn activate(app: *App, h: Hit) void {
     const t = app.timeSec();
     switch (h.kind) {
         .home => {
+            trk.setMode(app, .news);
             focus_to = .{ 24, view_lon, 1 };
             user_t = t;
         },
+        .mode => {
+            const m: trk.Mode = @enumFromInt(h.idx);
+            trk.setMode(app, if (trk.mode == m) .news else m);
+            // 船舶はバルト海へ向ける(データのある所)
+            if (trk.mode == .sea) focus_to = .{ 59, 21, 5 };
+            user_t = t;
+        },
         .front => {
+            trk.setMode(app, .news);
             focus_to = .{ fr_center[0], fr_center[1], 6 };
             user_t = t;
         },

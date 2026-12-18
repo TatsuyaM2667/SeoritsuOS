@@ -7,7 +7,7 @@
 //
 // 見ている場所は ame-shell が $XDG_RUNTIME_DIR/ame-track.view に「緯度 経度 倍率」で書く。
 // 書く行(p は 1 機・1 隻ごとに 緯度,経度,向き(度),速さ(m/s) の 4 つ):
-//   {"k":"air","src":"OpenSky","t":受け取った時刻,"p":[…]}
+//   {"k":"air","src":"OpenSky","t":受け取った時刻,"p":[…],"nm":[便名,…]}
 //   {"k":"near","src":"adsb.lol","t":…,"p":[…],"nm":[便名,…]}
 //   {"k":"sea","src":"Digitraffic","t":…,"p":[…],"ty":[分類,…],"nm":[船名,…]}   分類は track.shipClass
 // 親が終わる(pipe が閉じる)と、待っている間でもすぐ終わる。
@@ -109,8 +109,8 @@ fn emit(a: std.mem.Allocator, k: []const u8, src: []const u8, t: i64, cs: []cons
         }
         try w.writeByte(']');
     }
-    // 名前は近くの機体と船だけ(世界の全機は数が多いので省く)
-    if (ships or std.mem.eql(u8, k, "near")) {
+    // 便名・船名(世界の全機でも 6000 機で 60KB ほど)
+    {
         try w.writeAll(",\"nm\":[");
         for (cs, 0..) |c, i| {
             if (i > 0) try w.writeByte(',');
