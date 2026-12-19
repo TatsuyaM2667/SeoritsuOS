@@ -646,10 +646,15 @@ fn perspective(fovy: f32, aspect: f32, near: f32, far: f32) Mat {
     // y を反転: FBO の絵は下から上へ並ぶので、cv.image で貼ったときに上下が合うように
     return .{ f / aspect, 0, 0, 0, 0, -f, 0, 0, 0, 0, (far + near) / (near - far), -1, 0, 0, 2 * far * near / (near - far), 0 };
 }
-fn lookAt(eye: [3]f32, at: [3]f32) Mat {
+/// roll: 視線のまわりの傾き(正で右側が上がる = 左へ傾く)
+fn lookAt(eye: [3]f32, at: [3]f32, roll: f32) Mat {
     const f = norm(.{ at[0] - eye[0], at[1] - eye[1], at[2] - eye[2] });
-    const s = norm(cross(f, .{ 0, 1, 0 }));
-    const u = cross(s, f);
+    const rt0 = norm(cross(f, .{ 0, 1, 0 }));
+    const up0 = cross(rt0, f);
+    const cr = @cos(roll);
+    const sr = @sin(roll);
+    const s = [3]f32{ rt0[0] * cr + up0[0] * sr, rt0[1] * cr + up0[1] * sr, rt0[2] * cr + up0[2] * sr };
+    const u = [3]f32{ up0[0] * cr - rt0[0] * sr, up0[1] * cr - rt0[1] * sr, up0[2] * cr - rt0[2] * sr };
     return .{ s[0], u[0], -f[0], 0, s[1], u[1], -f[1], 0, s[2], u[2], -f[2], 0, -dot(s, eye), -dot(u, eye), dot(f, eye), 1 };
 }
 fn dot(a: [3]f32, b: [3]f32) f32 {
@@ -933,11 +938,24 @@ pub fn draw(app: *App, cv: *gfx.Canvas, area: [4]f32, u: f32, t: f32, hit: HitFn
     _ = cv.text(area[0] + list_w / 2, area[1] + 18 * u, 12 * u, INK, "◀ 作戦空間へ戻る", .{ .bold = true, .alignment = .center });
     hit(area[0], area[1], list_w, 26 * u, 0);
 
-    // カメラ: しばらく触らなければゆっくり回る
-    if (drag == 0 and t - user_t > 15) cam_yaw += dt * 0.04;
+    // カメラ: しばらく触らなければ鳥の目で街を巡る。触ればその視点から手で動かせる
+    const idle = drag == 0 and t - user_t > 15;
+    if (!idle) stopFly();
     cam_dist += (dist_target - cam_dist) * @min(dt * 6, 1);
-    const eye = [3]f32{ cam_t[0] + @sin(cam_yaw) * @cos(cam_pitch) * cam_dist, @sin(cam_pitch) * cam_dist, cam_t[1] + @cos(cam_yaw) * @cos(cam_pitch) * cam_dist };
-    const vp = mul(perspective(0.9, view[2] / @max(view[3], 1), 5, 30000), lookAt(eye, .{ cam_t[0], 0, cam_t[1] }));
+    var eye = [3]f32{ cam_t[0] + @sin(cam_yaw) * @cos(cam_pitch) * cam_dist, @sin(cam_pitch) * cam_dist, cam_t[1] + @cos(cam_yaw) * @cos(cam_pitch) * cam_dist };
+    var at = [3]f32{ cam_t[0], 0, cam_t[1] };
+    var roll: f32 = 0;
+    if (idle) {
+        stepFly(dt, t, eye, at);
+        eye = fly.eye;
+        at = fly.look;
+        roll = fly.roll;
+        // 読み込み・駅の名前・雨は、鳥のいる所の周りで
+        cam_t = .{ eye[0], eye[2] };
+        cam_dist = 600;
+    }
+    // 地面すれすれまで寄れるように、近くを切る面は目の高さに合わせる
+    const vp = mul(perspective(0.9, view[2] / @max(view[3], 1), std.math.clamp(eye[1] * 0.2, 1, 5), 30000), lookAt(eye, at, roll));
     // 見ている所が動いたら ame-city に知らせる(周りのメッシュ・道を読みに行く)
     if (std.math.hypot(cam_t[0] - view_written[0], cam_t[1] - view_written[1]) > 500) {
         view_written = cam_t;
@@ -969,6 +987,174 @@ pub fn draw(app: *App, cv: *gfx.Canvas, area: [4]f32, u: f32, t: f32, hit: HitFn
         }
     }
     hud(cv, view, u, night);
+    if (fly.on) _ = cv.text(view[0] + view[2] / 2, view[1] + 22 * u, 11 * u, CYAN.alpha(0.8), "鳥の目で巡回中 · 触ると止まる", .{ .bold = true, .alignment = .center });
+}
+
+// ---------------------------------------------------------------------------
+// 鳥の目: しばらく触らないと、ビルの間の道の上を低く飛び、交差点で曲がりながら駅から駅へ巡る。
+// 行き先が変わるたびに一度舞い上がって街を見渡し、また谷間へ降りる
+// ---------------------------------------------------------------------------
+
+const Fly = struct {
+    on: bool = false,
+    li: u32 = 0,
+    s: f32 = 0,
+    dir: f32 = 1,
+    goal: [2]f32 = .{ 0, 0 },
+    goal_t: f32 = -100,
+    eye: [3]f32 = .{ 0, 0, 0 },
+    look: [3]f32 = .{ 0, 0, 0 },
+    head: f32 = 0,
+    roll: f32 = 0,
+    /// 道に乗っている(false = 道がまだ届いていない・取れない: ビルの少し上を行き先へまっすぐ飛ぶ)
+    road: bool = false,
+    p: [2]f32 = .{ 0, 0 },
+};
+var fly: Fly = .{};
+const FLY_SPEED: f32 = 26; // m/s(時速 95 km ほど)
+const MIN_DIST: f32 = 30;
+
+/// 飛ぶ道: 幅のある道(種類 0〜2)。細い道はビルが近すぎる
+fn isRoad(L: Line) bool {
+    return L.kind <= 2 and L.n >= 2 and L.len > 1;
+}
+
+fn norm2(v: [2]f32) [2]f32 {
+    const l = std.math.hypot(v[0], v[1]);
+    return if (l > 0) .{ v[0] / l, v[1] / l } else .{ 0, 0 };
+}
+
+const OnRoad = struct { li: u32, s: f32 };
+
+fn nearestRoad(p: [2]f32) ?OnRoad {
+    var best: ?OnRoad = null;
+    var bd: f32 = 1e12;
+    for (net_lines.items, 0..) |L, k| if (isRoad(L)) {
+        for (0..L.n) |j| {
+            const q = net_pts.items[L.start + j];
+            const d = (q[0] - p[0]) * (q[0] - p[0]) + (q[1] - p[1]) * (q[1] - p[1]);
+            if (d < bd) {
+                bd = d;
+                best = .{ .li = @intCast(k), .s = net_cum.items[L.start + j] };
+            }
+        }
+    };
+    return best;
+}
+
+/// 次の行き先: 今いる所から離れた駅(駅が無ければ遠くの適当な方向)
+fn newGoal(t: f32) void {
+    fly.goal_t = t;
+    if (n_stations > 0) {
+        for (0..6) |_| {
+            fly.goal = stations[rng.random().uintLessThan(usize, n_stations)].p;
+            if (std.math.hypot(fly.goal[0] - fly.eye[0], fly.goal[1] - fly.eye[2]) > 600) break;
+        }
+    } else {
+        const a = rng.random().float(f32) * std.math.tau;
+        fly.goal = .{ fly.eye[0] + @cos(a) * 1500, fly.eye[2] + @sin(a) * 1500 };
+    }
+}
+
+/// 線の端(交差点)に着いた: そこから出る道のうち、行き先へ向かうものへ乗り換える。来た道へは戻らない。無ければ折り返す
+fn turnAtEnd() void {
+    const L = net_lines.items[fly.li];
+    const e = along(fly.li, if (fly.dir > 0) L.len else 0);
+    const prev = along(fly.li, if (fly.dir > 0) @max(L.len - 10, 0) else @min(10, L.len));
+    const in = norm2(.{ e[0] - prev[0], e[1] - prev[1] });
+    const g = norm2(.{ fly.goal[0] - e[0], fly.goal[1] - e[1] });
+    var best: f32 = -1e9;
+    var pick: ?struct { li: u32, s: f32, dir: f32 } = null;
+    for (net_lines.items, 0..) |M, k| if (k != fly.li and isRoad(M)) {
+        for (0..M.n) |j| {
+            const q = net_pts.items[M.start + j];
+            if (@abs(q[0] - e[0]) > 14 or @abs(q[1] - e[1]) > 14) continue;
+            for ([2]f32{ 1, -1 }) |d| {
+                if ((d > 0 and j + 1 >= M.n) or (d < 0 and j == 0)) continue;
+                const nq = net_pts.items[if (d > 0) M.start + j + 1 else M.start + j - 1];
+                const v = norm2(.{ nq[0] - q[0], nq[1] - q[1] });
+                const straight = v[0] * in[0] + v[1] * in[1];
+                if (straight < -0.7) continue;
+                // 行き先の方へ・なるべくまっすぐ・太い道を好み、少しだけ気まぐれに
+                const score = (v[0] * g[0] + v[1] * g[1]) + straight * 0.3 + (2 - @as(f32, @floatFromInt(M.kind))) * 0.1 + rng.random().float(f32) * 0.6;
+                if (score > best) {
+                    best = score;
+                    pick = .{ .li = @intCast(k), .s = net_cum.items[M.start + j], .dir = d };
+                }
+            }
+        }
+    };
+    if (pick) |p| {
+        fly.li = p.li;
+        fly.s = p.s;
+        fly.dir = p.dir;
+    } else {
+        fly.dir = -fly.dir;
+        fly.s = std.math.clamp(fly.s, 0, L.len);
+    }
+}
+
+/// 1 コマ進める。eye0 / look0 は今のカメラ(そこから滑らかに降りていく)
+fn stepFly(dt: f32, t: f32, eye0: [3]f32, look0: [3]f32) void {
+    if (!fly.on) {
+        fly = .{ .on = true, .eye = eye0, .look = look0, .p = .{ look0[0], look0[2] }, .head = std.math.atan2(look0[0] - eye0[0], look0[2] - eye0[2]) };
+        newGoal(t);
+        fly.goal_t = t - 10; // 最初は舞い上がらずに降りる
+    }
+    // 道に乗る(初めて・道が届いた・道の表が読み直されて乗っていた線が無くなった)。道が無い間は net_lines が空なので探すのは安い
+    if (!fly.road or fly.li >= net_lines.items.len) {
+        if (nearestRoad(fly.p)) |r| {
+            fly.road = true;
+            fly.li = r.li;
+            fly.s = r.s;
+            const a = along(r.li, r.s);
+            const b = along(r.li, r.s + 5);
+            fly.dir = if ((b[0] - a[0]) * (fly.goal[0] - a[0]) + (b[1] - a[1]) * (fly.goal[1] - a[1]) >= 0) 1 else -1;
+        } else fly.road = false;
+    }
+    var ahead: [2]f32 = undefined;
+    if (fly.road) {
+        fly.s += fly.dir * FLY_SPEED * dt;
+        if (fly.s < 0 or fly.s > net_lines.items[fly.li].len) turnAtEnd();
+        fly.p = along(fly.li, fly.s);
+        ahead = along(fly.li, std.math.clamp(fly.s + fly.dir * 60, 0, net_lines.items[fly.li].len));
+    } else {
+        const v = norm2(.{ fly.goal[0] - fly.p[0], fly.goal[1] - fly.p[1] });
+        fly.p = .{ fly.p[0] + v[0] * FLY_SPEED * dt, fly.p[1] + v[1] * FLY_SPEED * dt };
+        ahead = .{ fly.p[0] + v[0] * 60, fly.p[1] + v[1] * 60 };
+    }
+    const p = fly.p;
+    if (std.math.hypot(p[0] - fly.goal[0], p[1] - fly.goal[1]) < 150 or t - fly.goal_t > 80) newGoal(t);
+    // 高さ: ふだんはビルの谷間(20〜34 m。道が無ければビルの少し上の 70 m)。行き先が変わると 7 秒かけて舞い上がり、また降りる
+    const since = t - fly.goal_t;
+    const soar: f32 = if (since >= 0 and since < 7) @sin(since / 7 * std.math.pi) else 0;
+    const alt = (if (fly.road) @as(f32, 27) else 70) + 7 * @sin(t * 0.37) + 170 * soar;
+    const ke = @min(dt * 2.2, 1);
+    fly.eye = .{ fly.eye[0] + (p[0] - fly.eye[0]) * ke, fly.eye[1] + (alt - fly.eye[1]) * ke, fly.eye[2] + (p[1] - fly.eye[2]) * ke };
+    const kl = @min(dt * 3, 1);
+    const ly = alt * 0.75 - 4 - 60 * soar;
+    fly.look = .{ fly.look[0] + (ahead[0] - fly.look[0]) * kl, fly.look[1] + (ly - fly.look[1]) * kl, fly.look[2] + (ahead[1] - fly.look[2]) * kl };
+    // 曲がる向きへ傾く(鳥や飛行機のように)
+    const h = std.math.atan2(fly.look[0] - fly.eye[0], fly.look[2] - fly.eye[2]);
+    var dh = h - fly.head;
+    while (dh > std.math.pi) dh -= std.math.tau;
+    while (dh < -std.math.pi) dh += std.math.tau;
+    fly.head = h;
+    const want = std.math.clamp(dh / @max(dt, 0.001) * 0.35, -0.45, 0.45);
+    fly.roll += (want - fly.roll) * @min(dt * 3, 1);
+}
+
+/// 鳥の目をやめる: 今の視点のまま、ふつうのカメラ(見下ろして回す)に引き継ぐ
+fn stopFly() void {
+    if (!fly.on) return;
+    fly.on = false;
+    const d = [3]f32{ fly.eye[0] - fly.look[0], fly.eye[1], fly.eye[2] - fly.look[2] };
+    const dist = @sqrt(dot(d, d));
+    cam_t = .{ fly.look[0], fly.look[2] };
+    cam_dist = std.math.clamp(dist, MIN_DIST, 9000);
+    dist_target = cam_dist;
+    cam_pitch = std.math.clamp(std.math.asin(std.math.clamp(d[1] / @max(dist, 0.01), -1, 1)), 0.12, 1.45);
+    cam_yaw = std.math.atan2(d[0], d[2]);
 }
 
 fn planePos(p: *const Plane) [3]f32 {
@@ -1236,6 +1422,8 @@ fn selectCity(app: *App, i: usize) void {
     cam_t = .{ 0, 0 };
     view_written = .{ 0, 0 };
     dist_target = 1800;
+    fly.on = false;
+    user_t = last_t; // 新しい街は、まず上から見せてから飛び始める
     start(app);
 }
 
@@ -1279,7 +1467,7 @@ pub fn pointer(ev: surface.PointerEvent, t: f32) bool {
                 return true;
             }
             if (in_view) {
-                dist_target = std.math.clamp(dist_target * @exp(ev.scroll * 0.01), 150, 9000);
+                dist_target = std.math.clamp(dist_target * @exp(ev.scroll * 0.01), MIN_DIST, 9000);
                 user_t = t;
                 return true;
             }
