@@ -562,6 +562,8 @@ pub const Notifs = struct {
         if (n.has_default_action) self.emitAction(n.id, "default");
         // オペレーションスペースの速報: そのワークスペースへ
         if (std.mem.eql(u8, n.appName(), @import("ops.zig").APP_NAME)) return @import("ops.zig").show(self.app);
+        // 災害の通知: 作戦空間の災害の地図へ
+        if (std.mem.eql(u8, n.appName(), @import("opshazard.zig").APP_NAME)) return @import("opshazard.zig").openFromNotif(self.app);
         _ = self.app.focusApp(&.{ n.entryName(), n.appName() });
     }
 

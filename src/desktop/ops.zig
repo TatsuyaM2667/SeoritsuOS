@@ -23,6 +23,8 @@ const sys = @import("../platform/sys.zig");
 const video = @import("video.zig");
 const trk = @import("opstrack.zig");
 const el = @import("opselect.zig");
+const city = @import("opscity.zig");
+const hz = @import("opshazard.zig");
 const surface = @import("../core/surface.zig");
 const wasm = @import("../widget/wasm.zig");
 const abi = @import("../widget/widget_abi.zig");
@@ -151,7 +153,7 @@ const List = struct { off: f32 = 0, target: f32 = 0, max: f32 = 0, rect: [4]f32 
 var lists: [3]List = [_]List{.{}} ** 3;
 
 // クリックできる所(描くたびに作り直す)
-const HitKind = enum { item, live, front, home, mode, elect };
+const HitKind = enum { item, live, front, home, mode, elect, city, hazard };
 const Hit = struct { x: f32, y: f32, w: f32, h: f32, kind: HitKind, idx: usize };
 var hits: [192]Hit = undefined;
 var n_hits: usize = 0;
@@ -565,6 +567,7 @@ pub fn leave(app: *App, out: *Output) void {
     for (app.outputs.items) |o| if (visibleOn(o)) return;
     trk.setMode(app, .news);
     el.setOn(app, false);
+    city.setOn(app, false);
     for (&items) |*it| if (it.tex != 0) {
         c.glDeleteTextures(1, &it.tex);
         it.tex = 0;
@@ -901,6 +904,10 @@ fn drawGlobe(cv: *gfx.Canvas, g: *const Globe, u: f32, t: f32) void {
     polylines(cv, &pr_border, border_len[0..n_border[1]], 1.0 * u, Color.hex(0xfff4e0).alpha(if (trk.mode == .news) 0.8 else 0.45));
 
     // 航空・船舶の地図: ニュースの印の代わりに機体・船を描く
+    if (hz.on) {
+        hz.drawGlobe(cv, g, u, zoom, t);
+        hz.drawHere(cv, g, u, t);
+    }
     if (trk.mode != .news) {
         _ = trk.draw(cv, g, u, zoom);
         if (trk.waiting()) _ = cv.text(g.cx, g.cy, 14 * u, LC, "受信中…", .{ .alignment = .center, .bold = true });
@@ -1616,6 +1623,17 @@ pub fn draw(app: *App, out: *Output, cv: *gfx.Canvas, W: f32, H: f32) void {
     const bottom = H - pad - tick_h - 12 * u;
     const side_w = @max((W - lx) * 0.25, 300 * u);
 
+    // 都市(PLATEAU の 3D 地図): 見出しと株価の帯の間を全部使う別のページ
+    if (city.on) {
+        cv.save();
+        cv.opacity(ease);
+        city.draw(app, cv, .{ lx, top, W - pad - lx, bottom - top }, u, t, cityHit);
+        drawTicker(app, cv, lx, H - pad - tick_h, W - pad - lx, tick_h, dt);
+        cv.restore();
+        _ = boot(cv, W, H, u, bt);
+        return;
+    }
+
     if (fd < 0 and !hasAny()) _ = cv.text(W / 2, top + 30 * u, 14 * u, DIM, "ame-intel を起動できません(ame-shell と一緒に入れてください)", .{ .alignment = .center });
 
     // ---- 左: 脆弱性・サイバー ----
@@ -1731,6 +1749,12 @@ pub fn draw(app: *App, out: *Output, cv: *gfx.Canvas, W: f32, H: f32) void {
     const base_r = @min(cw * 0.36, (globe_bottom - top) * 0.44);
     const gcx = (cx0 + cx1) / 2;
     const gcy = top + (globe_bottom - top) / 2 + 10 * u;
+    // 災害: 緊急のものが届いた・一覧を押した所へ向ける
+    if (hz.focus) |f| {
+        focus_to = .{ f[0], f[1], f[2] };
+        user_t = t;
+        hz.focus = null;
+    }
     updateView(t, dt, alert);
     const g = Globe.init(gcx, gcy, base_r * zoom * (0.4 + 0.6 * ease), view_lon, view_lat);
     g_last = .{ .cx = gcx, .cy = gcy, .r = g.r, .area = .{ cx0, top, cw, globe_bottom - top } };
@@ -1749,24 +1773,31 @@ pub fn draw(app: *App, out: *Output, cv: *gfx.Canvas, W: f32, H: f32) void {
         cv.restore();
         cv.clip = oc;
     }
-    if (ease >= 1 and trk.mode == .news and !el.on) drawCallouts(cv, &g, .{ cx0, top, cw, globe_bottom - top }, u, t);
+    if (ease >= 1 and trk.mode == .news and !el.on and !hz.on) drawCallouts(cv, &g, .{ cx0, top, cw, globe_bottom - top }, u, t);
+    if (hz.on and !el.on) {
+        cv.save();
+        cv.opacity(ease);
+        hz.drawPanel(cv, .{ cx0, top, cw, globe_bottom - top }, u, t, hazHit);
+        cv.restore();
+    }
     trk.setView(view_lat, @mod(view_lon + 180, 360) - 180, zoom);
     cv.save();
     cv.opacity(ease);
     // 操作の札(全体・戦線)と、今の向き
     {
         // 全体・戦線はニュースの地図へ、航空・船舶はその地図へ(もう一度押すとニュースへ)
-        var bx = gcx - 230 * u;
+        const bw = 84 * u;
+        var bx = gcx - 3.5 * 94 * u;
         const by = top + 4 * u;
-        for ([_]struct { []const u8, HitKind, usize }{ .{ "全体", .home, 0 }, .{ "戦線", .front, 0 }, .{ "航空", .mode, 1 }, .{ "船舶", .mode, 2 }, .{ "選挙", .elect, 99 } }) |b| {
+        for ([_]struct { []const u8, HitKind, usize }{ .{ "全体", .home, 0 }, .{ "戦線", .front, 0 }, .{ "航空", .mode, 1 }, .{ "船舶", .mode, 2 }, .{ "災害", .hazard, 99 }, .{ "選挙", .elect, 99 }, .{ "都市", .city, 99 } }) |b| {
             if (b[1] == .front and fr_npts == 0) continue;
-            const on = (b[1] == .mode and @intFromEnum(trk.mode) == b[2] and !el.on) or (b[1] == .elect and el.on);
-            const bc = if (b[1] == .mode) trk.landColorOf(@enumFromInt(b[2])) else if (b[1] == .elect) Color.hex(0xd8343f) else ORANGE;
-            cv.rect(bx, by, 100 * u, 24 * u, 0, bc.alpha(if (on) 0.55 else 0.18));
-            cv.rectBorder(bx, by, 100 * u, 24 * u, 0, .{ .a = 0 }, bc.alpha(0.7), 1 * u);
-            _ = cv.text(bx + 50 * u, by + 17 * u, 12 * u, if (on) INK else if (b[1] == .mode or b[1] == .elect) bc.lighten(0.3) else AMBER, b[0], .{ .bold = true, .alignment = .center });
-            addHit(bx, by, 100 * u, 24 * u, b[1], b[2]);
-            bx += 115 * u;
+            const on = (b[1] == .mode and @intFromEnum(trk.mode) == b[2] and !el.on) or (b[1] == .elect and el.on) or (b[1] == .hazard and hz.on);
+            const bc = if (b[1] == .mode) trk.landColorOf(@enumFromInt(b[2])) else if (b[1] == .elect) Color.hex(0xd8343f) else if (b[1] == .city) Color.hex(0x22e0ff) else if (b[1] == .hazard) Color.hex(0xff6a3d) else ORANGE;
+            cv.rect(bx, by, bw, 24 * u, 0, bc.alpha(if (on) 0.55 else 0.18));
+            cv.rectBorder(bx, by, bw, 24 * u, 0, .{ .a = 0 }, bc.alpha(0.7), 1 * u);
+            _ = cv.text(bx + bw / 2, by + 17 * u, 12 * u, if (on) INK else if (b[1] == .mode or b[1] == .elect or b[1] == .city or b[1] == .hazard) bc.lighten(0.3) else AMBER, b[0], .{ .bold = true, .alignment = .center });
+            addHit(bx, by, bw, 24 * u, b[1], b[2]);
+            bx += 94 * u;
         }
         var lb: [96]u8 = undefined;
         if (!el.on) _ = cv.text(cx1, globe_bottom - 4 * u, 11 * u, DIM, std.fmt.bufPrint(&lb, "LAT {d:.0}° LON {d:.0}° ×{d:.1}  TRACK {d}  ドラッグで回す · ホイールで寄る", .{ view_lat, @mod(view_lon + 180, 360) - 180, zoom, count() }) catch "", .{ .alignment = .right });
@@ -1781,7 +1812,7 @@ pub fn draw(app: *App, out: *Output, cv: *gfx.Canvas, W: f32, H: f32) void {
                     gx += 12 * u + cv.text(gx + 12 * u, globe_bottom - 22 * u, 10 * u, INK.alpha(0.8), l, .{}) + 10 * u;
                 }
             }
-        } else if (at_n > 0) _ = cv.text(cx0, globe_bottom - 4 * u, 10 * u, DIM, "攻撃の弧: DShield の攻撃元 → 観測網(行き先は表示用)", .{});
+        } else if (at_n > 0 and !hz.on) _ = cv.text(cx0, globe_bottom - 4 * u, 10 * u, DIM, "攻撃の弧: DShield の攻撃元 → 観測網(行き先は表示用)", .{});
     }
 
     // MAGI の 3 つの判定
@@ -1805,7 +1836,7 @@ pub fn draw(app: *App, out: *Output, cv: *gfx.Canvas, W: f32, H: f32) void {
     }
 
     // ---- 速報の帯(開票速報を見ている間は出さない。帯が札と議席の帯に重なるため)----
-    if (alert) |ai| if (ease >= 1 and !el.on) {
+    if (alert) |ai| if (ease >= 1 and !el.on and !hz.on) {
         const it = &items[ai];
         const k = std.math.clamp((t - alert_t0) * 3, 0, 1) * std.math.clamp((12 - (t - alert_t0)) * 2, 0, 1);
         const bh = 140 * u;
@@ -1902,7 +1933,8 @@ fn inRect(x: f32, y: f32, r: [4]f32) bool {
 /// 壁紙の上のポインタ: 項目を押すと記事・動画をブラウザで、地球儀はドラッグで回しホイールで寄る、一覧はホイールでスクロール
 pub fn pointer(app: *App, ev: surface.PointerEvent) void {
     const t = app.timeSec();
-    const on_globe = inRect(ev.x, ev.y, g_last.area) and std.math.hypot(ev.x - g_last.cx, ev.y - g_last.cy) < g_last.r * 1.05;
+    if (city.on and ev.kind != .press and city.pointer(ev, t)) return;
+    const on_globe = !city.on and inRect(ev.x, ev.y, g_last.area) and std.math.hypot(ev.x - g_last.cx, ev.y - g_last.cy) < g_last.r * 1.05;
     switch (ev.kind) {
         .motion, .enter => {
             if (dragging) {
@@ -1937,6 +1969,10 @@ pub fn pointer(app: *App, ev: surface.PointerEvent) void {
                 activate(app, h);
                 return;
             }
+            if (city.on) {
+                _ = city.pointer(ev, t);
+                return;
+            }
             if (on_globe) {
                 dragging = true;
                 drag_moved = false;
@@ -1957,6 +1993,7 @@ pub fn pointer(app: *App, ev: surface.PointerEvent) void {
             }
         },
         .scroll => {
+            if (hz.on and hz.scroll(ev.x, ev.y, ev.scroll)) return;
             if (on_globe) {
                 zoom_target = std.math.clamp(zoom_target * @exp(-ev.scroll * 0.02), 1, 10);
                 user_t = t;
@@ -1970,13 +2007,38 @@ pub fn pointer(app: *App, ev: surface.PointerEvent) void {
     }
 }
 
+fn hazHit(x: f32, y: f32, w: f32, h: f32, i: usize) void {
+    addHit(x, y, w, h, .hazard, i);
+}
+
+fn cityHit(x: f32, y: f32, w: f32, h: f32, i: usize) void {
+    addHit(x, y, w, h, .city, i);
+}
+
 fn electHit(x: f32, y: f32, w: f32, h: f32, i: usize) void {
     addHit(x, y, w, h, .elect, i);
 }
 
 fn activate(app: *App, h: Hit) void {
     const t = app.timeSec();
+    // 災害以外の地図の札を押したら災害の重ねを消す
+    if (h.kind == .home or h.kind == .mode or h.kind == .front or (h.kind == .elect and h.idx == 99) or (h.kind == .city and h.idx == 99)) hz.on = false;
     switch (h.kind) {
+        .hazard => {
+            if (h.idx == 99) {
+                el.setOn(app, false);
+                trk.setMode(app, .news);
+                hz.toggle();
+            } else hz.click(h.idx);
+        },
+        .city => {
+            // 99 = 都市の札(開く)、0 = 戻る、1000 + n = 都市を選ぶ
+            if (h.idx == 99 or h.idx == 0) {
+                el.setOn(app, false);
+                trk.setMode(app, .news);
+                city.setOn(app, h.idx == 99);
+            } else city.click(app, h.idx);
+        },
         .elect => {
             if (h.idx == 99) {
                 trk.setMode(app, .news);

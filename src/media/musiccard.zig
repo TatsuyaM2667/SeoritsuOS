@@ -21,6 +21,10 @@ const I_PAUSE = "\u{F03E4}";
 const I_PREV = "\u{F04AE}";
 const I_NEXT = "\u{F04AD}";
 const I_MUSIC = "\u{F075A}";
+/// 歌詞(吹き出しに文字)
+const I_LYRICS = "\u{F0370}";
+/// 手で送った歌詞が、再生に合わせた自動の表示へ戻るまで
+const LYR_MANUAL_MS = 4000;
 const I_VOL_HI = "\u{F057E}";
 const I_VOL_MID = "\u{F0580}";
 const I_VOL_LO = "\u{F057F}";
@@ -81,6 +85,13 @@ pub const Card = struct {
     lyr_scroll: f32 = 0,
     /// 今の歌詞の目印(変わったら=曲が替わったら、送った位置を戻す)
     lyr_key: usize = 0,
+    /// 同期歌詞をホイールで送った時刻(0 = 自動で今の行を追う)。LYR_MANUAL_MS たつと自動へ戻る
+    lyr_manual_ms: u64 = 0,
+    /// 自動へ戻る間は、遠くても飛ばずになめらかに戻す
+    lyr_return: bool = false,
+    /// 見えている行の上下(押した行の時刻へ飛ぶため)
+    lyr_rows: [48]struct { y0: f32, y1: f32, i: usize } = undefined,
+    lyr_nrows: usize = 0,
 
     /// カードの高さ(幅は呼ぶ側が決める。400 * k くらいがちょうどよい)
     pub fn height(k: f32) f32 {
@@ -110,14 +121,22 @@ pub const Card = struct {
             self.lyr_key = key;
             self.lyr_scroll = 0;
             self.lyr_pos = 0;
+            self.lyr_manual_ms = 0;
+            self.lyr_return = false;
         }
-        if (ly.state == .synced) {
+        const manual = self.lyr_manual_ms != 0;
+        if (manual and @import("../platform/loop.zig").nowMs() -% self.lyr_manual_ms > LYR_MANUAL_MS) {
+            self.lyr_manual_ms = 0;
+            self.lyr_return = true;
+        }
+        if (ly.state == .synced and self.lyr_manual_ms == 0) {
             const cur = ly.current(app.media.position());
             const want: f32 = if (cur.idx) |i| @floatFromInt(i) else 0;
-            // 1 行ずつはなめらかに、シークで遠くへ飛んだらその場へ
-            if (@abs(want - self.lyr_pos) > 6) self.lyr_pos = want else self.lyr_pos += (want - self.lyr_pos) * (1 - @exp(-dt * 9));
+            // 1 行ずつはなめらかに、シークで遠くへ飛んだらその場へ(手で送った所から戻るときは飛ばずに流す)
+            if (@abs(want - self.lyr_pos) > 6 and !self.lyr_return) self.lyr_pos = want else self.lyr_pos += (want - self.lyr_pos) * (1 - @exp(-dt * if (self.lyr_return) @as(f32, 4) else 9));
+            if (@abs(want - self.lyr_pos) < 0.02) self.lyr_return = false;
         }
-        return playing or self.play_s.moving() or self.lyr_s.moving() or (self.lyr_s.x > 0.01 and ly.state == .synced);
+        return playing or self.play_s.moving() or self.lyr_s.moving() or (self.lyr_s.x > 0.01 and (ly.state == .synced or manual));
     }
 
     /// (px0, cy0) から幅 pw・高さ height(k) に描く。spectrum は液体のビジュアライザーの値(null なら静か)
@@ -291,16 +310,15 @@ pub const Card = struct {
             cv.opacity(ce);
             cv.translate(0, (1 - ce) * 24);
             const hh = self.drawExpanded(app, cv, ccx, by + S + 20 * k2, cw, k2, acc);
-            // 歌詞のボタン(下の方に。歌詞を出せない曲では出さない)
+            // 歌詞のアイコン(下の方に。歌詞を出せない曲では出さない)。出している間は白い丸の上に
             if (avail) {
-                const bw: f32 = 92 * k2;
-                const bh: f32 = 34 * k2;
-                const btx = ccx - bw / 2;
-                const bty = by + S + 20 * k2 + hh + 18 * k2;
+                const d: f32 = 40 * k2;
+                const btx = ccx - d / 2;
+                const bty = by + S + 20 * k2 + hh + 16 * k2;
                 const on = self.lyr_on;
-                cv.rect(btx, bty, bw, bh, bh / 2, if (on) white.alpha(0.92) else white.alpha(0.16));
-                _ = cv.text(ccx, bty + bh * 0.68, 15 * k2, if (on) black.alpha(0.85) else white.alpha(0.9), "歌詞", .{ .bold = true, .alignment = .center });
-                self.hits.lyr = .{ btx, bty, bw, bh };
+                cv.rect(btx, bty, d, d, d / 2, if (on) white.alpha(0.92) else white.alpha(0.14));
+                _ = cv.text(ccx, bty + d * 0.68, 21 * k2, if (on) black.alpha(0.85) else white.alpha(0.9), I_LYRICS, .{ .alignment = .center });
+                self.hits.lyr = .{ btx, bty, d, d };
             }
             cv.restore();
             if (!open) self.hits = saved;
@@ -327,7 +345,8 @@ pub const Card = struct {
         const lh = sz * 1.28;
         const gap: f32 = 22 * k;
         const cur_idx: ?usize = if (synced) ly.current(app.media.position()).idx else null;
-        const pos = std.math.clamp(if (synced) self.lyr_pos else self.lyr_scroll, 0, @as(f32, @floatFromInt(ls.len - 1)));
+        const pos = std.math.clamp(if (synced and self.lyr_manual_ms == 0) self.lyr_pos else self.lyr_scroll, 0, @as(f32, @floatFromInt(ls.len - 1)));
+        self.lyr_nrows = 0;
         const anchor = if (synced) y + h * 0.34 else y + 12 * k;
         const base: usize = @intFromFloat(@floor(pos));
         const lineH = struct {
@@ -354,7 +373,9 @@ pub const Card = struct {
             const fade = clamp01((yy - y) / (70 * k) + 0.15) * clamp01((y + h - yy) / (90 * k));
             const col = if (!synced) white.alpha(0.88) else if (cur_idx != null and cur_idx.? == i) white else white.alpha(0.3);
             _ = cv.textWrapOpts(x, yy + sz, sz, col.alpha(col.a * fade), s, w, 3, lh, .{ .bold = true });
-            yy += lineH(cv, s, sz, w, lh, gap);
+            const hgt = lineH(cv, s, sz, w, lh, gap);
+            self.addRow(yy, yy + hgt, i);
+            yy += hgt;
         }
         yy = y_base;
         i = base;
@@ -365,8 +386,15 @@ pub const Card = struct {
             const fade = clamp01((yy - y) / (70 * k) + 0.15);
             const col = if (synced) white.alpha(0.3) else white.alpha(0.88);
             _ = cv.textWrapOpts(x, yy + sz, sz, col.alpha(col.a * fade), s, w, 3, lh, .{ .bold = true });
+            self.addRow(yy, yy + lineH(cv, s, sz, w, lh, gap), i);
         }
         cv.restore();
+    }
+
+    fn addRow(self: *Card, y0: f32, y1: f32, i: usize) void {
+        if (self.lyr_nrows == self.lyr_rows.len) return;
+        self.lyr_rows[self.lyr_nrows] = .{ .y0 = y0, .y1 = y1, .i = i };
+        self.lyr_nrows += 1;
     }
 
     /// 広げた「再生中」の大きなジャケットの下の部分: 曲名・アーティスト・再生位置と時間・前/再生/次・音量。
@@ -452,7 +480,17 @@ pub const Card = struct {
                     self.lyr_on = !self.lyr_on;
                     return true;
                 } else if (inRectPad(h.lyr_panel, ev.x, ev.y, 0)) {
-                    return true; // 歌詞の欄を押しても閉じない
+                    // 同期歌詞の行を押した: その行の時刻へ飛び、自動の表示に戻す(欄を押しても閉じない)
+                    const ly = app.media.lyrics;
+                    if (ly.state == .synced and app.media.length_s > 0) for (self.lyr_rows[0..self.lyr_nrows]) |rw| {
+                        if (ev.y < rw.y0 or ev.y >= rw.y1 or rw.i >= ly.lines.items.len) continue;
+                        @import("media.zig").seekTo(app.media, ly.lines.items[rw.i].t);
+                        if (self.lyr_manual_ms != 0) self.lyr_pos = self.lyr_scroll;
+                        self.lyr_manual_ms = 0;
+                        self.lyr_return = true;
+                        break;
+                    };
+                    return true;
                 } else if (inRectPad(h.prev, ev.x, ev.y, 0)) {
                     app.media.prev();
                     return true;
@@ -487,10 +525,16 @@ pub const Card = struct {
             },
             .scroll => {
                 if (inRectPad(h.lyr_panel, ev.x, ev.y, 0)) {
-                    // 時刻の無い歌詞はホイールで送る(同期歌詞は再生に合わせて動くので何もしない)
+                    // ホイールで送る。同期歌詞は送っている間だけ手の位置にし、しばらく触らなければ今の行へ戻る
                     const n = app.media.lyrics.lines.items.len;
-                    if (app.media.lyrics.state == .plain and n > 0)
-                        self.lyr_scroll = std.math.clamp(self.lyr_scroll + ev.scroll * 0.06, 0, @as(f32, @floatFromInt(n - 1)));
+                    if (n == 0) return true;
+                    if (app.media.lyrics.state == .synced) {
+                        if (self.lyr_manual_ms == 0) self.lyr_scroll = self.lyr_pos;
+                        self.lyr_manual_ms = now;
+                    }
+                    self.lyr_scroll = std.math.clamp(self.lyr_scroll + ev.scroll * 0.06, 0, @as(f32, @floatFromInt(n - 1)));
+                    // 自動へ戻るときはここから流す
+                    if (app.media.lyrics.state == .synced) self.lyr_pos = self.lyr_scroll;
                     return true;
                 }
                 if (!inRectPad(h.card, ev.x, ev.y, 0) or ev.scroll == 0) return false;
