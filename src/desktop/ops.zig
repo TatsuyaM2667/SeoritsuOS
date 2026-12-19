@@ -22,6 +22,7 @@ const loop = @import("../platform/loop.zig");
 const sys = @import("../platform/sys.zig");
 const video = @import("video.zig");
 const trk = @import("opstrack.zig");
+const el = @import("opselect.zig");
 const surface = @import("../core/surface.zig");
 const wasm = @import("../widget/wasm.zig");
 const abi = @import("../widget/widget_abi.zig");
@@ -150,7 +151,7 @@ const List = struct { off: f32 = 0, target: f32 = 0, max: f32 = 0, rect: [4]f32 
 var lists: [3]List = [_]List{.{}} ** 3;
 
 // クリックできる所(描くたびに作り直す)
-const HitKind = enum { item, live, front, home, mode };
+const HitKind = enum { item, live, front, home, mode, elect };
 const Hit = struct { x: f32, y: f32, w: f32, h: f32, kind: HitKind, idx: usize };
 var hits: [192]Hit = undefined;
 var n_hits: usize = 0;
@@ -563,6 +564,7 @@ pub fn leave(app: *App, out: *Output) void {
     if (player_out == out) stopPlayer(app);
     for (app.outputs.items) |o| if (visibleOn(o)) return;
     trk.setMode(app, .news);
+    el.setOn(app, false);
     for (&items) |*it| if (it.tex != 0) {
         c.glDeleteTextures(1, &it.tex);
         it.tex = 0;
@@ -1732,7 +1734,13 @@ pub fn draw(app: *App, out: *Output, cv: *gfx.Canvas, W: f32, H: f32) void {
     updateView(t, dt, alert);
     const g = Globe.init(gcx, gcy, base_r * zoom * (0.4 + 0.6 * ease), view_lon, view_lat);
     g_last = .{ .cx = gcx, .cy = gcy, .r = g.r, .area = .{ cx0, top, cw, globe_bottom - top } };
-    {
+    if (el.on) {
+        // 選挙: 地球儀の代わりに開票速報の画面
+        cv.save();
+        cv.opacity(ease);
+        el.draw(cv, .{ cx0, top, cw, globe_bottom - top }, u, t, electHit);
+        cv.restore();
+    } else {
         const oc = cv.clip;
         cv.setClip(cx0, top - 10 * u, cw, globe_bottom - top + 10 * u);
         cv.save();
@@ -1741,7 +1749,7 @@ pub fn draw(app: *App, out: *Output, cv: *gfx.Canvas, W: f32, H: f32) void {
         cv.restore();
         cv.clip = oc;
     }
-    if (ease >= 1 and trk.mode == .news) drawCallouts(cv, &g, .{ cx0, top, cw, globe_bottom - top }, u, t);
+    if (ease >= 1 and trk.mode == .news and !el.on) drawCallouts(cv, &g, .{ cx0, top, cw, globe_bottom - top }, u, t);
     trk.setView(view_lat, @mod(view_lon + 180, 360) - 180, zoom);
     cv.save();
     cv.opacity(ease);
@@ -1750,19 +1758,19 @@ pub fn draw(app: *App, out: *Output, cv: *gfx.Canvas, W: f32, H: f32) void {
         // 全体・戦線はニュースの地図へ、航空・船舶はその地図へ(もう一度押すとニュースへ)
         var bx = gcx - 230 * u;
         const by = top + 4 * u;
-        for ([_]struct { []const u8, HitKind, usize }{ .{ "全体", .home, 0 }, .{ "戦線", .front, 0 }, .{ "航空", .mode, 1 }, .{ "船舶", .mode, 2 } }) |b| {
+        for ([_]struct { []const u8, HitKind, usize }{ .{ "全体", .home, 0 }, .{ "戦線", .front, 0 }, .{ "航空", .mode, 1 }, .{ "船舶", .mode, 2 }, .{ "選挙", .elect, 99 } }) |b| {
             if (b[1] == .front and fr_npts == 0) continue;
-            const on = b[1] == .mode and @intFromEnum(trk.mode) == b[2];
-            const bc = if (b[1] == .mode) trk.landColorOf(@enumFromInt(b[2])) else ORANGE;
+            const on = (b[1] == .mode and @intFromEnum(trk.mode) == b[2] and !el.on) or (b[1] == .elect and el.on);
+            const bc = if (b[1] == .mode) trk.landColorOf(@enumFromInt(b[2])) else if (b[1] == .elect) Color.hex(0xd8343f) else ORANGE;
             cv.rect(bx, by, 100 * u, 24 * u, 0, bc.alpha(if (on) 0.55 else 0.18));
             cv.rectBorder(bx, by, 100 * u, 24 * u, 0, .{ .a = 0 }, bc.alpha(0.7), 1 * u);
-            _ = cv.text(bx + 50 * u, by + 17 * u, 12 * u, if (on) INK else if (b[1] == .mode) bc.lighten(0.3) else AMBER, b[0], .{ .bold = true, .alignment = .center });
+            _ = cv.text(bx + 50 * u, by + 17 * u, 12 * u, if (on) INK else if (b[1] == .mode or b[1] == .elect) bc.lighten(0.3) else AMBER, b[0], .{ .bold = true, .alignment = .center });
             addHit(bx, by, 100 * u, 24 * u, b[1], b[2]);
             bx += 115 * u;
         }
         var lb: [96]u8 = undefined;
-        _ = cv.text(cx1, globe_bottom - 4 * u, 11 * u, DIM, std.fmt.bufPrint(&lb, "LAT {d:.0}° LON {d:.0}° ×{d:.1}  TRACK {d}  ドラッグで回す · ホイールで寄る", .{ view_lat, @mod(view_lon + 180, 360) - 180, zoom, count() }) catch "", .{ .alignment = .right });
-        if (trk.mode != .news) {
+        if (!el.on) _ = cv.text(cx1, globe_bottom - 4 * u, 11 * u, DIM, std.fmt.bufPrint(&lb, "LAT {d:.0}° LON {d:.0}° ×{d:.1}  TRACK {d}  ドラッグで回す · ホイールで寄る", .{ view_lat, @mod(view_lon + 180, 360) - 180, zoom, count() }) catch "", .{ .alignment = .right });
+        if (el.on) {} else if (trk.mode != .news) {
             var tb: [200]u8 = undefined;
             _ = cv.text(cx0, globe_bottom - 4 * u, 10 * u, trk.landColor().lighten(0.3), trk.caption(&tb), .{});
             // 船の色の凡例
@@ -1796,8 +1804,8 @@ pub fn draw(app: *App, out: *Output, cv: *gfx.Canvas, W: f32, H: f32) void {
         cv.restore();
     }
 
-    // ---- 速報の帯 ----
-    if (alert) |ai| if (ease >= 1) {
+    // ---- 速報の帯(開票速報を見ている間は出さない。帯が札と議席の帯に重なるため)----
+    if (alert) |ai| if (ease >= 1 and !el.on) {
         const it = &items[ai];
         const k = std.math.clamp((t - alert_t0) * 3, 0, 1) * std.math.clamp((12 - (t - alert_t0)) * 2, 0, 1);
         const bh = 140 * u;
@@ -1962,15 +1970,27 @@ pub fn pointer(app: *App, ev: surface.PointerEvent) void {
     }
 }
 
+fn electHit(x: f32, y: f32, w: f32, h: f32, i: usize) void {
+    addHit(x, y, w, h, .elect, i);
+}
+
 fn activate(app: *App, h: Hit) void {
     const t = app.timeSec();
     switch (h.kind) {
+        .elect => {
+            if (h.idx == 99) {
+                trk.setMode(app, .news);
+                el.setOn(app, !el.on);
+            } else el.click(h.idx);
+        },
         .home => {
+            el.setOn(app, false);
             trk.setMode(app, .news);
             focus_to = .{ 24, view_lon, 1 };
             user_t = t;
         },
         .mode => {
+            el.setOn(app, false);
             const m: trk.Mode = @enumFromInt(h.idx);
             trk.setMode(app, if (trk.mode == m) .news else m);
             // 船舶はバルト海へ向ける(データのある所)
@@ -1978,6 +1998,7 @@ fn activate(app: *App, h: Hit) void {
             user_t = t;
         },
         .front => {
+            el.setOn(app, false);
             trk.setMode(app, .news);
             focus_to = .{ fr_center[0], fr_center[1], 6 };
             user_t = t;
