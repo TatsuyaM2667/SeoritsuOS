@@ -12,6 +12,7 @@
 | Super+L | ロック |
 | Super+Shift+W | 壁紙ピッカー |
 | Super+Q / Super+F / Super+Space | 閉じる / 全画面 / 浮かせる |
+| Super+M | 最小化(縦バーの番号の下にアイコンで並び、押すと戻る。アプリの最小化ボタン・縦バーのウィンドウ名のクリックでも) |
 | Super+J・K / Super+Shift+J・K | フォーカスの移動 / 窓の入れ替え(並び順) |
 | Super+矢印 / Super+Shift+矢印 | その向きの窓へフォーカス / その向きの窓と入れ替え(Hyprland の movefocus・movewindow) |
 | Super+Ctrl+H・L / Super+Ctrl+J | フォーカス中の窓のいる分け目の比率 / 分け目の向きを逆に(左右 ⇔ 上下) |

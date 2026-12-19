@@ -120,11 +120,15 @@ pub const Window = struct {
     tree_key: ?TreeKey = null,
     /// 親を持つ窓(ダイアログ)。開いたらフォーカスする(ほかの新しい窓はフォーカスを取らない)
     has_parent: bool = false,
+    /// 最小化中(縦バーのワークスペース番号の下にアイコンで並ぶ)。min_anim はそこへ吸い込まれていく途中
+    minimized: bool = false,
+    min_anim: bool = false,
 
     fn titleStr(self: *const Window) []const u8 {
         return self.title[0..self.title_len];
     }
     fn visible(self: *const Window) bool {
+        if (self.minimized) return false;
         const o = self.out orelse return false;
         return self.tags & o.tags != 0;
     }
@@ -190,6 +194,7 @@ pub const Action = union(enum) {
     spawn: []const u8, // binds の文字列(静的または設定の領域を指す)
     ame: []const u8, // ame-ctl のコマンドを内部で実行
     close,
+    minimize,
     exit,
     fullscreen,
     float,
@@ -624,6 +629,7 @@ pub const Wm = struct {
                 w.pop.set(28); // 閉じるときは少し沈みながら縮む
                 self.kick();
             },
+            .minimize => if (fw) |w| self.minimize(w),
             .exit => c.river_window_manager_v1_exit_session(self.mgr),
             .fullscreen => if (fw) |w| {
                 w.want_fullscreen = !w.fullscreen;
@@ -816,6 +822,7 @@ pub const Wm = struct {
             .show_window => |w| {
                 // 待っている間に閉じられた窓は無視する
                 if (std.mem.indexOfScalar(*Window, self.windows.items, w) == null or w.closing) return;
+                if (w.minimized) self.unminimize(w);
                 // 見えていなければ、その窓のワークスペースへ(Discord などの特別なワークスペースならそこ、複数なら一番左)
                 if (w.out) |oo| if (oo.tags & w.tags == 0) {
                     const t = w.tags & (SCRATCH_TAG | 0x1ff);
@@ -1054,7 +1061,7 @@ pub const Wm = struct {
 
     fn keyOf(w: *const Window) ?TreeKey {
         const o = w.out orelse return null;
-        if (w.tags == 0) return null;
+        if (w.tags == 0 or w.minimized) return null;
         return .{ .out = o, .tag = w.tags & (~w.tags +% 1) };
     }
 
@@ -1331,7 +1338,12 @@ pub const Wm = struct {
                 w.leaving = false;
                 w.slide.snap(0);
             }
-            const show = on or w.leaving;
+            // 最小化: 縦バーのアイコンの所まで縮みきったら隠す(アイコンはそこで現れる)
+            if (w.min_anim and w.reveal.x < 0.04) {
+                w.min_anim = false;
+                self.minChanged();
+            }
+            const show = on or w.leaving or w.min_anim;
             if (show != w.shown) {
                 if (show) c.river_window_v1_show(w.obj) else c.river_window_v1_hide(w.obj);
                 w.shown = show;
@@ -1581,6 +1593,79 @@ pub const Wm = struct {
         return n;
     }
 
+    // ---------------------------------------------------------------------
+    // 最小化: 縦バーのワークスペース番号の下へ縮みながら吸い込まれる。アイコンを押すと、そこから広がって戻る
+    // ---------------------------------------------------------------------
+
+    pub const MinWin = struct { win: *Window, app_id: []const u8, title: []const u8, row: usize };
+
+    /// 吸い込まれる先(縦バーの、そのワークスペースの次のアイコンの所。グローバル座標)
+    fn minTarget(w: *const Window) [2]f32 {
+        const o = w.out orelse return .{ w.px.x, w.py.x };
+        const ox: f32 = @floatFromInt(o.x);
+        const oy: f32 = @floatFromInt(o.y);
+        const ao = o.ame orelse return .{ ox, oy };
+        const fr = ao.frame orelse return .{ ox, oy };
+        return .{ ox + fr.BW() / 2, oy + fr.bar.min_y[minRow(w)] };
+    }
+
+    /// 縦バーのどの行の下に並ぶか(0..8 = 番号、9 = それ以外。特別なワークスペースなど)
+    fn minRow(w: *const Window) usize {
+        const t = w.tags & 0x1ff;
+        return if (t != 0) @ctz(t) else 9;
+    }
+
+    pub fn minimize(self: *Wm, w: *Window) void {
+        if (w.minimized or w.closing or w.fullscreen or w.is_new or !w.placed) return;
+        const t = minTarget(w);
+        w.minimized = true;
+        w.min_anim = true;
+        // 中身の真ん中がアイコンの所へ行くように動かしながら、真ん中へ縮める(clip は真ん中から縮む)
+        w.reveal.response = 0.26;
+        w.reveal.set(0);
+        w.px.set(t[0] - w.cw.x / 2);
+        w.py.set(t[1] - w.ch.x / 2);
+        w.slide.snap(0);
+        w.pop.snap(0);
+        self.kick();
+    }
+
+    fn unminimize(self: *Wm, w: *Window) void {
+        const t = minTarget(w);
+        w.minimized = false;
+        w.min_anim = false;
+        // アイコンの所から広がって元の場所へ(位置は次の並べ直しの place がスプリングで戻す)
+        w.px.snap(t[0] - w.cw.x / 2);
+        w.py.snap(t[1] - w.ch.x / 2);
+        w.reveal.response = 0.32;
+        w.reveal.snap(0.05);
+        w.reveal.set(1);
+        self.minChanged();
+        self.kick();
+    }
+
+    /// 縦バーのアイコン(縮みきった窓だけ)
+    pub fn minimizedOn(self: *Wm, ao: *appmod.Output, buf: []MinWin) usize {
+        var n: usize = 0;
+        for (self.windows.items) |w| {
+            if (n >= buf.len) break;
+            const o = w.out orelse continue;
+            if (o.ame != ao or !w.minimized or w.min_anim or w.closing) continue;
+            buf[n] = .{ .win = w, .app_id = w.app_id[0..w.app_id_len], .title = w.titleStr(), .row = minRow(w) };
+            n += 1;
+        }
+        return n;
+    }
+
+    /// 縦バーのアイコンを押した: そのワークスペースへ移って戻す(閉じられた窓なら何もしない)
+    pub fn restore(self: *Wm, w: *Window) void {
+        self.push(.{ .show_window = w });
+    }
+
+    fn minChanged(self: *Wm) void {
+        for (self.app.outputs.items) |ao| if (ao.frame) |fr| fr.schedule();
+    }
+
     fn findWindow(self: *Wm, obj: ?*c.struct_river_window_v1) ?*Window {
         for (self.windows.items) |w| if (w.obj == obj) return w;
         return null;
@@ -1754,6 +1839,11 @@ fn wMax(data: ?*anyopaque, _: ?*c.struct_river_window_v1) callconv(.C) void {
     const w: *Window = @ptrCast(@alignCast(data.?));
     w.wm.toggleFloat(w);
 }
+/// アプリの最小化ボタン
+fn wMin(data: ?*anyopaque, _: ?*c.struct_river_window_v1) callconv(.C) void {
+    const w: *Window = @ptrCast(@alignCast(data.?));
+    w.wm.minimize(w);
+}
 fn wFsReq(data: ?*anyopaque, _: ?*c.struct_river_window_v1, _: ?*c.struct_river_output_v1) callconv(.C) void {
     const w: *Window = @ptrCast(@alignCast(data.?));
     w.want_fullscreen = true;
@@ -1788,7 +1878,7 @@ const window_listener = c.struct_river_window_v1_listener{
     .unmaximize_requested = wMax,
     .fullscreen_requested = wFsReq,
     .exit_fullscreen_requested = wFsExit,
-    .minimize_requested = wMax,
+    .minimize_requested = wMin,
     .unreliable_pid = wPid,
     .presentation_hint = wPres,
     .identifier = wIdent,

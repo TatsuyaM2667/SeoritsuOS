@@ -16,10 +16,13 @@ const Frame = @import("frame.zig").Frame;
 
 pub const Pop = enum { none, window, clock, volume, network, bluetooth, battery };
 
-const TAGS = 9;
+pub const TAGS = 9;
 const SLOT: f32 = 28;
+/// 最小化した窓のアイコン 1 つ分の高さ
+const ISLOT: f32 = 26;
+const wmmod = @import("../wm/wm.zig");
 
-const HitKind = enum(u8) { logo, tag, special, ops, window, clock, volume, network, bluetooth, battery, power };
+const HitKind = enum(u8) { logo, tag, special, ops, minimized, window, clock, volume, network, bluetooth, battery, power };
 /// 特別なワークスペース(スクラッチパッド。Discord が開く場所)のタグ
 const SPECIAL: u32 = 1 << 20;
 const ops = @import("../desktop/ops.zig");
@@ -34,9 +37,14 @@ pub const Bar = struct {
     tag_click_ms: u64 = 0,
     tag_click_idx: usize = 99,
     title_t: Spring = Spring.init(1, 0.4, 1.0),
-    hover: [24]Spring = [_]Spring{Spring.init(0, 0.2, 1.0)} ** 24,
+    hover: [48]Spring = [_]Spring{Spring.init(0, 0.2, 1.0)} ** 48,
     occupied: [TAGS]Spring = [_]Spring{Spring.init(0, 0.3, 0.8)} ** TAGS,
-    hits: [24]Hit = undefined,
+    hits: [48]Hit = undefined,
+    /// 最小化した窓(縦バーのアイコン)と、次に吸い込まれる先の高さ(行ごと。9 = 番号以外のワークスペース)
+    mins: [16]wmmod.Wm.MinWin = undefined,
+    min_y: [TAGS + 1]f32 = [_]f32{0} ** (TAGS + 1),
+    /// 前のフレームの、下から積んだ時計などの上端(アイコンが多いときに縮めて収める)
+    bottom_y: f32 = 1e9,
     n_hits: usize = 0,
     hover_idx: ?usize = null,
     first: bool = true,
@@ -159,37 +167,70 @@ pub const Bar = struct {
             const in_special = f.out.focused_tags == SPECIAL;
             if (!in_special and !in_ops and f.out.focused_tags != 0) self.last_normal_tags = f.out.focused_tags;
             const show_special = in_special or f.out.view_tags & SPECIAL != 0;
-            const rows: f32 = if (show_special) TAGS + 2 else TAGS + 1;
-            cv.rect(cx - 15, ws_y - 4, 30, SLOT * rows + 8, 15, Color.hex(0xffffff).alpha(0.04));
+            // 最小化した窓: そのワークスペースの番号の下にアイコンで並ぶ(その分だけ下の行がずれる)
+            const nm = if (app.wm) |wm| wm.minimizedOn(f.out, &self.mins) else 0;
+            var cnt = [_]f32{0} ** (TAGS + 1);
+            for (self.mins[0..nm]) |m| cnt[m.row] += 1;
+            // 画面が低くて時計に届くなら、まず空のワークスペース(点)の行を詰め、それでも足りなければアイコンを縮める
+            var rh = [_]f32{SLOT} ** TAGS;
+            var isl: f32 = ISLOT;
+            if (nm > 0) {
+                const base_end = ws_y + SLOT * @as(f32, if (show_special) TAGS + 2 else TAGS + 1);
+                const fnm: f32 = @floatFromInt(nm);
+                const avail = self.bottom_y - 8 - base_end;
+                var n_empty: f32 = 0;
+                for (0..TAGS) |i| {
+                    if (cnt[i] == 0 and self.occupied[i].target == 0 and f.out.focused_tags >> @intCast(i) & 1 == 0) n_empty += 1;
+                }
+                const shrink = if (n_empty > 0) std.math.clamp((fnm * ISLOT - avail) / n_empty, 0, 12) else 0;
+                for (0..TAGS) |i| {
+                    if (cnt[i] == 0 and self.occupied[i].target == 0 and f.out.focused_tags >> @intCast(i) & 1 == 0) rh[i] = SLOT - shrink;
+                }
+                isl = std.math.clamp((avail + shrink * n_empty) / fnm, 16, ISLOT);
+            }
+            var row: [TAGS + 1]f32 = undefined; // 番号の行の上端
+            row[0] = ws_y;
+            for (0..TAGS) |i| row[i + 1] = row[i] + rh[i] + cnt[i] * isl;
+            const oy = row[TAGS];
+            const sy = oy + SLOT;
+            const end = if (show_special) sy + SLOT + cnt[TAGS] * isl else sy;
+            for (0..TAGS) |i| self.min_y[i] = row[i] + SLOT + cnt[i] * isl + isl / 2;
+            self.min_y[TAGS] = if (show_special) end + isl / 2 else sy + SLOT / 2;
+            cv.rect(cx - 15, ws_y - 4, 30, end - ws_y + 8, 15, Color.hex(0xffffff).alpha(0.04));
             const a_ = @min(self.lead.x, self.trail.x);
             const b_ = @max(self.lead.x, self.trail.x);
             const iw: f32 = 24 - @min(b_ - a_, 1.0) * 4 + self.squish.x * 3;
-            const iy = ws_y + a_ * SLOT + 2;
-            const ih = (b_ - a_) * SLOT + SLOT - 4;
+            const rowAt = struct {
+                fn at(r: *const [TAGS + 1]f32, x: f32) f32 {
+                    const k: usize = @intFromFloat(std.math.clamp(@floor(x), 0, TAGS - 1));
+                    return r[k] + (x - @as(f32, @floatFromInt(k))) * (r[k + 1] - r[k]);
+                }
+            }.at;
+            const iy = rowAt(&row, a_) + 2;
+            const ih = rowAt(&row, b_) - rowAt(&row, a_) + SLOT - 4;
             if (!in_special and !in_ops) {
                 cv.shadow(cx - iw / 2, iy, iw, ih, iw / 2, 9, acc.alpha(0.45));
                 cv.rectGrad(cx - iw / 2, iy, iw, ih, iw / 2, acc.lighten(0.25), acc);
             }
             for (0..TAGS) |i| {
                 const fi: f32 = @floatFromInt(i);
-                const ty = ws_y + fi * SLOT;
-                const hi = self.addHit(.tag, @intCast(i), ty, SLOT);
+                const ty = row[i];
+                const hi = self.addHit(.tag, @intCast(i), ty, rh[i]);
                 const hv = self.hov(hi);
                 const on = if (in_special or in_ops) 0 else std.math.clamp(1 - @abs(fi - self.lead.x), 0, 1);
                 const occ = self.occupied[i].x;
                 const urgent = (f.out.urgent_tags >> @intCast(i)) & 1 == 1;
-                if (hv > 0.01) cv.rect(cx - 12, ty + 2, 24, SLOT - 4, 12, Color.hex(0xffffff).alpha(0.10 * hv));
+                if (hv > 0.01) cv.rect(cx - 12, ty + 2, 24, rh[i] - 4, 12, Color.hex(0xffffff).alpha(0.10 * hv));
                 if (occ > 0.02 or on > 0.02) {
                     var lab: [1]u8 = .{'1' + @as(u8, @intCast(i))};
                     const col = if (urgent) theme.danger(app) else Color.mix(Color.mix(sub, txt, occ), dark, on);
                     _ = cv.text(cx, ty + SLOT / 2 + 5, 13, col, lab[0..], .{ .bold = true, .alignment = .center });
                 } else {
                     // 空のタグは小さな点
-                    cv.rect(cx - 2, ty + SLOT / 2 - 2, 4, 4, 2, sub.alpha(0.45));
+                    cv.rect(cx - 2, ty + rh[i] / 2 - 2, 4, 4, 2, sub.alpha(0.45));
                 }
             }
             {
-                const oy = ws_y + SLOT * TAGS;
                 const hi = self.addHit(.ops, 0, oy, SLOT);
                 const hv = self.hov(hi);
                 const warn = theme.danger(app);
@@ -202,7 +243,6 @@ pub const Bar = struct {
                 if (!in_ops and ops.alerting()) cv.rect(cx + 6, oy + 4, 6, 6, 3, warn);
             }
             if (show_special) {
-                const sy = ws_y + SLOT * (TAGS + 1);
                 const hi = self.addHit(.special, 0, sy, SLOT);
                 const hv = self.hov(hi);
                 if (in_special) {
@@ -211,7 +251,28 @@ pub const Bar = struct {
                 } else if (hv > 0.01) cv.rect(cx - 12, sy + 2, 24, SLOT - 4, 12, Color.hex(0xffffff).alpha(0.10 * hv));
                 _ = cv.text(cx, sy + SLOT / 2 + 5, 13, if (in_special) dark else txt, "✦", .{ .alignment = .center });
             }
-            y = ws_y + SLOT * rows + 18;
+            // 最小化した窓のアイコン(押すとそのワークスペースで元に戻る)
+            var seen = [_]f32{0} ** (TAGS + 1);
+            for (self.mins[0..nm], 0..) |m, k| {
+                const top = if (m.row < TAGS) row[m.row] + SLOT else sy + SLOT;
+                const my = top + seen[m.row] * isl;
+                seen[m.row] += 1;
+                const hi = self.addHit(.minimized, @intCast(k), my, isl);
+                const hv = self.hov(hi);
+                const s: f32 = isl - 6 + 3 * hv;
+                if (hv > 0.01) cv.rect(cx - 13, my + 1, 26, isl - 2, 9, Color.hex(0xffffff).alpha(0.12 * hv));
+                const e = app.launcher.findApp(m.app_id);
+                const tex = if (e) |ee| app.launcher.entryIcon(ee) else 0;
+                if (tex != 0) {
+                    cv.image(tex, cx - s / 2, my + isl / 2 - s / 2, s, s, 5);
+                } else {
+                    const label = if (e) |ee| ee.display() else if (m.app_id.len > 0) m.app_id else m.title;
+                    const n1 = if (label.len > 0) (std.unicode.utf8ByteSequenceLength(label[0]) catch 1) else 0;
+                    cv.rect(cx - s / 2, my + isl / 2 - s / 2, s, s, 6, acc.alpha(0.22));
+                    _ = cv.text(cx, my + isl / 2 + 5, 12, txt, label[0..@min(n1, label.len)], .{ .bold = true, .alignment = .center });
+                }
+            }
+            y = end + 18;
         }
 
         // ---- 下から: 電源・状態アイコン・時計 ----
@@ -262,6 +323,7 @@ pub const Bar = struct {
             _ = cv.text(cx, by - 25, 14, txt, hs, .{ .bold = true, .alignment = .center });
             _ = cv.text(cx, by - 7, 14, Color.mix(txt, acc, 0.5), ms, .{ .bold = true, .alignment = .center });
             by -= 60;
+            self.bottom_y = by;
         }
 
         // ---- ウィンドウ名(縦書き。ワークスペースと時計の間に収める) ----
@@ -364,7 +426,9 @@ pub const Bar = struct {
                         app.focusTags(if (f.out.focused_tags == SPECIAL) self.last_normal_tags else SPECIAL);
                         self.squish.kick(30);
                     },
-                    .window => {},
+                    // 縦書きのウィンドウ名を押す: その窓を最小化(縦バーの番号の下へ吸い込まれる)
+                    .window => if (app.wm) |wm| wm.push(.minimize),
+                    .minimized => if (h.idx < self.mins.len) if (app.wm) |wm| wm.restore(self.mins[h.idx].win),
                 }
                 self.hover[i].kick(-6);
                 return true;
@@ -511,6 +575,7 @@ pub fn drawPopout(f: *Frame, cv: *gfx.Canvas, w: f32, h: f32) bool {
             _ = cv.text(x, 28, 12, acc, "アクティブなウィンドウ", .{ .bold = true });
             const t = app.focused_title.get();
             _ = cv.text(x, 54, 15, txt, if (t.len > 0) t else "(なし)", .{ .max_w = w - 36 });
+            if (t.len > 0 and app.wm != null) _ = cv.text(w - 18, 28, 11, sub, "クリックで最小化", .{ .alignment = .right });
         },
         .clock => {
             const tm = barmod.localTime();
