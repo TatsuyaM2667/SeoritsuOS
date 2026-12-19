@@ -349,6 +349,7 @@ PATH=$PWD/zig-out/bin:$PATH AME_SESSION_NESTED=1 session/ame-session --river5
 | Super+Shift+W | 壁紙ピッカー |
 | Super+E | ファイルマネージャ(ame-filemanager。無ければ Thunar、それも無ければフォルダを開く既定のアプリ)|
 | Super+Q / Super+F / Super+Space | 閉じる / 全画面 / フロート |
+| Super+M | 最小化(縦バーのワークスペース番号の下へ吸い込まれてアイコンになる。押すとそのワークスペースで元に戻る。アプリの最小化ボタン・縦バーのウィンドウ名のクリックでも) |
 | Super+J・K / Super+Shift+J・K | フォーカス / 入れ替え(並び順)|
 | Super+矢印 / Super+Shift+矢印 | その向きの窓へフォーカス / その向きの窓と入れ替え(Hyprland の movefocus・movewindow)|
 | Super+Ctrl+H・L / Super+Ctrl+J | フォーカス中の窓のいる分け目の比率 / 分け目の向きを逆に(左右 ⇔ 上下)|

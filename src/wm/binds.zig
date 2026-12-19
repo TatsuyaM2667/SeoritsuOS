@@ -39,6 +39,7 @@ const fixed = [_]Bind{
     .{ .keysym = c.XKB_KEY_w, .mods = SUPER | SHIFT, .action = .{ .ame = "wallpaper-picker" } },
     // ウィンドウ
     .{ .keysym = c.XKB_KEY_q, .mods = SUPER, .action = .close },
+    .{ .keysym = c.XKB_KEY_m, .mods = SUPER, .action = .minimize },
     .{ .keysym = c.XKB_KEY_e, .mods = SUPER | SHIFT, .action = .exit },
     .{ .keysym = c.XKB_KEY_f, .mods = SUPER, .action = .fullscreen },
     .{ .keysym = c.XKB_KEY_space, .mods = SUPER, .action = .float },
