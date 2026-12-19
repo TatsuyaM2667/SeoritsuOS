@@ -332,6 +332,8 @@ pub const App = struct {
         app.syswatch = try SysWatch.create(app);
         // オペレーションスペースの情報(ame-intel)。速報はどのワークスペースにいても通知するので、起動と一緒に
         @import("../desktop/ops.zig").start(app);
+        // 災害の情報(ame-hazard)。緊急地震速報などはどこにいても通知するので、これも起動と一緒に
+        @import("../desktop/opshazard.zig").start(app);
         app.audio = try Audio.create(app);
         // 操作の窓口(ame-ctl)が作れなくてもシェル自体は動かす
         app.ipc_server = ipc.Server.init(app) catch |e| blk: {

@@ -15,6 +15,18 @@ pub const Report = struct {
 /// 問い合わせの URL。場所の URL に入れられない文字は落とし、空白は +(wttr.in の書式)。空なら IP アドレスから推定
 pub fn url(location: []const u8, lang: []const u8, buf: []u8) ?[:0]const u8 {
     var lb: [96]u8 = undefined;
+    const ln = place(location, &lb).len;
+    var gb: [8]u8 = undefined;
+    var gn: usize = 0;
+    for (lang) |ch| if (std.ascii.isAlphabetic(ch) and gn < gb.len) {
+        gb[gn] = ch;
+        gn += 1;
+    };
+    return std.fmt.bufPrintZ(buf, "https://wttr.in/{s}?format=%t|%C|%x|%l&lang={s}", .{ lb[0..ln], gb[0..gn] }) catch null;
+}
+
+/// 場所を URL の道に入れられる形に(入れられない文字は落とし、空白は +)
+fn place(location: []const u8, lb: *[96]u8) []const u8 {
     var ln: usize = 0;
     for (location) |ch| {
         if (ln >= lb.len) break;
@@ -26,13 +38,36 @@ pub fn url(location: []const u8, lang: []const u8, buf: []u8) ?[:0]const u8 {
             ln += 1;
         }
     }
-    var gb: [8]u8 = undefined;
-    var gn: usize = 0;
-    for (lang) |ch| if (std.ascii.isAlphabetic(ch) and gn < gb.len) {
-        gb[gn] = ch;
-        gn += 1;
-    };
-    return std.fmt.bufPrintZ(buf, "https://wttr.in/{s}?format=%t|%C|%x|%l&lang={s}", .{ lb[0..ln], gb[0..gn] }) catch null;
+    return lb[0..ln];
+}
+
+/// 現在地(緯度・経度)を調べる URL(天気と同じ場所の決め方。空なら IP アドレスから)
+pub fn whereUrl(location: []const u8, buf: []u8) ?[]const u8 {
+    var lb: [96]u8 = undefined;
+    return std.fmt.bufPrint(buf, "https://wttr.in/{s}?format=j1", .{place(location, &lb)}) catch null;
+}
+
+/// wttr.in の j1 の nearest_area から緯度・経度
+pub fn parseWhere(a: std.mem.Allocator, text: []const u8) ?[2]f64 {
+    const v = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}) catch return null;
+    if (v != .object) return null;
+    const na = v.object.get("nearest_area") orelse return null;
+    if (na != .array or na.array.items.len == 0 or na.array.items[0] != .object) return null;
+    const o = na.array.items[0].object;
+    const la = o.get("latitude") orelse return null;
+    const lo = o.get("longitude") orelse return null;
+    if (la != .string or lo != .string) return null;
+    return .{ std.fmt.parseFloat(f64, la.string) catch return null, std.fmt.parseFloat(f64, lo.string) catch return null };
+}
+
+test "where" {
+    var b: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("https://wttr.in/New+York?format=j1", whereUrl("New York;", &b).?);
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const p = parseWhere(ar.allocator(), "{\"nearest_area\":[{\"latitude\":\"35.637\",\"longitude\":\"139.701\"}]}").?;
+    try std.testing.expectApproxEqAbs(@as(f64, 139.701), p[1], 1e-6);
+    try std.testing.expect(parseWhere(ar.allocator(), "{}") == null);
 }
 
 /// 返事を読む。場所が分からない・形が違うときは null(文字列は body を指す)

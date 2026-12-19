@@ -13,6 +13,7 @@
 //     -w 書式                 最後に書く(%{http_code} を状態コードに置き換える)
 //     -K -                    設定を標準入力から(url / header / data-binary / user-agent / request = "値")
 //     --max-time 秒 / --connect-timeout 秒 / --max-filesize バイト
+//     --ws                   wss:// / ws:// の WebSocket につなぎ、届いた文の 1 つずつを 1 行で書き続ける(相手が閉じるまで)
 //
 // HTTP/1.1 は自分で話し、暗号(TLS 1.2 / 1.3)とサーバの証明書の確認は OpenSSL(libssl)に任せる。
 // 圧縮は頼まない(Accept-Encoding を送らない)。
@@ -84,6 +85,8 @@ const Opts = struct {
     compressed: bool = false,
     /// -G: 本文を URL の ? の後ろに付けて GET で送る
     get: bool = false,
+    /// --ws: WebSocket で受け続ける
+    ws: bool = false,
 };
 
 fn usage() noreturn {
@@ -201,6 +204,10 @@ fn parseArgs(a: std.mem.Allocator, args: []const []const u8) Opts {
             }
             if (std.mem.eql(u8, name, "compressed")) {
                 o.compressed = true;
+                continue;
+            }
+            if (std.mem.eql(u8, name, "ws")) {
+                o.ws = true;
                 continue;
             }
             i += 1;
@@ -521,6 +528,7 @@ pub fn main() u8 {
         std.posix.sigaction(std.posix.SIG.ALRM, &act, null) catch {};
         _ = alarm(o.max_time);
     }
+    if (o.ws) return wsMain(a, o);
     var url = o.url;
     var send_body = o.data;
     if (o.get) if (o.data) |d| {
@@ -656,4 +664,110 @@ test "要求に入れてよい文字" {
     try std.testing.expect(!clean("https://a.example/x y", false));
     try std.testing.expect(clean("X-Test: a b", true));
     try std.testing.expect(!clean("X: a\r\nEvil: 1", true));
+}
+
+// ---------------- WebSocket(--ws)----------------
+
+fn readExact(r: *Reader, out: []u8) bool {
+    var n: usize = 0;
+    while (n < out.len) {
+        const got = r.some(out.len - n);
+        if (got.len == 0) return false;
+        @memcpy(out[n..][0..got.len], got);
+        n += got.len;
+    }
+    return true;
+}
+
+/// 送る枠(送る側は必ず覆い(マスク)をかける)
+fn wsSend(c: *Conn, op: u8, payload: []const u8) void {
+    var h: [14]u8 = undefined;
+    h[0] = 0x80 | op;
+    var n: usize = 2;
+    if (payload.len < 126) {
+        h[1] = 0x80 | @as(u8, @intCast(payload.len));
+    } else {
+        h[1] = 0x80 | 126;
+        std.mem.writeInt(u16, h[2..4], @intCast(@min(payload.len, 65535)), .big);
+        n = 4;
+    }
+    var key: [4]u8 = undefined;
+    std.crypto.random.bytes(&key);
+    @memcpy(h[n..][0..4], &key);
+    n += 4;
+    c.write(h[0..n]);
+    var buf: [125]u8 = undefined;
+    const p = payload[0..@min(payload.len, buf.len)];
+    for (p, 0..) |b, i| buf[i] = b ^ key[i % 4];
+    c.write(buf[0..p.len]);
+}
+
+/// 手を握って(101)、届いた文の枠を 1 行ずつ書く。ping には pong を返す
+fn wsMain(a: std.mem.Allocator, o: Opts) u8 {
+    const http = if (std.ascii.startsWithIgnoreCase(o.url, "wss://"))
+        std.mem.concat(a, u8, &.{ "https://", o.url[6..] }) catch return 2
+    else if (std.ascii.startsWithIgnoreCase(o.url, "ws://"))
+        std.mem.concat(a, u8, &.{ "http://", o.url[5..] }) catch return 2
+    else
+        o.url;
+    const u = parseUrl(http) orelse die(3, "URL が読めません: {s}", .{o.url});
+    var c = connect(a, u, o.connect_timeout);
+    var raw: [16]u8 = undefined;
+    std.crypto.random.bytes(&raw);
+    var key: [24]u8 = undefined;
+    _ = std.base64.standard.Encoder.encode(&key, &raw);
+    const req = std.fmt.allocPrint(a, "GET {s} HTTP/1.1\r\nHost: {s}\r\nUser-Agent: {s}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {s}\r\nSec-WebSocket-Version: 13\r\n\r\n", .{ u.path, u.host, o.ua, key }) catch return 2;
+    c.write(req);
+    var r = Reader{ .conn = &c };
+    var lb: [8192]u8 = undefined;
+    const status = r.line(&lb) orelse die(52, "返事がありません", .{});
+    var parts = std.mem.tokenizeScalar(u8, status, ' ');
+    _ = parts.next();
+    const code = std.fmt.parseInt(u16, parts.next() orelse "0", 10) catch 0;
+    if (code != 101) die(22, "WebSocket に切り替えてもらえません(HTTP {d})", .{code});
+    while (r.line(&lb)) |h| if (h.len == 0) break;
+    const out = std.io.getStdOut();
+    var msg = std.ArrayList(u8).init(std.heap.page_allocator);
+    while (true) {
+        var hd: [2]u8 = undefined;
+        if (!readExact(&r, &hd)) return 0;
+        const op = hd[0] & 0x0f;
+        var len: u64 = hd[1] & 0x7f;
+        if (len == 126) {
+            var b: [2]u8 = undefined;
+            if (!readExact(&r, &b)) return 0;
+            len = std.mem.readInt(u16, &b, .big);
+        } else if (len == 127) {
+            var b: [8]u8 = undefined;
+            if (!readExact(&r, &b)) return 0;
+            len = std.mem.readInt(u64, &b, .big);
+        }
+        var mask: [4]u8 = .{ 0, 0, 0, 0 };
+        if (hd[1] & 0x80 != 0 and !readExact(&r, &mask)) return 0;
+        if (len > 16 << 20 or msg.items.len + len > 16 << 20) die(63, "大きすぎる文が届きました", .{});
+        const start = msg.items.len;
+        msg.resize(start + @as(usize, @intCast(len))) catch die(56, "メモリが足りません", .{});
+        if (!readExact(&r, msg.items[start..])) return 0;
+        for (msg.items[start..], 0..) |*b, i| b.* ^= mask[i % 4];
+        switch (op) {
+            0, 1, 2 => if (hd[0] & 0x80 != 0) {
+                // 1 つの文を 1 行に(文の中の改行は空白に)
+                for (msg.items) |*b| if (b.* == '\n' or b.* == '\r') {
+                    b.* = ' ';
+                };
+                msg.append('\n') catch {};
+                out.writeAll(msg.items) catch return 0;
+                msg.clearRetainingCapacity();
+            },
+            8 => {
+                wsSend(&c, 8, "");
+                return 0;
+            },
+            9 => {
+                wsSend(&c, 10, msg.items[start..]);
+                msg.shrinkRetainingCapacity(start);
+            },
+            else => msg.shrinkRetainingCapacity(start),
+        }
+    }
 }
