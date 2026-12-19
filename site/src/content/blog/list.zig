@@ -14,4 +14,9 @@ pub const items = .{
     .{ "blog/2026-11-11-memory", "メモリが返ってこない: libc の mimalloc と、消されない GPU の同期オブジェクト", "2026-11-11", @embedFile("2026-11-11-memory.md") },
     .{ "blog/2026-11-14-kami", "道具に神々の名前を: curl も wf-recorder も swaylock もやめた", "2026-11-14", @embedFile("2026-11-14-kami.md") },
     .{ "blog/2026-11-17-dwindle", "名前を SeoritsuOS に。窓は波紋で開き、フォーカスはカーソルの下へ", "2026-11-17", @embedFile("2026-11-17-dwindle.md") },
+    .{ "blog/2026-11-29-liquid", "すりガラスから液体ガラスへ。それと、Flatpak のアプリが鍵を保存できなかった話", "2026-11-29", @embedFile("2026-11-29-liquid.md") },
+    .{ "blog/2026-12-09-character", "画面に住む人: PMX のキャラクターが歩き、ピアノを弾き、端末の操作を演じる", "2026-12-09", @embedFile("2026-12-09-character.md") },
+    .{ "blog/2026-12-14-dance", "踊る: VMD のダンス、2 人、カメラ、PV キット、そして 0.2 秒のずれ", "2026-12-14", @embedFile("2026-12-14-dance.md") },
+    .{ "blog/2026-12-18-ops", "作戦室を作った: ニュース・脆弱性・相場・戦況を 1 枚の地球儀に", "2026-12-18", @embedFile("2026-12-18-ops.md") },
+    .{ "blog/2026-12-20-hazard", "緊急地震速報を数秒で、PLATEAU の街を 3D で。作戦室は六角形で開く", "2026-12-20", @embedFile("2026-12-20-hazard.md") },
 };

@@ -173,6 +173,18 @@ const ui_fs =
     \\    float bw = v_p0.z;
     \\    if (bw > 0.0) col = mix(col, v_c2.rgb, (1.0 - clamp(0.5 - (d + bw) / px, 0.0, 1.0)) * v_c2.a);
     \\    o = vec4(col, 1.0) * a * v_c0.a;
+    \\  } else if (kind == 10.0) {    // 正六角形(上下が平ら)。p0.x = 外接円の半径。外接矩形の横を縮めると裏返る途中の形に。p0.z = 縁の太さ、c0 = 塗り、c2 = 縁
+    \\    float R = v_p0.x;
+    \\    float sq = max(v_half.x / max(R, 0.001), 0.001);
+    \\    vec2 q = abs(vec2(v_p.x / sq, v_p.y));
+    \\    const vec3 k = vec3(-0.866025404, 0.5, 0.577350269);
+    \\    float ap = R * 0.866025404;
+    \\    q -= 2.0 * min(dot(k.xy, q), 0.0) * k.xy;
+    \\    q -= vec2(clamp(q.x, -k.z * ap, k.z * ap), ap);
+    \\    float d = length(q) * sign(q.y);
+    \\    float a = clamp(0.5 - d / px, 0.0, 1.0);
+    \\    float inner = v_p0.z > 0.0 ? clamp(0.5 - (d + v_p0.z) / px, 0.0, 1.0) : 1.0;
+    \\    o = mix(pm(v_c2), pm(v_c0), inner) * a;
     \\  } else if (kind == 8.0) {     // 線分(両端が丸い)。p1 = 端点 a, b(矩形中心からの相対座標)
     \\    vec2 pa = v_p - v_p1.xy, ba = v_p1.zw - v_p1.xy;
     \\    float hh = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-4), 0.0, 1.0);
@@ -1253,6 +1265,14 @@ pub const Canvas = struct {
         const cy = miny + h / 2;
         const s = self.xf.s;
         self.push(minx, miny, w, h, col, col, col, .{ 0, 8, thick * s, 0 }, .{ (x0 - cx) * s, (y0 - cy) * s, (x1 - cx) * s, (y1 - cy) * s });
+    }
+
+    /// 正六角形(上下が平ら)。cx, cy は中心、R は外接円の半径、squash は横の縮み(1 = そのまま、0 で線。裏返す動きに)、
+    /// bw は縁の太さ(0 なら塗りだけ)
+    pub fn hexagon(self: *Canvas, cx: f32, cy: f32, R: f32, squash: f32, fill: Color, border: Color, bw: f32) void {
+        const hw = R * std.math.clamp(squash, 0.001, 1);
+        const hh = R * 0.8660254;
+        self.push(cx - hw, cy - hh, hw * 2, hh * 2, fill, fill, border, .{ R, 10, bw * self.xf.s, 0 }, .{ 0, 0, 0, 0 });
     }
 
     /// 平行四辺形(傾き skew)にくり抜いた画像カード。x,y,w,h は外接矩形。uv は画像のどこを見せるか。
