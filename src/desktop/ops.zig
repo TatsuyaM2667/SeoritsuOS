@@ -1698,8 +1698,10 @@ pub fn draw(app: *App, out: *Output, cv: *gfx.Canvas, W: f32, H: f32) void {
 
     if (fd < 0 and !hasAny()) _ = cv.text(W / 2, top + 30 * u, 14 * u, DIM, "ame-intel を起動できません(ame-shell と一緒に入れてください)", .{ .alignment = .center });
 
+    // 災害: 都市と同じく、左右の欄を出さずに見出しと株価の帯の間を全部使う
+    const full = hz.on and !el.on;
     // ---- 左: 脆弱性・サイバー ----
-    {
+    if (!full) {
         const x = lx;
         spreadBegin(cv, ease, x + side_w / 2, W);
         defer cv.restore();
@@ -1736,7 +1738,7 @@ pub fn draw(app: *App, out: *Output, cv: *gfx.Canvas, W: f32, H: f32) void {
     }
 
     // ---- 右: 映像・報道 ----
-    {
+    if (!full) {
         const x = W - pad - side_w;
         spreadBegin(cv, ease, x + side_w / 2, W);
         defer cv.restore();
@@ -1803,8 +1805,8 @@ pub fn draw(app: *App, out: *Output, cv: *gfx.Canvas, W: f32, H: f32) void {
     }
 
     // ---- 真ん中: 地球儀・判定 ----
-    const cx0 = lx + side_w + 24 * u;
-    const cx1 = W - pad - side_w - 24 * u;
+    const cx0 = if (full) lx else lx + side_w + 24 * u;
+    const cx1 = if (full) W - pad else W - pad - side_w - 24 * u;
     const cw = cx1 - cx0;
     const hex_r = 44 * u;
     const globe_bottom = bottom - hex_r * 2 - 30 * u;

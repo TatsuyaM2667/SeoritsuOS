@@ -20,6 +20,7 @@
 | `ame-intel [--once]` | オペレーションスペースの情報(RSS・CNN・YouTube のライブと動画・NVD・KEV・会社の勧告・Yahoo Finance・DeepStateMap・DShield・Feodo・Bluesky)を集め、英語は日本語に | → 1 行 1 つの JSON(item / live / quote / front / attacks)を流し続ける。初めて見たものだけ。親が閉じると終わる |
 | `ame-track air\|sea` | 航空機(OpenSky の世界の全機を 15 分ごと + 見ている辺りを adsb.lol で 10 秒ごと)・船(Digitraffic の AIS、バルト海)の位置を集める。見る場所は `$XDG_RUNTIME_DIR/ame-track.view` | → 1 行 1 つの JSON(air / near / sea)。親が閉じると終わる |
 | `ame-elect` | 開票の数え(Call the Map の races.json を 5 分〜1 時間ごと、data.gouv.fr の県ごとの結果を 30 分ごと)と支持率(Wikipedia を 3 時間ごと)。読み方は `src/lib/elect.zig` | → 1 行 1 つの JSON(us / fr / poll)。親が閉じると終わる |
+| `ame-vuln` | 脆弱性の見張り: 起動したときと 6 時間ごとに NVD の CVE API 2.0(7 秒あけて)。版は apk / pkg・third_party・作った Zig。読み方は `src/lib/vuln.zig` | → `{"k":"vuln","lv","s","b"}` を `src/desktop/vulnwatch.zig` が通知に。知らせたものは `~/.local/state/ame-shell/vuln-seen` |
 | `ame-hazard` | 災害: P2P地震情報の WebSocket(`ame-yatagarasu --ws`)につなぎっぱなし、USGS を 2 分・GDACS を 10 分・EONET を 30 分ごと、現在地を wttr.in で。読み方と通知の決まりは `src/lib/hazard.zig`。ame-shell と一緒にいつも動く | → 1 行 1 つの JSON(hz / alert / here)。親が閉じると終わる |
 | `ame-city` | 都市の 3D 地図: PLATEAU の CityGML を流し読みして `.pbl` に(`src/lib/plateau.zig`)、Overpass の道・線路・川・駅の会社・名前のある建物、ODPT・JARTIC・adsb.lol・Open-Meteo を数秒〜10 分ごと。Google ニュースの事件・事故(10 分)、Yahoo!路線情報の運行情報(5 分)、YouTube のライブカメラ(yt-dlp、30 分)、会社のロゴ(ファビコン)。読み方は `src/lib/citydata.zig` | → 1 行 1 つの JSON(bldg / net / train / bus / traffic / air / wx / news / delay / cam / logo)。親が閉じると終わる |
 | `ame-airpods head` / `battery` / `find` | AirPods の頭の動き・電池・接続中のもの(AAP、Linux) | → 1 行 1 つの JSON(head は止めるまで流し続ける) |

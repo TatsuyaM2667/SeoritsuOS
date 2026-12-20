@@ -936,7 +936,8 @@ const FS_E =
     \\void main(){
     \\  float fd = length(v_p - u_eye);
     \\  float top = step(v_n.z - 0.05, v_p.y);
-    \\  float a = (0.5 + 0.25 * top) * (1.0 - clamp(fd * u_fog * 1.1, 0.0, 0.93));
+    \\  // 遠くの線は細かく密になるので薄く(上から見下ろしても白くつぶれないように)
+    \\  float a = (0.5 + 0.25 * top) * mix(1.0, 0.12, smoothstep(120.0, 1400.0, fd)) * (1.0 - clamp(fd * u_fog * 1.1, 0.0, 0.93));
     \\  o = vec4(vec3(0.86, 0.88, 0.9) * a, a);
     \\}
 ;
@@ -1807,8 +1808,9 @@ fn render3D(cv: *gfx.Canvas, view: [4]f32, vp: Mat, eye: [3]f32, t: f32, dt: f32
 }
 
 fn hud(cv: *gfx.Canvas, v: [4]f32, u: f32, night: f32) void {
-    const x = v[0] + 14 * u;
-    var y = v[1] + 26 * u;
+    // 四隅の括弧(scope: 端から 8〜30)の内側から書く
+    const x = v[0] + 20 * u;
+    var y = v[1] + 46 * u;
     const name = if (n_cities > 0) cities[city_sel].name else "";
     const pref = if (n_cities > 0) cities[city_sel].pref else "";
     var lb: [160]u8 = undefined;

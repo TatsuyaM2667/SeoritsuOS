@@ -497,6 +497,7 @@ sh scripts/install-apps.sh --uninstall     # この script が入れたものだ
 | `ame-weather` | 今の天気 | | |
 | `ame-intel` | ニュース・脆弱性・相場・ライブ中継・戦線・サイバー攻撃・Bluesky の投稿を集めて JSON の行で流し続ける(オペレーションスペース用。`--once` で 1 周だけ。`AME_INTEL_AI=1` で要約を AI に) | | |
 | `ame-elect` | 開票の数え(米国の中間選挙: Call the Map、フランス大統領選: 内務省の data.gouv.fr)と支持率(Wikipedia)を集めて JSON の行で流す(オペレーションスペースの選挙の画面用。鍵は要らない) | | |
+| `ame-vuln` | ame-shell が使う言語・ライブラリ・道具(Zig・Odin・wasm3・stb_image・nanosvg・FreeType・HarfBuzz・Mesa・mpv・FFmpeg・OpenSSL・musl・Linux-PAM・yt-dlp など)の脆弱性を NVD で見張り、入っている版に当てはまるもの・名前で見つかった新しいものを通知する(起動したときと 6 時間ごと。`ame-vuln --report` で今の表。版の番号で判定し、配布元の修正は見ない) | | |
 | `ame-hazard` | 世界の自然災害を集めて JSON の行で流す(P2P地震情報の WebSocket で緊急地震速報・震度・津波を即時に、USGS・GDACS・NASA EONET を数分ごとに。通知するものも決める。鍵は要らない) | | |
 | `ame-city` | PLATEAU の建物(CityGML)・OpenStreetMap の道と線路・川・駅・建物・都営の電車とバス(ODPT)・交通量(JARTIC)・航空機・天気・事件と事故(Google ニュース)・運行情報(Yahoo!路線情報)・ライブカメラ(YouTube、yt-dlp)を集めて JSON の行で流す(オペレーションスペースの都市の 3D 地図用。鍵は要らない) | | |
 | `ame-track` | 航空機(OpenSky・adsb.lol)・船(Digitraffic の AIS)の今の位置を集めて JSON の行で流す(`air` / `sea`。オペレーションスペースの航空・船舶の地図用。鍵は要らない) | | |

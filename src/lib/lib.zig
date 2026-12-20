@@ -25,6 +25,7 @@ pub const elect = @import("elect.zig");
 pub const citydata = @import("citydata.zig");
 pub const plateau = @import("plateau.zig");
 pub const hazard = @import("hazard.zig");
+pub const vuln = @import("vuln.zig");
 
 test {
     _ = lrc;
@@ -52,4 +53,5 @@ test {
     _ = citydata;
     _ = plateau;
     _ = hazard;
+    _ = vuln;
 }
