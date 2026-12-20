@@ -15,8 +15,8 @@ const UA = "Mozilla/5.0 (X11; Linux x86_64) ame-intel";
 const NVD = "https://services.nvd.nist.gov/rest/json/cves/2.0";
 
 const Ver = union(enum) {
-    /// 入っているパッケージの名前(Linux / FreeBSD)
-    pkg: [2][]const u8,
+    /// 入っているパッケージの名前(apk = Chimera / pacman = Arch / pkg = FreeBSD。空 = その OS には無い)
+    pkg: [3][]const u8,
     fixed: []const u8,
     /// 版の分からないもの(製品が合えば当てはまるとみなす)
     unknown,
@@ -39,18 +39,19 @@ const comps = [_]Comp{
     .{ .name = "wasm3", .cpe = "wasm3_project:wasm3", .kw = "wasm3", .ver = .{ .fixed = "0.5.0" } },
     .{ .name = "stb_image", .cpe = "nothings:stb_image|nothings:stb_image.h", .kw = "stb_image", .ver = .{ .fixed = "2.30" } },
     .{ .name = "nanosvg", .cpe = "nanosvg_project:nanosvg", .kw = "nanosvg", .ver = .unknown },
-    .{ .name = "FreeType", .cpe = "freetype:freetype", .kw = "freetype", .ver = .{ .pkg = .{ "freetype", "freetype2" } } },
-    .{ .name = "HarfBuzz", .cpe = "harfbuzz_project:harfbuzz", .kw = "harfbuzz", .ver = .{ .pkg = .{ "harfbuzz", "harfbuzz" } } },
-    .{ .name = "Fontconfig", .cpe = "fontconfig_project:fontconfig", .kw = "fontconfig", .ver = .{ .pkg = .{ "fontconfig", "fontconfig" } } },
-    .{ .name = "D-Bus", .cpe = "freedesktop:dbus", .kw = "", .ver = .{ .pkg = .{ "dbus-libs", "dbus" } } },
-    .{ .name = "Wayland", .cpe = "wayland:wayland", .kw = "libwayland", .ver = .{ .pkg = .{ "wayland", "wayland" } } },
-    .{ .name = "libxkbcommon", .cpe = "xkbcommon:libxkbcommon", .kw = "libxkbcommon", .ver = .{ .pkg = .{ "libxkbcommon", "libxkbcommon" } } },
-    .{ .name = "Mesa", .cpe = "mesa3d:mesa", .kw = "", .ver = .{ .pkg = .{ "mesa", "mesa-libs" } } },
-    .{ .name = "mpv", .cpe = "mpv:mpv", .kw = "", .ver = .{ .pkg = .{ "mpv-libs", "mpv" } } },
-    .{ .name = "FFmpeg", .cpe = "ffmpeg:ffmpeg", .kw = "ffmpeg", .ver = .{ .pkg = .{ "ffmpeg-avcodec-libs", "ffmpeg" } } },
-    .{ .name = "OpenSSL", .cpe = "openssl:openssl", .kw = "", .ver = .{ .pkg = .{ "openssl4-libs", "openssl" } } },
-    .{ .name = "musl", .cpe = "musl-libc:musl", .kw = "musl libc", .ver = .{ .pkg = .{ "musl", "" } } },
-    .{ .name = "Linux-PAM", .cpe = "linux-pam:linux-pam", .kw = "linux-pam", .ver = .{ .pkg = .{ "linux-pam-libs", "" } } },
+    .{ .name = "FreeType", .cpe = "freetype:freetype", .kw = "freetype", .ver = .{ .pkg = .{ "freetype", "freetype2", "freetype2" } } },
+    .{ .name = "HarfBuzz", .cpe = "harfbuzz_project:harfbuzz", .kw = "harfbuzz", .ver = .{ .pkg = .{ "harfbuzz", "harfbuzz", "harfbuzz" } } },
+    .{ .name = "Fontconfig", .cpe = "fontconfig_project:fontconfig", .kw = "fontconfig", .ver = .{ .pkg = .{ "fontconfig", "fontconfig", "fontconfig" } } },
+    .{ .name = "D-Bus", .cpe = "freedesktop:dbus", .kw = "", .ver = .{ .pkg = .{ "dbus-libs", "dbus", "dbus" } } },
+    .{ .name = "Wayland", .cpe = "wayland:wayland", .kw = "libwayland", .ver = .{ .pkg = .{ "wayland", "wayland", "wayland" } } },
+    .{ .name = "libxkbcommon", .cpe = "xkbcommon:libxkbcommon", .kw = "libxkbcommon", .ver = .{ .pkg = .{ "libxkbcommon", "libxkbcommon", "libxkbcommon" } } },
+    .{ .name = "Mesa", .cpe = "mesa3d:mesa", .kw = "", .ver = .{ .pkg = .{ "mesa", "mesa", "mesa-libs" } } },
+    .{ .name = "mpv", .cpe = "mpv:mpv", .kw = "", .ver = .{ .pkg = .{ "mpv-libs", "mpv", "mpv" } } },
+    .{ .name = "FFmpeg", .cpe = "ffmpeg:ffmpeg", .kw = "ffmpeg", .ver = .{ .pkg = .{ "ffmpeg-avcodec-libs", "ffmpeg", "ffmpeg" } } },
+    .{ .name = "OpenSSL", .cpe = "openssl:openssl", .kw = "", .ver = .{ .pkg = .{ "openssl4-libs", "openssl", "openssl" } } },
+    .{ .name = "musl", .cpe = "musl-libc:musl", .kw = "musl libc", .ver = .{ .pkg = .{ "musl", "", "" } } },
+    .{ .name = "glibc", .cpe = "gnu:glibc", .kw = "", .ver = .{ .pkg = .{ "", "glibc", "" } } },
+    .{ .name = "Linux-PAM", .cpe = "linux-pam:linux-pam", .kw = "linux-pam", .ver = .{ .pkg = .{ "linux-pam-libs", "pam", "" } } },
     .{ .name = "wlroots", .cpe = "", .kw = "wlroots", .ver = .unknown },
     .{ .name = "yt-dlp", .cpe = "yt-dlp_project:yt-dlp", .kw = "yt-dlp", .ver = .ytdlp },
     .{ .name = "wrangler", .cpe = "", .kw = "cloudflare wrangler", .ver = .unknown },
@@ -100,10 +101,14 @@ fn saveSeen() void {
     std.fs.cwd().writeFile(.{ .sub_path = p, .data = out.items }) catch {};
 }
 
+/// どのパッケージの仕組みで調べたか(Ver.pkg の添字: 0 apk・1 pacman・2 FreeBSD の pkg)
+var mgr: usize = 0;
+
 /// 入っているパッケージの版(名前 → 版)
 fn installed(a: std.mem.Allocator) std.StringHashMap([]const u8) {
     var m = std.StringHashMap([]const u8).init(a);
     if (builtin.os.tag == .freebsd) {
+        mgr = 2;
         const r = std.process.Child.run(.{ .allocator = a, .argv = &.{ "pkg", "query", "%n %v" }, .max_output_bytes = 8 << 20 }) catch return m;
         var it = std.mem.tokenizeScalar(u8, r.stdout, '\n');
         while (it.next()) |l| {
@@ -114,8 +119,10 @@ fn installed(a: std.mem.Allocator) std.StringHashMap([]const u8) {
         }
         return m;
     }
-    // apk: 「freetype-2.15.0-r0 x86_64 {freetype} …」
-    const r = std.process.Child.run(.{ .allocator = a, .argv = &.{ "apk", "list", "--installed" }, .max_output_bytes = 16 << 20 }) catch return m;
+    // apk: 「freetype-2.15.0-r0 x86_64 {freetype} …」。無ければ pacman(Arch)
+    mgr = 0;
+    const r = std.process.Child.run(.{ .allocator = a, .argv = &.{ "apk", "list", "--installed" }, .max_output_bytes = 16 << 20 }) catch return pacman(a, &m);
+    if (r.term != .Exited or r.term.Exited != 0) return pacman(a, &m);
     var it = std.mem.tokenizeScalar(u8, r.stdout, '\n');
     while (it.next()) |l| {
         const nv = l[0 .. std.mem.indexOfScalar(u8, l, ' ') orelse l.len];
@@ -131,7 +138,7 @@ fn versionOf(a: std.mem.Allocator, cp: Comp, pk: *std.StringHashMap([]const u8))
         .fixed => |v| v,
         .unknown => "",
         .zig => builtin.zig_version_string,
-        .pkg => |n| pk.get(n[if (builtin.os.tag == .freebsd) 1 else 0]),
+        .pkg => |n| if (n[mgr].len == 0) null else pk.get(n[mgr]),
         .ytdlp => blk: {
             var yb: [512]u8 = undefined;
             const home = std.posix.getenv("HOME") orelse "";
@@ -252,4 +259,20 @@ fn emit(v: anytype) void {
     out.append('\n') catch return;
     // 親(ame-shell)が終わったら終わる
     std.io.getStdOut().writeAll(out.items) catch std.process.exit(0);
+}
+
+/// pacman -Q: 「freetype2 2.13.3-1」(1: のような epoch・-1 の改訂・glibc の +r3+g… は外す)
+fn pacman(a: std.mem.Allocator, m: *std.StringHashMap([]const u8)) std.StringHashMap([]const u8) {
+    mgr = 1;
+    const r = std.process.Child.run(.{ .allocator = a, .argv = &.{ "pacman", "-Q" }, .max_output_bytes = 16 << 20 }) catch return m.*;
+    var it = std.mem.tokenizeScalar(u8, r.stdout, '\n');
+    while (it.next()) |l| {
+        const sp = std.mem.indexOfScalar(u8, l, ' ') orelse continue;
+        var v = l[sp + 1 ..];
+        if (std.mem.indexOfScalar(u8, v, ':')) |c| v = v[c + 1 ..];
+        if (std.mem.lastIndexOfScalar(u8, v, '-')) |d| v = v[0..d];
+        if (std.mem.indexOfScalar(u8, v, '+')) |p| v = v[0..p];
+        m.put(l[0..sp], v) catch {};
+    }
+    return m.*;
 }

@@ -120,7 +120,8 @@ done
 
 # インストールを頼んだ本人(doas / sudo 経由でも元のユーザー)
 U="${DOAS_USER:-${SUDO_USER:-$(id -un)}}"
-UHOME=$(eval echo "~$U")
+# AME_UHOME: パッケージを作るとき(PKGBUILD)、作る人のホームの River 0.5・ghostty を入れないよう空の場所を渡す
+UHOME=${AME_UHOME:-$(eval echo "~$U")}
 
 # システムの river が 0.4 以降か(FreeBSD の river パッケージなど)。
 # River 0.3 が無ければ(0.4 以降しか無い・Chimera のように river パッケージが無い)、River 0.3 用の

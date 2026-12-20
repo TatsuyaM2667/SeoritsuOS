@@ -109,7 +109,7 @@ REQUIRED="
 "
 # あれば使う: 無ければ飛ばす(その機能だけ使えない)。"a|b" は「a が無ければ b」
 OPTIONAL="
- mpv ffmpeg fastfetch wlr-randr xdg-utils upower polkit greetd sdl3
+ mpv ffmpeg fastfetch wlr-randr xdg-utils upower polkit greetd sdl3 yt-dlp|py311-yt-dlp
  zsh zsh-autosuggestions zsh-syntax-highlighting fzf zoxide eza bat
  libva mesa-gallium-va
  xdg-desktop-portal xdg-desktop-portal-wlr xdg-desktop-portal-gtk

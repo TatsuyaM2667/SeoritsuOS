@@ -179,6 +179,12 @@ doas apk add greetd greetd-dinit ffmpeg mpv-libs libpulse sdl3 libarchive-progs 
 
 ### Arch Linux
 `sh install.sh` が Arch(と EndeavourOS / Manjaro など Arch 系)を見つけると `scripts/install-arch.sh` を使います。River 0.5・Odin・wlroots 0.20 も公式リポジトリにあるので、pacman で入れて(AUR は使いません)、sddm・NetworkManager・bluetooth を有効にし(ほかのログイン画面が有効ならそのまま)、ame-shell をビルドしてインストールします。Zig だけは 0.13 が必要なので公式の配布物を `~/.cache` に取ってきます。
+
+AUR からも入れられます(`packaging/aur/ame-shell-git` の PKGBUILD。依存は公式リポジトリのものだけ、Zig 0.13 は公式の配布物を SHA-256 で確かめて使います):
+```sh
+yay -S ame-shell-git        # または paru -S ame-shell-git
+```
+パッケージはファイルを置くだけなので、ログイン画面・サービス・グループは入れた後に表示される手順で設定します(`sudo sh /usr/share/ame-shell/greeter-setup.sh --prefix /usr --user "$USER"` など)。
 Bluetooth のイヤホンの音には `pipewire-audio`、バーのアイコンには `ttf-nerd-fonts-symbols` が要ります(どちらもインストーラが入れます)。PipeWire のユーザーサービスは `systemctl --user` で確かめます。
 
 ### Fedora
