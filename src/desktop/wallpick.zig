@@ -41,7 +41,7 @@ pub const WallPick = struct {
     card_w: [MAX_CARDS]f32 = undefined,
     card_y: f32 = 0,
     card_h: f32 = 0,
-    live_tex: [2]c.GLuint = .{ 0, 0 },
+    live_tex: [3]c.GLuint = .{ 0, 0, 0 },
     /// 壁紙を選ぶか、ユーザーの写真を選ぶか
     kind: enum { wallpaper, avatar } = .wallpaper,
 
@@ -283,6 +283,11 @@ pub const WallPick = struct {
                 // オーロラ: 紺の空に緑→青→紫の帯
                 const band = @exp(-std.math.pow(f32, (fy - 0.45 - 0.08 * @sin(fx * 6)) / 0.16, 2));
                 col = Color.mix(Color.hex(0x050a1c), Color.mix(a, Color.mix(b, cc, fx), fy * 1.5), band * 0.9);
+            } else if (which == 2) {
+                // 星の海: 夕焼けの地平線、上は夜空、下は空を映す海
+                const hz: f32 = 0.58;
+                col = if (fy < hz) Color.mix(Color.hex(0x0b1236), Color.hex(0xff9a6a), std.math.pow(f32, fy / hz, 3)) else Color.mix(Color.hex(0xb06a7a), Color.hex(0x050a1e), (fy - hz) / (1 - hz));
+                if ((x * 13 + y * 7) % 37 == 0) col = col.lighten(0.35);
             } else {
                 // 雨: 夜の街の青いグラデーションと縦の筋
                 col = Color.mix(Color.hex(0x1b2a55), Color.hex(0x060914), fy);
@@ -372,7 +377,11 @@ pub const WallPick = struct {
             const ap = self.appear[i].x;
             const y = cy + (1 - ap) * (H * 0.6);
             const wl = &self.list()[i];
-            const tex = if (self.kind == .avatar) app.launcher.photoTex(i) else if (wl.mode == .image or wl.mode == .video) app.launcher.wallTex(i) else self.liveTex(if (wl.mode == .aurora) 0 else 1);
+            const tex = if (self.kind == .avatar) app.launcher.photoTex(i) else if (wl.mode == .image or wl.mode == .video) app.launcher.wallTex(i) else self.liveTex(switch (wl.mode) {
+                .aurora => 0,
+                .world => 2,
+                else => 1,
+            });
             const wd = self.wide[i].x;
             const hv: f32 = if (self.hover == i) 1 else 0;
             // 画像の見せる範囲: 縦横比を保って枠を埋める + 横位置に応じたパララックス
@@ -399,8 +408,12 @@ pub const WallPick = struct {
                 // サムネイル待ち
                 cv.rect(cxp - w / 2, y, w, ch, 16, Color.hex(0xffffff).alpha(0.06));
             }
-            if ((wl.mode == .aurora or wl.mode == .rain) and wd > 0.3) {
-                _ = cv.text(cxp, y + ch / 2 + 16, 44 * wd, Color.hex(0xffffff).alpha(0.85 * wd), if (wl.mode == .rain) "\u{F0597}" else "\u{F0E09}", .{ .alignment = .center });
+            if ((wl.mode == .aurora or wl.mode == .rain or wl.mode == .world) and wd > 0.3) {
+                _ = cv.text(cxp, y + ch / 2 + 16, 44 * wd, Color.hex(0xffffff).alpha(0.85 * wd), switch (wl.mode) {
+                    .rain => "\u{F0597}",
+                    .world => "\u{F0F2D}",
+                    else => "\u{F0E09}",
+                }, .{ .alignment = .center });
             } else if (wl.mode == .video and wd > 0.3) {
                 // 動画・GIF の印(再生ボタン)
                 _ = cv.text(cxp, y + ch - 22, 26 * wd, Color.hex(0xffffff).alpha(0.9 * wd), "\u{F040A}", .{ .alignment = .center, .glow = 6, .glow_color = Color.hex(0x000000).alpha(0.6) });

@@ -134,6 +134,10 @@ pub const Window = struct {
     }
 };
 
+/// 枠に渡す窓の矩形。full = 全画面(角も影も付けず、その下の窓の角を描かないためだけに使う)
+pub const Drop = struct { out: *WOut, r: [4]f32, full: bool = false };
+pub const MAX_DROPS = 16;
+
 pub const WOut = struct {
     wm: *Wm,
     obj: *c.struct_river_output_v1,
@@ -270,6 +274,9 @@ pub const Wm = struct {
     gap_in: f32 = 10,
     gap_out: f32 = 14,
     border: i32 = 3,
+    /// 見えている窓の矩形(グローバル、縁を含む、下から上の重なり順)。枠(frame_fs)が角を水滴のように丸め、影を落とす
+    drops: [MAX_DROPS]Drop = undefined,
+    drops_n: usize = 0,
     locked: bool = false,
     focus_counter: u64 = 0,
     theme_fading: bool = false,
@@ -1289,6 +1296,8 @@ pub const Wm = struct {
         var moving = false;
         const s = self.seat();
         const f = if (s) |ss| ss.focused else null;
+        // 窓の矩形(重なり順に並べ直すため、まず窓ごとに覚える)
+        var rects: [MAX_DROPS]?Drop = .{null} ** MAX_DROPS;
 
         for (self.windows.items) |w| {
             if (w.w == 0 or w.h == 0) continue; // まだ大きさが決まっていない
@@ -1351,6 +1360,9 @@ pub const Wm = struct {
             if (!show) continue;
             if (w.fullscreen) { // 全画面中の位置・clip はコンポジタ任せ
                 dropGrip(w);
+                if (w.out) |wo| if (dropIndex(self, w)) |k| {
+                    rects[k] = .{ .out = wo, .r = .{ @floatFromInt(wo.x), @floatFromInt(wo.y), @floatFromInt(wo.w), @floatFromInt(wo.h) }, .full = true };
+                };
                 continue;
             }
 
@@ -1374,7 +1386,13 @@ pub const Wm = struct {
                 const cy: i32 = @intFromFloat(@round((vh - bh) / 2));
                 c.river_window_v1_set_clip_box(w.obj, cx, cy, @max(1, @as(i32, @intFromFloat(@round(bw)))), @max(1, @as(i32, @intFromFloat(@round(bh)))));
             }
+            // たわむ絵・波紋が代わりに描かれている間は、枠も角を描かない
+            if (!(wobble.hides(w) or openfx.hides(w))) if (w.out) |wo| if (dropIndex(self, w)) |k| {
+                const b: f32 = @floatFromInt(self.border);
+                rects[k] = .{ .out = wo, .r = .{ @round(x + (vw - bw) / 2) - b, @round(y + (vh - bh) / 2) - b, @round(bw) + 2 * b, @round(bh) + 2 * b } };
+            };
         }
+        self.updateDrops(&rects, f);
         // 重なり順: タイル → 浮いている窓 → フォーカス中の浮いている窓
         for (self.windows.items) |w| if (!w.floating) if (w.node) |n| c.river_node_v1_place_top(n);
         for (self.windows.items) |w| if (w.floating and w != f) if (w.node) |n| c.river_node_v1_place_top(n);
@@ -1393,6 +1411,26 @@ pub const Wm = struct {
     pub fn themeChanged(self: *Wm) void {
         self.theme_fading = true;
         self.kick();
+    }
+
+    /// 窓の矩形を重なり順(タイル → 浮いた窓 → フォーカス中の浮いた窓 → 全画面)に並べ、変わったら枠を描き直す
+    fn updateDrops(self: *Wm, rects: *const [MAX_DROPS]?Drop, f: ?*Window) void {
+        var out: [MAX_DROPS]Drop = undefined;
+        var n: usize = 0;
+        for (0..4) |pass| for (self.windows.items[0..@min(self.windows.items.len, MAX_DROPS)], 0..) |w, i| {
+            const d = rects[i] orelse continue;
+            const p: usize = if (d.full) 3 else if (!w.floating) 0 else if (w == f) 2 else 1;
+            if (p != pass) continue;
+            out[n] = d;
+            n += 1;
+        };
+        const same = n == self.drops_n and for (out[0..n], self.drops[0..n]) |a, b| {
+            if (a.out != b.out or a.full != b.full or !std.mem.eql(f32, &a.r, &b.r)) break false;
+        } else true;
+        if (same) return;
+        @memcpy(self.drops[0..n], out[0..n]);
+        self.drops_n = n;
+        for (self.outputs.items) |wo| if (wo.ame) |o| if (o.frame) |fr| fr.schedule();
     }
 
     /// アニメーションを始める(次のフレームで manage→render を回す)
@@ -2133,4 +2171,9 @@ fn dropGrip(w: *Window) void {
     w.grip_surf = null;
     w.grip_buf = null;
     w.grip_size = .{ 0, 0 };
+}
+
+fn dropIndex(self: *Wm, w: *Window) ?usize {
+    for (self.windows.items, 0..) |x, i| if (x == w) return if (i < MAX_DROPS) i else null;
+    return null;
 }

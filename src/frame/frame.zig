@@ -903,6 +903,12 @@ pub const Frame = struct {
 
         // ---- 枠 ----
         sh.scale(S_);
+        // 窓の角を水滴のように(River 0.5 の内蔵 WM のとき。座標はこの出力のサーフェスの論理座標)
+        if (app.wm) |wm| for (wm.outputs.items) |wo| if (wo.ame == self.out) {
+            for (wm.drops[0..wm.drops_n]) |d| if (d.out == wo) {
+                sh.addWin(d.r[0] - @as(f32, @floatFromInt(wo.x)), d.r[1] - @as(f32, @floatFromInt(wo.y)), d.r[2], d.r[3], d.full);
+            };
+        };
         cv.frameBg(&sh);
         cv.save();
         cv.scaleAbout(0, 0, S_);

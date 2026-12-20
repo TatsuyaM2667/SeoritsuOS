@@ -361,8 +361,8 @@ fn handle(app: *App, line: []const u8, out: []u8) []const u8 {
             app.osd.show(.volume);
         }
     } else if (eq(u8, cmd, "wallpaper")) {
-        const mode: cfgmod.WallMode = if (eq(u8, arg, "aurora")) .aurora else if (eq(u8, arg, "rain")) .rain else .image;
-        if (arg.len == 0) return "error: wallpaper aurora|rain|<path>";
+        const mode: cfgmod.WallMode = if (eq(u8, arg, "aurora")) .aurora else if (eq(u8, arg, "rain")) .rain else if (eq(u8, arg, "world")) .world else .image;
+        if (arg.len == 0) return "error: wallpaper world|aurora|rain|<path>";
         for (app.outputs.items) |o| if (o.wall) |w| w.switchTo(mode, rest);
     } else if (eq(u8, cmd, "accent")) {
         if (eq(u8, arg, "reset")) theme.setAccent(app, null) else {

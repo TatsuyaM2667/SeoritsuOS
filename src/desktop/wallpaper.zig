@@ -559,6 +559,7 @@ pub const Wallpaper = struct {
             .ca = Color.hex(cfg.aurora_a),
             .cb = Color.hex(cfg.aurora_b),
             .cc = Color.hex(cfg.aurora_c),
+            .tod = timeOfDay(),
         }, cfg.blur);
         const fw: c_int = @intCast(s.width * @as(u32, @intCast(s.scale)));
         const fh: c_int = @intCast(s.height * @as(u32, @intCast(s.scale)));
@@ -623,7 +624,7 @@ fn statePath(buf: []u8) ?[]const u8 {
     return @import("ame_lib").paths.stateFile(buf, "wallpaper");
 }
 
-/// 1 行目: aurora|rain|image、2 行目: 画像のパス
+/// 1 行目: aurora|rain|world|image|video、2 行目: 画像のパス
 pub fn saveChoice(mode: cfgmod.WallMode, path: []const u8) void {
     var pb: [512]u8 = undefined;
     const p = statePath(&pb) orelse return;
@@ -644,8 +645,15 @@ fn loadSaved(buf: []u8) ?Saved {
     var it = std.mem.splitScalar(u8, buf[0..n], '\n');
     const m = it.next() orelse return null;
     const path = it.next() orelse "";
-    const mode: cfgmod.WallMode = if (std.mem.eql(u8, m, "rain")) .rain else if (std.mem.eql(u8, m, "image")) .image else if (std.mem.eql(u8, m, "video")) .video else if (std.mem.eql(u8, m, "aurora")) .aurora else return null;
+    const mode = std.meta.stringToEnum(cfgmod.WallMode, m) orelse return null;
     // 画像が消えていたら保存内容は使わない
     if ((mode == .image or mode == .video) and std.fs.cwd().access(path, .{}) == error.FileNotFound) return null;
     return .{ .mode = mode, .path = path };
+}
+
+/// 今の時刻(0〜24、分まで)。AME_WORLD_HOUR で固定できる(星の海の朝・昼・夕・夜を試すため)
+fn timeOfDay() f32 {
+    if (std.posix.getenv("AME_WORLD_HOUR")) |v| if (std.fmt.parseFloat(f32, v)) |h| return h else |_| {};
+    const tm = @import("bar.zig").localTime();
+    return @as(f32, @floatFromInt(tm.tm_hour)) + @as(f32, @floatFromInt(tm.tm_min)) / 60.0;
 }

@@ -195,6 +195,8 @@ pub fn applyUser(app: *App) void {
     var cmd_buf: [400]u8 = undefined;
     const cmd = if (std.mem.eql(u8, mode, "rain"))
         "wallpaper rain"
+    else if (std.mem.eql(u8, mode, "world"))
+        "wallpaper world"
     else if (std.mem.eql(u8, mode, "image") or std.mem.eql(u8, mode, "video")) blk: {
         var ib: [320]u8 = undefined;
         const img = std.fmt.bufPrintZ(&ib, "{s}/{s}/wallpaper.bmp", .{ shareRoot(), u }) catch break :blk "wallpaper aurora";

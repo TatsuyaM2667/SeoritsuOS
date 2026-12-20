@@ -231,6 +231,7 @@ const wall_fs =
     \\uniform vec3 u_ca; uniform vec3 u_cb; uniform vec3 u_cc;
     \\uniform int u_trans;          // 0=波紋 1=円 2=斜めワイプ 3=短冊
     \\uniform vec2 u_origin;        // 円の中心(uv、下が 0)
+    \\uniform float u_tod;          // 時刻(0〜24。星の海の朝・昼・夕・夜)
     \\out vec4 o;
     \\float h21(vec2 p){ p = fract(p * vec2(233.34, 851.73)); p += dot(p, p + 23.45); return fract(p.x * p.y); }
     \\float noise(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3.0-2.0*f);
@@ -240,6 +241,141 @@ const wall_fs =
     \\  float ra = u_res.x / u_res.y, ia = sz.x / max(sz.y, 1.0);
     \\  vec2 k = ra > ia ? vec2(1.0, ia / ra) : vec2(ra / ia, 1.0);
     \\  return texture(s, (uv - 0.5) * k + 0.5).rgb;
+    \\}
+    \\// 星の海: 空と海が地平線で出会う世界。時刻(u_tod)で朝・昼・夕・夜が移り、海は空を映して波でゆらぐ。
+    \\// 夜は星・天の川・オーロラ・流れ星、海には光る粒。画面全体を水滴と光の粒がゆっくり昇っていく
+    \\const float HZ = 0.40;
+    \\const float TAU = 6.2831853;
+    \\float sunEl(){ return -cos(u_tod / 24.0 * TAU); }
+    \\vec2 sunPos(){ return vec2(0.12 + 0.76 * clamp((u_tod - 5.0) / 14.0, 0.0, 1.0), HZ + sunEl() * 0.62); }
+    \\vec2 moonPos(){ float m = mod(u_tod + 7.0, 24.0); return vec2(0.12 + 0.76 * clamp((m - 5.0) / 14.0, 0.0, 1.0), HZ - sunEl() * 0.5 + 0.05); }
+    \\vec3 sky(vec2 uv, float t){
+    \\  float el = sunEl();
+    \\  float night = smoothstep(0.05, -0.3, el);
+    \\  float dusk = exp(-el * el * 12.0);
+    \\  float day = smoothstep(-0.05, 0.45, el);
+    \\  float ar = u_res.x / u_res.y;
+    \\  float h = clamp((uv.y - HZ) / (1.0 - HZ), 0.0, 1.0);
+    \\  vec3 zen = mix(vec3(0.008, 0.016, 0.055), vec3(0.14, 0.34, 0.76), day);
+    \\  vec3 hor = mix(vec3(0.05, 0.08, 0.22), vec3(0.60, 0.80, 0.98), day);
+    \\  hor = mix(hor, vec3(1.0, 0.50, 0.28), dusk * 0.85);
+    \\  zen = mix(zen, vec3(0.10, 0.09, 0.30), dusk * 0.6);
+    \\  vec3 col = mix(hor, zen, pow(h, 0.55));
+    \\  col += vec3(0.55, 0.20, 0.45) * dusk * exp(-h * 5.0) * 0.35;
+    \\  // 星(2 段の大きさ)と天の川
+    \\  for (int l = 0; l < 2; l++) {
+    \\    vec2 g = uv * u_res / (4.0 + 5.0 * float(l)) + float(l) * 17.0;
+    \\    vec2 id = floor(g);
+    \\    float s = h21(id);
+    \\    if (s > 0.972 - 0.01 * float(l)) {
+    \\      vec2 sp = vec2(h21(id + 3.1), h21(id + 5.7));
+    \\      float d = length(fract(g) - sp) * (5.0 - float(l));
+    \\      float tw = 0.55 + 0.45 * sin(t * (1.0 + s * 2.0) + s * 90.0);
+    \\      vec3 sc = mix(vec3(0.7, 0.82, 1.0), vec3(1.0, 0.9, 0.75), h21(id + 9.0));
+    \\      col += sc * smoothstep(1.2, 0.0, d) * tw * night * smoothstep(0.0, 0.12, h) * (0.6 + 0.8 * float(l));
+    \\    }
+    \\  }
+    \\  float mw = fbm(vec2((uv.x * ar + uv.y * 0.9) * 2.2, (uv.y - uv.x * 0.35) * 7.0));
+    \\  float band = exp(-pow((uv.y - 0.25 - uv.x * 0.55) * 3.2, 2.0));
+    \\  col += mix(u_cb, vec3(0.75, 0.65, 0.9), 0.5) * pow(mw, 2.4) * band * night * 0.55 * smoothstep(0.0, 0.2, h);
+    \\  // オーロラ(夜だけ、地平線の上に 2 枚)
+    \\  for (int i = 0; i < 2; i++) {
+    \\    float fi = float(i);
+    \\    float x = uv.x * ar * 0.8 + fi * 2.3;
+    \\    float yc = HZ + 0.20 + 0.10 * fi + 0.16 * (fbm(vec2(x * 0.5 + t * 0.010 * (1.0 + fi), fi * 5.0)) - 0.5);
+    \\    float d = uv.y - yc;
+    \\    float curtain = d > 0.0 ? exp(-d * (5.0 + fi * 3.0)) : exp(-d * d * 600.0);
+    \\    float rays = pow(fbm(vec2(x * 10.0 + t * 0.035, fi * 7.0)), 1.7) * 1.9;
+    \\    col += mix(u_ca, u_cc, clamp(d * 3.0 + fi * 0.4, 0.0, 1.0)) * curtain * rays * (0.42 - 0.14 * fi) * night;
+    \\  }
+    \\  // 雲の筋: 昼は白、夕方は下から照らされた橙、夜は月明かりの縁
+    \\  float cl = fbm(vec2(uv.x * ar * 1.6 + t * 0.004, h * 7.0 + 3.0));
+    \\  float cm = smoothstep(0.56, 0.82, cl) * exp(-h * 2.5) * smoothstep(0.0, 0.05, h);
+    \\  vec3 cc = mix(vec3(0.05, 0.07, 0.16), vec3(0.95, 0.96, 1.0), day);
+    \\  cc = mix(cc, vec3(1.0, 0.55, 0.42), dusk * 0.8);
+    \\  col = mix(col, cc, cm * 0.55);
+    \\  // 太陽と月
+    \\  vec2 sp = sunPos();
+    \\  float ds = length((uv - sp) * vec2(ar, 1.0));
+    \\  col += vec3(1.0, 0.88, 0.62) * smoothstep(0.034, 0.028, ds) * (1.0 - night);
+    \\  col += vec3(1.0, 0.60, 0.32) * exp(-ds * 7.0) * (0.25 * day + 0.7 * dusk);
+    \\  vec2 mp = moonPos();
+    \\  float dm = length((uv - mp) * vec2(ar, 1.0));
+    \\  float crescent = smoothstep(0.022, 0.018, dm) * smoothstep(0.016, 0.022, length((uv - mp - vec2(0.006 / ar, 0.004)) * vec2(ar, 1.0)));
+    \\  col += vec3(0.85, 0.9, 1.0) * (crescent + exp(-dm * 14.0) * 0.12) * night;
+    \\  // 流れ星(夜、9 秒に 1 つ)
+    \\  float slot = floor(t / 9.0);
+    \\  float ft = fract(t / 9.0);
+    \\  if (night > 0.3 && ft < 0.14 && h21(vec2(slot, 4.2)) > 0.3) {
+    \\    vec2 a = vec2(0.15 + 0.7 * h21(vec2(slot, 1.0)), 0.75 + 0.2 * h21(vec2(slot, 2.0)));
+    \\    vec2 dir = normalize(vec2(0.8 * sign(h21(vec2(slot, 3.0)) - 0.5), -0.55));
+    \\    vec2 head = a + dir * ft * 3.0;
+    \\    vec2 q = (uv - head) * vec2(ar, 1.0);
+    \\    vec2 dd = dir * vec2(ar, 1.0);
+    \\    float along = dot(q, -normalize(dd));
+    \\    float side = length(q + normalize(dd) * along);
+    \\    col += vec3(0.85, 0.92, 1.0) * smoothstep(0.003, 0.0, side) * smoothstep(0.18, 0.0, along) * step(0.0, along) * (1.0 - ft / 0.14) * night;
+    \\  }
+    \\  return col;
+    \\}
+    \\vec3 world(vec2 uv, float t){
+    \\  float ar = u_res.x / u_res.y;
+    \\  float el = sunEl();
+    \\  float night = smoothstep(0.05, -0.3, el);
+    \\  float dusk = exp(-el * el * 12.0);
+    \\  vec3 col;
+    \\  if (uv.y >= HZ) {
+    \\    col = sky(uv, t);
+    \\  } else {
+    \\    // 海: 遠くほど波が細かい(遠近)。空を上下に映し、波で横にゆらす
+    \\    float depth = (HZ - uv.y) / HZ;
+    \\    vec2 pv = vec2((uv.x - 0.5) * ar / (depth + 0.03), 1.0 / (depth + 0.03));
+    \\    float w = fbm(pv * vec2(0.9, 0.35) + vec2(t * 0.05, -t * 0.12)) - 0.5;
+    \\    vec2 ruv = vec2(uv.x + w * 0.035 * depth, HZ + (HZ - uv.y) * 0.95 + w * 0.02 * depth);
+    \\    col = sky(ruv, t) * mix(0.85, 0.32, pow(depth, 0.7));
+    \\    col = mix(col, vec3(0.0, 0.03, 0.08), depth * 0.45);
+    \\    // 太陽・月の光の道(きらめき)
+    \\    float lx = mix(moonPos().x, sunPos().x, 1.0 - night);
+    \\    float path = exp(-pow((uv.x - lx) * ar * (3.0 + depth * 4.0), 2.0));
+    \\    float gl = pow(noise(pv * vec2(2.5, 0.8) + vec2(0.0, t * 0.6)), 6.0) * 6.0;
+    \\    col += mix(vec3(0.75, 0.85, 1.0) * 0.5, vec3(1.0, 0.65, 0.35), dusk) * path * gl * (1.0 - depth * 0.6);
+    \\    // 水の中の光る粒(夜ほど明るく、ゆっくり明滅)
+    \\    vec2 g = vec2(uv.x * ar * 26.0, uv.y * 30.0) + vec2(t * 0.05, 0.0);
+    \\    vec2 id = floor(g);
+    \\    float hh = h21(id + 31.0);
+    \\    if (hh > 0.93) {
+    \\      float d = length(fract(g) - 0.5 - (vec2(h21(id), h21(id + 2.0)) - 0.5) * 0.4);
+    \\      float pulse = 0.5 + 0.5 * sin(t * (0.6 + hh) + hh * 50.0);
+    \\      col += mix(u_ca, vec3(0.4, 0.9, 1.0), 0.5) * smoothstep(0.22, 0.0, d) * pulse * (0.25 + 0.6 * night) * (1.0 - depth * 0.5);
+    \\    }
+    \\  }
+    \\  // 地平線の光の線
+    \\  col += mix(vec3(0.5, 0.7, 1.0), vec3(1.0, 0.7, 0.45), dusk) * exp(-abs(uv.y - HZ) * u_res.y / 2.5) * 0.35;
+    \\  // 昇っていく水滴と光の粒(手前ほど大きく速い)
+    \\  vec2 px = uv * u_res;
+    \\  for (int l = 0; l < 3; l++) {
+    \\    float fl = float(l);
+    \\    float sz = 90.0 + 70.0 * fl;
+    \\    vec2 g = px / sz + vec2(fl * 7.3, -t * (0.035 + 0.03 * fl));
+    \\    vec2 id = floor(g);
+    \\    float hh = h21(id + fl * 13.0);
+    \\    if (hh < 0.80) continue;
+    \\    vec2 f = fract(g) - 0.5 - (vec2(h21(id + 1.7), h21(id + 9.2)) - 0.5) * 0.3;
+    \\    f.x += 0.06 * sin(t * 0.5 + hh * 40.0);
+    \\    float r = 0.06 + 0.12 * h21(id + 4.4);
+    \\    float d = length(f);
+    \\    if (hh > 0.93) {
+    \\      // 光の粒(ぼけた水色の玉)
+    \\      col += vec3(0.35, 0.85, 1.0) * smoothstep(r * 1.6, 0.0, d) * 0.10 * (0.6 + 0.4 * sin(t + hh * 20.0));
+    \\    } else {
+    \\      // 水滴: 縁が光り、中は少し明るく、左上にハイライト
+    \\      float rim = smoothstep(0.012, 0.0, abs(d - r)) * 0.22;
+    \\      float body = smoothstep(r, r * 0.6, d) * 0.035;
+    \\      float hl = smoothstep(r * 0.35, 0.0, length(f - vec2(-0.4, 0.4) * r)) * 0.35;
+    \\      col += mix(vec3(0.75, 0.88, 1.0), col * 2.0 + 0.1, 0.3) * (rim + body + hl) * (1.0 - 0.25 * fl);
+    \\    }
+    \\  }
+    \\  return col;
     \\}
     \\vec3 aurora(vec2 uv, float t){
     \\  vec3 col = mix(vec3(0.006, 0.012, 0.040), vec3(0.025, 0.05, 0.13), uv.y);
@@ -318,6 +454,7 @@ const wall_fs =
     \\vec3 scene(int mode, vec2 uv, sampler2D s, vec2 sz){
     \\  if (mode == 0) return aurora(uv, u_time);
     \\  if (mode == 1) return rain(uv, u_time);
+    \\  if (mode == 4) return world(uv, u_time);
     \\  return cover(s, sz, vec2(uv.x, 1.0 - uv.y));
     \\}
     \\// 新しい壁紙: 少し拡大した状態から元の大きさへ落ち着く(着地感)
@@ -400,6 +537,7 @@ const frame_fs =
     \\uniform vec4 u_hole; uniform float u_hole_r;
     \\uniform vec4 u_box[14]; uniform vec2 u_boxp[14]; uniform int u_n;
     \\uniform vec4 u_tint; uniform vec4 u_rim; uniform vec4 u_sheen; uniform float u_shadow; uniform float u_sparkle;
+    \\uniform vec4 u_win[16]; uniform int u_nw;
     \\out vec4 o;
     \\float sdBox(vec2 p, vec2 b, float r){ r = min(r, min(b.x, b.y)); vec2 q = abs(p) - b + r; return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r; }
     \\float smin(float a, float b, float k){ if (k <= 0.01) return min(a, b); float h = max(k - abs(a - b), 0.0) / k; return min(a, b) - h * h * k * 0.25; }
@@ -416,14 +554,58 @@ const frame_fs =
     \\  }
     \\  return m;
     \\}
+    \\// 窓を水滴に: River は窓の角を透かせないので、上に重なるこの面で角を「窓の後ろの壁紙(ぼかし)」で塗って丸く見せ、
+    \\// 縁に水の表面張力のような光(左上から照らす)、外に柔らかい影を落とす。重なり順の上から見て最初に当たった窓だけを扱い、
+    \\// 角の外がほかの窓に重なる所は塗らない(下の窓を隠してしまうため)。戻り値は乗算済みの色
+    \\const float DROP_R = 22.0;
+    \\vec4 drops(vec2 p, float px){
+    \\  float shade = 0.0;
+    \\  for (int i = 15; i >= 0; i--) {
+    \\    if (i >= u_nw) continue;
+    \\    vec4 b = u_win[i];
+    \\    bool full = b.w < 0.0;
+    \\    vec2 hs = vec2(b.z, abs(b.w)) * 0.5;
+    \\    vec2 q = p - (b.xy + hs);
+    \\    float sq = sdBox(q, hs, 0.0);
+    \\    float r = full ? 0.0 : min(DROP_R, min(hs.x, hs.y) * 0.5);
+    \\    float d = sdBox(q, hs, r);
+    \\    if (sq > 0.0) {                            // この窓の外: 影だけ(上の窓から順に重ねる)
+    \\      if (!full) shade = max(shade, exp(-d / 12.0) * 0.34 * smoothstep(0.0, 2.0, d));
+    \\      continue;
+    \\    }
+    \\    if (full) return vec4(0.0);
+    \\    vec4 o2 = vec4(0.0, 0.004, 0.015, 1.0) * shade;
+    \\    if (d > -0.5 * px) {                       // 丸めた角の外: 下にほかの窓が無ければ壁紙で塗る
+    \\      for (int j = 0; j < 16; j++) {
+    \\        if (j >= u_nw || j == i) continue;
+    \\        vec4 c2 = u_win[j]; vec2 h2 = vec2(c2.z, abs(c2.w)) * 0.5;
+    \\        if (sdBox(p - (c2.xy + h2), h2, 0.0) < 0.0) return o2;
+    \\      }
+    \\      vec2 uv = vec2((u_origin.x + p.x) / u_output.x, 1.0 - (u_origin.y + p.y) / u_output.y);
+    \\      float cov = clamp(d / px + 0.5, 0.0, 1.0);
+    \\      vec3 bg = texture(u_blur, uv).rgb * (1.0 - 0.6 * exp(-d / 5.0) * 0.5);
+    \\      return vec4(bg, 1.0) * cov + o2 * (1.0 - cov);
+    \\    }
+    \\    // 縁の光: 左上ほど明るい細い線と、反対側(右下)の内側にかすかな屈折の光
+    \\    vec2 e = vec2(0.75, 0.0);
+    \\    vec2 n = normalize(vec2(sdBox(q + e.xy, hs, r) - sdBox(q - e.xy, hs, r), sdBox(q + e.yx, hs, r) - sdBox(q - e.yx, hs, r)) + 1e-5);
+    \\    float facing = dot(n, normalize(vec2(-0.55, -0.85)));
+    \\    float line = exp(-pow((d + 1.0) / 1.0, 2.0)) * (0.16 + 0.55 * max(facing, 0.0));
+    \\    float caustic = exp(-(-d) / 7.0) * 0.10 * max(-facing, 0.0);
+    \\    vec3 tint = mix(vec3(1.0), vec3(0.62, 0.86, 1.0), 0.5);
+    \\    return vec4(tint, 1.0) * (line + caustic) + o2 * (1.0 - line - caustic);
+    \\  }
+    \\  return vec4(0.0, 0.004, 0.015, 1.0) * shade;
+    \\}
     \\void main(){
     \\  vec2 p = vec2(v_uv.x, 1.0 - v_uv.y) * u_size;
     \\  float m = scene(p);
     \\  float px = 1.0 / u_scale;
-    \\  if (m > 36.0) discard;                       // 枠から遠い(窓の領域): 何も描かない
+    \\  vec4 wo = u_nw > 0 ? drops(p, px) : vec4(0.0);
+    \\  if (m > 36.0) { if (wo.a <= 0.0) discard; o = wo; return; }   // 枠から遠い(窓の領域)
     \\  float a = clamp(0.5 - m / px, 0.0, 1.0);
     \\  float sh = u_shadow * exp(-max(m, 0.0) / 8.0) * (1.0 - a);   // 窓側に落ちる柔らかい影
-    \\  if (a <= 0.0) { o = vec4(0.0, 0.005, 0.02, 1.0) * sh; return; }
+    \\  if (a <= 0.0) { vec4 s2 = vec4(0.0, 0.005, 0.02, 1.0) * sh; o = s2 + wo * (1.0 - s2.a); return; }
     \\  vec2 e = vec2(0.75, 0.0);
     \\  vec2 n = normalize(vec2(scene(p + e.xy) - scene(p - e.xy), scene(p + e.yx) - scene(p - e.yx)) + 1e-5);
     \\  float frost = clamp(u_frost, 0.0, 1.0);
@@ -460,7 +642,8 @@ const frame_fs =
     \\      col += vec3(0.8, 0.9, 1.0) * pow(max(0.0, 1.0 - length(p - star) / 1.5), 2.0) * tw * u_sparkle;
     \\    }
     \\  }
-    \\  o = vec4(col, 1.0) * a + vec4(0.0, 0.005, 0.02, 1.0) * sh;
+    \\  vec4 fo = vec4(col, 1.0) * a + vec4(0.0, 0.005, 0.02, 1.0) * sh;
+    \\  o = fo + wo * (1.0 - fo.a);
     \\}
 ;
 
@@ -829,6 +1012,8 @@ pub const WallParams = struct {
     ca: Color,
     cb: Color,
     cc: Color,
+    /// 時刻(0〜24。星の海)
+    tod: f32 = 21,
 };
 
 /// 1つの出力の壁紙と、そのブラー済みテクスチャ。
@@ -865,6 +1050,7 @@ pub const Backdrop = struct {
         c.glUniform3f(c.glGetUniformLocation(P, "u_cc"), p.cc.r, p.cc.g, p.cc.b);
         c.glUniform1i(c.glGetUniformLocation(P, "u_trans"), p.trans);
         c.glUniform2f(c.glGetUniformLocation(P, "u_origin"), p.origin[0], p.origin[1]);
+        c.glUniform1f(c.glGetUniformLocation(P, "u_tod"), p.tod);
         c.glActiveTexture(c.GL_TEXTURE3);
         c.glBindTexture(c.GL_TEXTURE_2D, if (p.img != 0) p.img else gpu.black_tex);
         c.glActiveTexture(c.GL_TEXTURE4);
@@ -1204,6 +1390,8 @@ pub const Canvas = struct {
         c.glUniform1f(c.glGetUniformLocation(P, "u_shadow"), sh.shadow);
         c.glUniform1f(c.glGetUniformLocation(P, "u_sparkle"), sh.sparkle);
         c.glUniform1f(c.glGetUniformLocation(P, "u_frost"), sh.frost);
+        c.glUniform4fv(c.glGetUniformLocation(P, "u_win"), @intCast(sh.nw), @ptrCast(&sh.wins));
+        c.glUniform1i(c.glGetUniformLocation(P, "u_nw"), @intCast(sh.nw));
         c.glUniform1i(c.glGetUniformLocation(P, "u_clear"), 5);
         c.glActiveTexture(c.GL_TEXTURE5);
         c.glBindTexture(c.GL_TEXTURE_2D, self.clear_tex);
@@ -1434,6 +1622,15 @@ pub const FrameShape = struct {
     sparkle: f32 = 0.6,
     /// 0 = 液体ガラス・1 = すりガラス(theme の glass)
     frost: f32 = 0,
+    /// 窓の矩形(下から上の重なり順。論理座標)。角を水滴のように丸め、縁に光、外に影。w = -1 は全画面(隠すだけ)
+    wins: [16][4]f32 = undefined,
+    nw: usize = 0,
+
+    pub fn addWin(self: *FrameShape, x: f32, y: f32, w: f32, h: f32, full: bool) void {
+        if (self.nw >= self.wins.len) return;
+        self.wins[self.nw] = .{ x, y, w, if (full) -h else h };
+        self.nw += 1;
+    }
 
     /// 仮想座標で組んだ形を表示倍率に合わせて拡大する
     pub fn scale(self: *FrameShape, s: f32) void {

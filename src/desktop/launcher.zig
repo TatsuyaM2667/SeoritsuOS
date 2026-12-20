@@ -268,6 +268,7 @@ pub const Launcher = struct {
 
     fn scanWalls(self: *Launcher) void {
         const a = self.arena.allocator();
+        self.walls.append(.{ .name = "星の海(ライブ)", .path = "", .mode = .world }) catch {};
         self.walls.append(.{ .name = "オーロラ(ライブ)", .path = "", .mode = .aurora }) catch {};
         self.walls.append(.{ .name = "雨(ライブ)", .path = "", .mode = .rain }) catch {};
         const home = std.posix.getenv("HOME") orelse return;
@@ -1213,8 +1214,23 @@ pub const Launcher = struct {
                 // ライブ壁紙(またはサムネイル待ち)はそれらしいグラデーション
                 const a = Color.hex(app.cfg.aurora_a);
                 const b = Color.hex(app.cfg.aurora_b);
-                cv.rectGrad(tx, y, tw, th, 12, if (wl.mode == .rain) Color.hex(0x1b2a55) else b.alpha(0.8), if (wl.mode == .rain) Color.hex(0x070b18) else a.alpha(0.6));
-                _ = cv.text(tx + tw / 2, y + th / 2 + 10, 26, Color.hex(0xffffff).alpha(0.85), if (wl.mode == .rain) "\u{F0597}" else if (wl.mode == .aurora) "\u{F0E09}" else "\u{F02E9}", .{ .alignment = .center });
+                const top = switch (wl.mode) {
+                    .rain => Color.hex(0x1b2a55),
+                    .world => Color.hex(0x24305e),
+                    else => b.alpha(0.8),
+                };
+                const bot = switch (wl.mode) {
+                    .rain => Color.hex(0x070b18),
+                    .world => Color.hex(0x0a1430),
+                    else => a.alpha(0.6),
+                };
+                cv.rectGrad(tx, y, tw, th, 12, top, bot);
+                _ = cv.text(tx + tw / 2, y + th / 2 + 10, 26, Color.hex(0xffffff).alpha(0.85), switch (wl.mode) {
+                    .rain => "\u{F0597}",
+                    .aurora => "\u{F0E09}",
+                    .world => "\u{F0F2D}",
+                    else => "\u{F02E9}",
+                }, .{ .alignment = .center });
             }
             _ = cv.text(tx + tw / 2, y + th + 20, 12, txt, wl.name, .{ .alignment = .center, .max_w = tw });
             cv.restore();

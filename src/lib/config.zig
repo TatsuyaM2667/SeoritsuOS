@@ -13,7 +13,8 @@
 // 未知のキーは警告して無視(古い設定でも起動できるように)。
 const std = @import("std");
 
-pub const WallMode = enum(c_int) { aurora = 0, rain = 1, image = 2, video = 3 };
+/// world = 星の海(空と海が地平線で出会う世界。時刻で朝・昼・夕・夜が移る)
+pub const WallMode = enum(c_int) { aurora = 0, rain = 1, image = 2, video = 3, world = 4 };
 pub const BarPos = enum { top, bottom };
 
 /// 画面の四隅(ホーム画面のウィジェットの置き場所)
@@ -131,7 +132,7 @@ pub const Config = struct {
     clock_24h: bool = true,
     show_seconds: bool = false,
     // wallpaper
-    wall_mode: WallMode = .aurora,
+    wall_mode: WallMode = .world,
     wall_image: Str = .{},
     wall_fps: f32 = 30,
     wall_battery_fps: f32 = 12,
@@ -495,7 +496,7 @@ fn apply(cfg: *Config, sec: []const u8, key: []const u8, val: []const u8, diag: 
         } else ok = false;
     } else if (eq(u8, sec, "wallpaper")) {
         if (eq(u8, key, "mode")) {
-            cfg.wall_mode = if (eq(u8, val, "rain")) .rain else if (eq(u8, val, "image")) .image else if (eq(u8, val, "video")) .video else .aurora;
+            cfg.wall_mode = std.meta.stringToEnum(WallMode, val) orelse .aurora;
         } else if (eq(u8, key, "image")) {
             cfg.wall_image.set(val);
         } else if (eq(u8, key, "fps")) {
