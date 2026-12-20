@@ -22,6 +22,7 @@ pub const claudehooks = @import("claudehooks.zig");
 pub const intel = @import("intel.zig");
 pub const track = @import("track.zig");
 pub const elect = @import("elect.zig");
+pub const citydata = @import("citydata.zig");
 pub const plateau = @import("plateau.zig");
 pub const hazard = @import("hazard.zig");
 
@@ -48,6 +49,7 @@ test {
     _ = intel;
     _ = track;
     _ = elect;
+    _ = citydata;
     _ = plateau;
     _ = hazard;
 }

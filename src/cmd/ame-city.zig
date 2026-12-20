@@ -2,7 +2,12 @@
 // ame-shell が都市の画面を出している間だけ起動し、戻したら止める。見ている場所は ame-shell が $XDG_RUNTIME_DIR/ame-city.view に「緯度 経度」で書く。
 // どれも鍵の要らない公開データ:
 //   {"k":"bldg","m":メッシュ,"path":…,"n":数}  PLATEAU の CityGML(地域メッシュ 1km ごと)の建物の足元と高さ。手元に .pbl で置き、2 回目からはそれを使う
-//   {"k":"net","path":…,"st":[[緯度,経度,"駅名"],…]}  OpenStreetMap(Overpass)の道路・線路(.pnt で手元に。7 日使う)
+//   {"k":"net","path":…,"d":{"st":[[緯度,経度,駅名,会社]],"pl":[[緯度,経度,名前,種類,ドメイン]],"rv":[[川の名前,緯度,経度]]}}
+//                          OpenStreetMap(Overpass)の道路・線路・川と、駅・名前のある建物(.pnt と .json で手元に。7 日使う)
+//   {"k":"logo","d":ドメイン,"path":…}  会社・施設のサイトのアイコン(PNG)
+//   {"k":"news","n":[…]}   その都市の事件・事故・火事(Google ニュース。見出しの地名から場所を当てる。10 分ごと)
+//   {"k":"delay","d":[…]}  その地方の鉄道の運行情報(Yahoo!路線情報。5 分ごと)
+//   {"k":"cam","c":[…]}    その都市のライブカメラ(YouTube の生配信。縮小画像と 360p の映像の URL)
 //   {"k":"train","tr":[…]}  都営地下鉄の今いる駅間(ODPT の公開 API。東京の辺りだけ。30 秒ごと)
 //   {"k":"bus","bs":[…]}    都営バスの今いる停留所間(同じ。見ている辺りだけ)
 //   {"k":"traffic","p":[…]} 国道の観測点の 5 分間の交通量(JARTIC。約 20 分遅れ。5 分ごと)
@@ -11,6 +16,7 @@
 // 親が終わる(pipe が閉じる)と、待っている間でもすぐ終わる。
 const std = @import("std");
 const plateau = @import("ame_lib").plateau;
+const citydata = @import("ame_lib").citydata;
 
 const UA = "Mozilla/5.0 (X11; Linux x86_64) ame-intel";
 var out_mu: std.Thread.Mutex = .{};
@@ -28,11 +34,18 @@ pub fn main() !void {
     }
     view_lat = try std.fmt.parseFloat(f64, args[1]);
     view_lon = try std.fmt.parseFloat(f64, args[2]);
+    // 都道府県・市区町村の名前(ニュース・運行情報・ライブカメラを探すのに使う)
+    if (args.len >= 5) {
+        pref_name = args[3];
+        city_name = args[4];
+    }
     const th = try std.Thread.spawn(.{}, buildingsLoop, .{});
     th.detach();
+    (try std.Thread.spawn(.{}, logosLoop, .{})).detach();
+    (try std.Thread.spawn(.{}, camsLoop, .{})).detach();
 
     var arena = std.heap.ArenaAllocator.init(g);
-    var due = [_]i64{0} ** 6;
+    var due = [_]i64{0} ** 8;
     var net_at: [2]f64 = .{ 999, 999 };
     var odpt = Odpt{ .ar = std.heap.ArenaAllocator.init(g) };
     while (true) {
@@ -63,6 +76,19 @@ pub fn main() !void {
         if (now >= due[3]) {
             due[3] = now + 10;
             planes(a, lat, lon) catch {};
+        }
+        // ニュースは道(地名)を読んだあとに。運行情報は 5 分ごと
+        if (now >= due[5] and net_at[0] != 999) {
+            due[5] = now + 600;
+            news(a) catch {
+                due[5] = now + 120;
+            };
+        }
+        if (now >= due[6]) {
+            due[6] = now + 300;
+            delays(a) catch {
+                due[6] = now + 120;
+            };
         }
         if (now >= due[4]) {
             due[4] = now + 600;
@@ -221,6 +247,12 @@ fn railKind(h: []const u8) ?u8 {
     return null;
 }
 
+/// 地名(駅・建物・川)と座標。ニュースの場所当てに使う(network が書き、本の糸が読む)
+const Name = struct { lat: f64, lon: f64, name: []const u8 };
+var names_ar = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+var names: std.ArrayList(Name) = std.ArrayList(Name).init(std.heap.page_allocator);
+var names_mu: std.Thread.Mutex = .{};
+
 fn network(a: std.mem.Allocator, lat: f64, lon: f64) bool {
     const R = 2500.0;
     const dla = R / plateau.M_PER_DEG_LAT;
@@ -229,21 +261,62 @@ fn network(a: std.mem.Allocator, lat: f64, lon: f64) bool {
     const dir = cacheDir(&db) catch return false;
     std.fs.cwd().makePath(dir) catch {};
     const key = plateau.meshOf(lat, lon);
-    const path = std.fmt.allocPrint(a, "{s}/net-{d}.pnt", .{ dir, key }) catch return false;
-    const spath = std.fmt.allocPrint(a, "{s}/net-{d}.json", .{ dir, key }) catch return false;
+    // net3: 駅の会社・建物の名前と種類・川も入れた形(前の net- は使わない)
+    const path = std.fmt.allocPrint(a, "{s}/net3-{d}.pnt", .{ dir, key }) catch return false;
+    const spath = std.fmt.allocPrint(a, "{s}/net3-{d}.json", .{ dir, key }) catch return false;
     const fresh = if (std.fs.cwd().statFile(path)) |st| std.time.nanoTimestamp() - st.mtime < 7 * 24 * 3600 * std.time.ns_per_s else |_| false;
     if (!fresh) {
-        const q = std.fmt.allocPrint(a, "[out:json][timeout:90];(way[\"highway\"~\"^(motorway|trunk|primary|secondary|tertiary|residential|unclassified)$\"]({d:.5},{d:.5},{d:.5},{d:.5});way[\"railway\"~\"^(rail|subway|light_rail|monorail|tram)$\"]({d:.5},{d:.5},{d:.5},{d:.5});node[\"railway\"=\"station\"]({d:.5},{d:.5},{d:.5},{d:.5}););out geom;", .{ lat - dla, lon - dlo, lat + dla, lon + dlo, lat - dla, lon - dlo, lat + dla, lon + dlo, lat - dla, lon - dlo, lat + dla, lon + dlo }) catch return false;
+        var bb: [96]u8 = undefined;
+        const b = std.fmt.bufPrint(&bb, "({d:.5},{d:.5},{d:.5},{d:.5})", .{ lat - dla, lon - dlo, lat + dla, lon + dlo }) catch return false;
+        // 道・線路・川・駅は形ごと、名前のある建物・施設は真ん中の点とタグだけ
+        const q = std.mem.concat(a, u8, &.{
+            "[out:json][timeout:120];(",
+            "way[\"highway\"~\"^(motorway|trunk|primary|secondary|tertiary|residential|unclassified)$\"]",
+            b,
+            ";",
+            "way[\"railway\"~\"^(rail|subway|light_rail|monorail|tram)$\"]",
+            b,
+            ";",
+            "way[\"waterway\"~\"^(river|canal)$\"]",
+            b,
+            ";",
+            "node[\"railway\"=\"station\"]",
+            b,
+            ";",
+            ");out geom;(",
+            "nwr[\"name\"][\"amenity\"~\"^(hospital|school|university|college|police|fire_station|townhall|library|theatre|cinema|embassy|courthouse)$\"]",
+            b,
+            ";",
+            "nwr[\"name\"][\"tourism\"~\"^(museum|hotel|attraction|gallery)$\"]",
+            b,
+            ";",
+            "nwr[\"name\"][\"shop\"~\"^(mall|department_store)$\"]",
+            b,
+            ";",
+            "nwr[\"name\"][\"office\"]",
+            b,
+            ";",
+            "way[\"name\"][\"building\"~\"^(office|commercial|retail|hotel|hospital|university|train_station|government|public|civic|stadium)$\"]",
+            b,
+            ";",
+            ");out center tags;",
+        }) catch return false;
         // 公開の Overpass は混むと断るので、順に試す(問い合わせは POST の本文で)
         const j = for ([_][]const u8{ "https://overpass.kumi.systems/api/interpreter", "https://overpass-api.de/api/interpreter", "https://overpass.private.coffee/api/interpreter" }) |srv| {
-            const r = std.process.Child.run(.{ .allocator = a, .argv = &.{ "ame-yatagarasu", "-s", "-L", "-f", "--compressed", "--max-time", "120", "-A", UA, "-d", q, srv }, .max_output_bytes = 64 << 20 }) catch continue;
+            const r = std.process.Child.run(.{ .allocator = a, .argv = &.{ "ame-yatagarasu", "-s", "-L", "-f", "--compressed", "--max-time", "150", "-A", UA, "-d", q, srv }, .max_output_bytes = 96 << 20 }) catch continue;
             if (r.term == .Exited and r.term.Exited == 0 and r.stdout.len > 0 and r.stdout[0] == 0x7b) break r.stdout;
         } else return false;
         const v = std.json.parseFromSliceLeaky(std.json.Value, a, j, .{}) catch return false;
         const els = (v.object.get("elements") orelse return false);
         if (els != .array) return false;
         var bin = std.ArrayList(u8).init(a);
-        var sts = std.ArrayList(struct { f64, f64, []const u8 }).init(a);
+        // 駅 [緯度,経度,名前,会社] · 建物 [緯度,経度,名前,種類,ドメイン] · 川 [名前,緯度,経度]
+        const St = struct { f64, f64, []const u8, []const u8 };
+        const Pl = struct { f64, f64, []const u8, []const u8, []const u8 };
+        const Rv = struct { []const u8, f64, f64 };
+        var sts = std.ArrayList(St).init(a);
+        var pls = std.ArrayList(Pl).init(a);
+        var rvs = std.ArrayList(Rv).init(a);
         const w = bin.writer();
         w.writeAll("PNT1") catch return false;
         w.writeAll(std.mem.asBytes(&lat)) catch return false;
@@ -253,20 +326,49 @@ fn network(a: std.mem.Allocator, lat: f64, lon: f64) bool {
         const kx = plateau.mPerDegLon(lat);
         for (els.array.items) |e| {
             const tags = e.object.get("tags") orelse continue;
+            if (tags != .object) continue;
+            const name = sv(tags, "name");
+            // 名前のある建物・施設(out center)
+            if (e.object.get("center") != null or (e.object.get("geometry") == null and tags.object.get("railway") == null)) {
+                if (name.len == 0 or pls.items.len >= 800) continue;
+                const cpos = e.object.get("center") orelse e;
+                const la = num(cpos.object.get("lat") orelse .null);
+                const lo = num(cpos.object.get("lon") orelse .null);
+                if (la == 0) continue;
+                var kind: []const u8 = "";
+                for ([_][]const u8{ "amenity", "tourism", "shop", "office", "building", "leisure" }) |k| if (citydata.placeKind(k, sv(tags, k))) |kn| {
+                    kind = kn;
+                    break;
+                };
+                if (kind.len == 0 and sv(tags, "office").len > 0) kind = "オフィス";
+                var site: []const u8 = "";
+                for ([_][]const u8{ "website", "contact:website", "brand:website", "url" }) |k| {
+                    site = citydata.domainOf(sv(tags, k));
+                    if (site.len > 0) break;
+                }
+                pls.append(.{ la, lo, name, kind, site }) catch {};
+                continue;
+            }
             if (e.object.get("type")) |t| if (t == .string and std.mem.eql(u8, t.string, "node")) {
-                const nm = tags.object.get("name") orelse continue;
                 const la = e.object.get("lat") orelse continue;
                 const lo = e.object.get("lon") orelse continue;
-                if (nm == .string and la == .float and lo == .float) sts.append(.{ la.float, lo.float, nm.string }) catch {};
+                // 会社: operator が無い駅は network(「東急」など)で
+                const opn = if (sv(tags, "operator").len > 0) sv(tags, "operator") else sv(tags, "network");
+                if (name.len > 0 and la == .float and lo == .float) sts.append(.{ la.float, lo.float, name, opn }) catch {};
                 continue;
             };
             const kind = blk: {
                 if (tags.object.get("highway")) |h| if (h == .string) if (roadKind(h.string)) |k| break :blk k;
                 if (tags.object.get("railway")) |h| if (h == .string) if (railKind(h.string)) |k| break :blk k;
+                if (tags.object.get("waterway") != null) break :blk @as(u8, 20);
                 continue;
             };
             const geom = e.object.get("geometry") orelse continue;
             if (geom != .array or geom.array.items.len < 2 or geom.array.items.len > 65535) continue;
+            if (kind == 20 and name.len > 0) {
+                const mid = geom.array.items[geom.array.items.len / 2];
+                rvs.append(.{ name, num(mid.object.get("lat") orelse .null), num(mid.object.get("lon") orelse .null) }) catch {};
+            }
             w.writeByte(kind) catch return false;
             w.writeInt(u16, @intCast(geom.array.items.len), .little) catch return false;
             for (geom.array.items) |p| {
@@ -279,14 +381,83 @@ fn network(a: std.mem.Allocator, lat: f64, lon: f64) bool {
         }
         std.mem.writeInt(u32, bin.items[20..24], n, .little);
         var sj = std.ArrayList(u8).init(a);
-        std.json.stringify(sts.items, .{}, sj.writer()) catch return false;
+        std.json.stringify(.{ .st = sts.items, .pl = pls.items, .rv = rvs.items }, .{}, sj.writer()) catch return false;
         std.fs.cwd().writeFile(.{ .sub_path = spath, .data = sj.items }) catch return false;
         std.fs.cwd().writeFile(.{ .sub_path = path, .data = bin.items }) catch return false;
     }
-    const st = std.fs.cwd().readFileAlloc(a, spath, 4 << 20) catch "[]";
-    const line = std.fmt.allocPrint(a, "{{\"k\":\"net\",\"path\":\"{s}\",\"st\":{s}}}\n", .{ path, st }) catch return false;
-    emitRaw(line);
+    const sj = std.fs.cwd().readFileAlloc(a, spath, 16 << 20) catch "{}";
+    // ニュースの場所当て用の地名と、ロゴを取るドメイン
+    if (std.json.parseFromSliceLeaky(struct { st: []const std.json.Value = &.{}, pl: []const std.json.Value = &.{}, rv: []const std.json.Value = &.{} }, a, sj, .{ .ignore_unknown_fields = true })) |d| {
+        names_mu.lock();
+        _ = names_ar.reset(.retain_capacity);
+        names.clearRetainingCapacity();
+        const na = names_ar.allocator();
+        for (d.st) |s| if (s == .array and s.array.items.len >= 4 and s.array.items[2] == .string) {
+            names.append(.{ .lat = num(s.array.items[0]), .lon = num(s.array.items[1]), .name = na.dupe(u8, s.array.items[2].string) catch "" }) catch {};
+            if (s.array.items[3] == .string) {
+                var it = std.mem.splitScalar(u8, s.array.items[3].string, ';');
+                while (it.next()) |o| if (citydata.opOf(o)) |op| wantLogo(op.site);
+            }
+        };
+        for (d.pl) |s| if (s == .array and s.array.items.len >= 5 and s.array.items[2] == .string) {
+            names.append(.{ .lat = num(s.array.items[0]), .lon = num(s.array.items[1]), .name = na.dupe(u8, s.array.items[2].string) catch "" }) catch {};
+            if (s.array.items[4] == .string) wantLogo(s.array.items[4].string);
+        };
+        for (d.rv) |s| if (s == .array and s.array.items.len >= 3 and s.array.items[0] == .string) {
+            names.append(.{ .lat = num(s.array.items[1]), .lon = num(s.array.items[2]), .name = na.dupe(u8, s.array.items[0].string) catch "" }) catch {};
+        };
+        names_mu.unlock();
+    } else |_| {}
+    var out = std.ArrayList(u8).init(a);
+    out.writer().print("{{\"k\":\"net\",\"path\":\"{s}\",\"d\":{s}}}\n", .{ path, sj }) catch return false;
+    emitRaw(out.items);
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// ロゴ(会社・施設のサイトのアイコン。Google の favicon の取り出し口から 64px の PNG。手元に置いて使い回す)
+// ---------------------------------------------------------------------------
+
+var logo_q: std.ArrayList([]const u8) = std.ArrayList([]const u8).init(std.heap.page_allocator);
+var logo_seen: std.StringHashMap(void) = std.StringHashMap(void).init(std.heap.page_allocator);
+var logo_mu: std.Thread.Mutex = .{};
+
+fn wantLogo(d: []const u8) void {
+    if (d.len == 0) return;
+    logo_mu.lock();
+    defer logo_mu.unlock();
+    // shortcut: 1 回の起動で 160 個まで。街を巡ると増えるが、それ以上はロゴなしで名前だけ
+    if (logo_seen.contains(d) or logo_seen.count() >= 160) return;
+    const k = std.heap.page_allocator.dupe(u8, d) catch return;
+    logo_seen.put(k, {}) catch return;
+    logo_q.append(k) catch {};
+}
+
+fn logosLoop() void {
+    while (true) {
+        logo_mu.lock();
+        const d = logo_q.popOrNull();
+        logo_mu.unlock();
+        const dom = d orelse {
+            std.time.sleep(2 * std.time.ns_per_s);
+            continue;
+        };
+        var ar = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var db: [512]u8 = undefined;
+        const dir = cacheDir(&db) catch continue;
+        const ldir = std.fmt.allocPrint(a, "{s}/logo", .{dir}) catch continue;
+        std.fs.cwd().makePath(ldir) catch {};
+        const p = std.fmt.allocPrint(a, "{s}/{s}.png", .{ ldir, dom }) catch continue;
+        std.fs.cwd().access(p, .{}) catch {
+            const url = std.fmt.allocPrint(a, "https://www.google.com/s2/favicons?domain={s}&sz=64", .{dom}) catch continue;
+            const png = fetch(a, url, 1 << 20) catch continue;
+            if (png.len < 8 or !std.mem.eql(u8, png[1..4], "PNG")) continue;
+            std.fs.cwd().writeFile(.{ .sub_path = p, .data = png }) catch continue;
+        };
+        emit(.{ .k = "logo", .d = dom, .path = p });
+    }
 }
 
 fn num(v: std.json.Value) f64 {
@@ -449,4 +620,114 @@ fn weather(a: std.mem.Allocator, lat: f64, lon: f64) !void {
         .wind = num(c.object.get("wind_speed_10m") orelse .null),
         .wdir = num(c.object.get("wind_direction_10m") orelse .null),
     });
+}
+
+// ---------------------------------------------------------------------------
+// その都市の事件・事故・火事(Google ニュースの RSS。10 分ごと)と、地方の運行情報(Yahoo!路線情報。5 分ごと)
+// ---------------------------------------------------------------------------
+
+var city_name: []const u8 = "";
+var pref_name: []const u8 = "";
+
+fn news(a: std.mem.Allocator) !void {
+    if (city_name.len == 0) return;
+    const q = try std.fmt.allocPrint(a, "\"{s}\" (事故 OR 事件 OR 火事 OR 火災 OR 逮捕 OR 衝突) when:2d", .{city_name});
+    const url = try std.fmt.allocPrint(a, "https://news.google.com/rss/search?q={%}&hl=ja&gl=JP&ceid=JP:ja", .{std.Uri.Component{ .raw = q }});
+    const xml = try fetch(a, url, 4 << 20);
+    const items = try citydata.parseRss(a, xml);
+    const N = struct { title: []const u8, src: []const u8, url: []const u8, t: i64, kind: []const u8, lat: f64, lon: f64, loc: bool, place: []const u8 };
+    var out = std.ArrayList(N).init(a);
+    names_mu.lock();
+    defer names_mu.unlock();
+    var nl = try a.alloc([]const u8, names.items.len);
+    for (names.items, 0..) |n, i| nl[i] = n.name;
+    for (items) |it| {
+        const k = citydata.classify(it.title) orelse continue;
+        var n = N{ .title = it.title, .src = it.src, .url = it.url, .t = it.t, .kind = citydata.kindName(k), .lat = 0, .lon = 0, .loc = false, .place = "" };
+        if (citydata.locate(it.title, nl)) |i| {
+            n.lat = names.items[i].lat;
+            n.lon = names.items[i].lon;
+            n.loc = true;
+            n.place = names.items[i].name;
+        }
+        try out.append(n);
+        if (out.items.len >= 20) break;
+    }
+    emit(.{ .k = "news", .n = out.items });
+}
+
+fn delays(a: std.mem.Allocator) !void {
+    var ub: [96]u8 = undefined;
+    const url = try std.fmt.bufPrint(&ub, "https://transit.yahoo.co.jp/diainfo/area/{d}", .{citydata.yahooArea(pref_name)});
+    const html = try fetch(a, url, 4 << 20);
+    const d = try citydata.parseYahoo(a, html);
+    emit(.{ .k = "delay", .d = d });
+}
+
+// ---------------------------------------------------------------------------
+// ライブカメラ(YouTube の「<都市> ライブカメラ」の生配信を yt-dlp で探す。30 分ごと。
+// 縮小画像は 3 分ごとに取り直し、映像の URL は 360p 以下を ame-shell の動画で流す)
+// ---------------------------------------------------------------------------
+
+var ytdlp: []const u8 = "yt-dlp";
+const Cam = struct { id: []const u8, title: []const u8, url: []const u8, stream: []const u8 = "", thumb: []const u8 = "" };
+
+fn camsLoop() void {
+    var yb: [512]u8 = undefined;
+    if (std.posix.getenv("HOME")) |h| if (std.fmt.bufPrint(&yb, "{s}/.local/bin/yt-dlp", .{h})) |p| {
+        if (std.fs.cwd().access(p, .{})) |_| ytdlp = p else |_| {}
+    } else |_| {};
+    var ar = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    var cams: []Cam = &.{};
+    var found_t: i64 = 0;
+    var ver: u32 = 0;
+    while (true) {
+        const now = std.time.timestamp();
+        if (city_name.len > 0 and (cams.len == 0 and now - found_t > 600 or now - found_t > 1800)) {
+            found_t = now;
+            _ = ar.reset(.retain_capacity);
+            cams = findCams(ar.allocator()) catch &.{};
+        }
+        if (cams.len > 0) {
+            var tmp = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer tmp.deinit();
+            var db: [512]u8 = undefined;
+            const dir = cacheDir(&db) catch "";
+            if (dir.len > 0) for (cams) |*cm| {
+                // 縮小画像(生配信は hqdefault_live.jpg が数分ごとに新しくなる)
+                const p = std.fmt.allocPrint(ar.allocator(), "{s}/cam-{s}.jpg", .{ dir, cm.id }) catch continue;
+                const url = std.fmt.allocPrint(tmp.allocator(), "https://i.ytimg.com/vi/{s}/hqdefault_live.jpg", .{cm.id}) catch continue;
+                const jpg = fetch(tmp.allocator(), url, 2 << 20) catch continue;
+                std.fs.cwd().writeFile(.{ .sub_path = p, .data = jpg }) catch continue;
+                cm.thumb = p;
+            };
+            ver += 1;
+            emit(.{ .k = "cam", .v = ver, .c = cams });
+        }
+        std.time.sleep(180 * std.time.ns_per_s);
+    }
+}
+
+/// 生配信だけに絞った YouTube の検索(sp=EgJAAQ%3D%3D)から 4 つ。映像の URL も今のうちに取る(数時間使える)
+fn findCams(a: std.mem.Allocator) ![]Cam {
+    const q = try std.fmt.allocPrint(a, "{s} ライブカメラ", .{city_name});
+    const url = try std.fmt.allocPrint(a, "https://www.youtube.com/results?search_query={%}&sp=EgJAAQ%253D%253D", .{std.Uri.Component{ .raw = q }});
+    const r = try std.process.Child.run(.{ .allocator = a, .argv = &.{ ytdlp, "-q", "--no-warnings", "--flat-playlist", "--playlist-end", "8", "--print", "%(id)s\t%(live_status)s\t%(title)s", url }, .max_output_bytes = 256 << 10 });
+    if (r.term != .Exited or r.term.Exited != 0) return error.Search;
+    var out = std.ArrayList(Cam).init(a);
+    var lines = std.mem.splitScalar(u8, r.stdout, 0x0a);
+    while (lines.next()) |ln| {
+        var f = std.mem.splitScalar(u8, ln, 0x09);
+        const id = f.next() orelse continue;
+        const st = f.next() orelse continue;
+        const title = f.rest();
+        if (id.len != 11 or !std.mem.eql(u8, st, "is_live")) continue;
+        const page = try std.fmt.allocPrint(a, "https://www.youtube.com/watch?v={s}", .{id});
+        const g = std.process.Child.run(.{ .allocator = a, .argv = &.{ ytdlp, "-q", "--no-warnings", "--socket-timeout", "15", "-f", "b[height<=360]/bv*[height<=360]/w", "--print", "urls", page }, .max_output_bytes = 64 << 10 }) catch continue;
+        const s = std.mem.trim(u8, g.stdout, "\n ");
+        if (g.term != .Exited or g.term.Exited != 0 or !std.mem.startsWith(u8, s, "https://")) continue;
+        try out.append(.{ .id = id, .title = title, .url = page, .stream = s[0 .. std.mem.indexOfScalar(u8, s, 0x0a) orelse s.len] });
+        if (out.items.len >= 4) break;
+    }
+    return out.items;
 }

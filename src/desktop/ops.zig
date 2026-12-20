@@ -640,9 +640,11 @@ fn pickLive(t: f32) ?usize {
     return null;
 }
 
-const Media = union(enum) { none, clip: usize, live: usize };
+/// cam: 都市のページのライブカメラ(都市のページの間はそれだけを流す)
+const Media = union(enum) { none, clip: usize, live: usize, cam };
 
 fn wantMedia(t: f32) Media {
+    if (city.on) return if (city.camStream().len > 0) .cam else .none;
     if (t < clip_force_until and clip_idx < MAX and items[clip_idx].used and items[clip_idx].clip.n > 0) return .{ .clip = clip_idx };
     if (pickLive(t)) |i| return .{ .live = i };
     if (pickClip(t)) |i| return .{ .clip = i };
@@ -654,7 +656,15 @@ fn mediaPath(m: Media) []const u8 {
         .none => "",
         .clip => |i| items[i].clip.get(),
         .live => |i| lives[i].stream.get(),
+        .cam => city.camStream(),
     };
+}
+
+/// 都市のページ: いま流しているライブカメラの映像(まだなら null)
+pub fn cityVideo() ?*const video.Player {
+    const p = player orelse return null;
+    if (!city.on or city.camStream().len == 0 or !std.mem.eql(u8, cur_media.get(), city.camStream()[0..@min(city.camStream().len, cur_media.b.len)])) return null;
+    return p;
 }
 
 /// 壁紙を描く前に呼ぶ(GL はこの出力のサーフェスが current): 動画の新しいコマをテクスチャへ
@@ -688,6 +698,7 @@ pub fn renderVideo(app: *App, out: *Output) void {
             switch (want) {
                 .clip => |i| items[i].clip.n = 0,
                 .live => |i| lives[i].dead = true,
+                .cam => city.camFailed(),
                 .none => {},
             }
             media_failed_t = t;
@@ -1762,7 +1773,7 @@ pub fn draw(app: *App, out: *Output, cv: *gfx.Canvas, W: f32, H: f32) void {
                 cv.textWrap(vx, vy + vh + 38 * u, 13 * u, INK, if (it.sum.n > 0) it.sum.get() else it.title.get(), vw, 1, 18 * u);
                 addHit(vx, vy, vw, vh, .item, ci);
             },
-            .none => _ = cv.text(vx + vw / 2, vy + vh / 2, 13 * u, DIM, "映像の受信待ち…", .{ .alignment = .center }),
+            .none, .cam => _ = cv.text(vx + vw / 2, vy + vh / 2, 13 * u, DIM, "映像の受信待ち…", .{ .alignment = .center }),
         }
         // ライブの局の札(押すと切り替え)
         var cx_ = vx;

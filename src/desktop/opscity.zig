@@ -10,6 +10,8 @@ const anim = @import("../gfx/anim.zig");
 const Color = anim.Color;
 const sys = @import("../platform/sys.zig");
 const plateau = @import("ame_lib").plateau;
+const citydata = @import("ame_lib").citydata;
+const icons = @import("../gfx/icons.zig");
 const App = @import("../core/app.zig").App;
 const surface = @import("../core/surface.zig");
 const hz = @import("opshazard.zig");
@@ -21,6 +23,7 @@ const MAG = Color.hex(0xff3fb4);
 const INK = Color.hex(0xdff8ff);
 const DIM = Color.hex(0x6f8fa0);
 const AMBER = Color.hex(0xffb340);
+const ORANGE = Color.hex(0xff6a1f);
 
 // ---------------------------------------------------------------------------
 // 都市の一覧(tools/platcities.zig が作る。番号・県・都市・緯度・経度)
@@ -89,8 +92,12 @@ fn start(app: *App) void {
     var b: [32:0]u8 = undefined;
     const sa = std.fmt.bufPrintZ(&a, "{d:.5}", .{lat0}) catch return;
     const sb = std.fmt.bufPrintZ(&b, "{d:.5}", .{lon0}) catch return;
+    var pc: [64:0]u8 = undefined;
+    var nc: [96:0]u8 = undefined;
+    const pz = std.fmt.bufPrintZ(&pc, "{s}", .{if (n_cities > 0) cities[city_sel].pref else ""}) catch return;
+    const nz = std.fmt.bufPrintZ(&nc, "{s}", .{if (n_cities > 0) cities[city_sel].name else ""}) catch return;
     writeView(lat0, lon0);
-    const f = sys.spawnReader(&.{ "ame-city", sa.ptr, sb.ptr }, &pid) orelse return;
+    const f = sys.spawnReader(&.{ "ame-city", sa.ptr, sb.ptr, pz.ptr, nz.ptr }, &pid) orelse return;
     fd = f;
     app.loop.add(fd, c.EPOLLIN | c.EPOLLHUP, app, onRead) catch {
         _ = c.close(fd);
@@ -155,6 +162,107 @@ const Wx = struct { temp: f32 = 0, rain: f32 = 0, cloud: f32 = 0, day: bool = tr
 var wx: Wx = .{};
 var last_t: f32 = 0;
 
+// 名前のある建物・施設、川、ロゴ(OpenStreetMap。ロゴは会社・施設のサイトのアイコン)
+const NO_LOGO: u16 = 0xffff;
+const Place = struct { p: [2]f32, name: [48]u8 = .{0} ** 48, n: u8 = 0, kind: [24]u8 = .{0} ** 24, kn: u8 = 0, logo: u16 = NO_LOGO };
+var places: [800]Place = undefined;
+var n_places: usize = 0;
+const River = struct { p: [2]f32, name: [36]u8 = .{0} ** 36, n: u8 = 0 };
+var rivers: [96]River = undefined;
+var n_rivers: usize = 0;
+const Logo = struct { dom: [48]u8 = .{0} ** 48, dn: u8 = 0, path: [255]u8 = .{0} ** 255, pn: u8 = 0, tex: c.GLuint = 0, failed: bool = false };
+var logos: [192]Logo = [_]Logo{.{}} ** 192;
+var n_logos: usize = 0;
+
+/// ドメインのロゴの番号(無ければ作る。PNG は ame-city の "logo" の行で届く)
+fn logoFor(dom: []const u8) u16 {
+    if (dom.len == 0 or dom.len > 48) return NO_LOGO;
+    for (logos[0..n_logos], 0..) |*l, i| if (std.mem.eql(u8, l.dom[0..l.dn], dom)) return @intCast(i);
+    if (n_logos == logos.len) return NO_LOGO;
+    logos[n_logos] = .{};
+    logos[n_logos].dn = setLabel(&logos[n_logos].dom, dom);
+    n_logos += 1;
+    return @intCast(n_logos - 1);
+}
+
+/// ロゴのテクスチャ(1 コマに 2 つまで読み込む。読めなければ 0)
+var logo_loads: u8 = 0;
+fn logoTex(i: u16) c.GLuint {
+    if (i == NO_LOGO) return 0;
+    const l = &logos[i];
+    if (l.tex != 0 or l.failed or l.pn == 0) return l.tex;
+    if (logo_loads >= 2) return 0;
+    logo_loads += 1;
+    var pb: [260]u8 = undefined;
+    const p = std.fmt.bufPrintZ(&pb, "{s}", .{l.path[0..l.pn]}) catch return 0;
+    const px = icons.decode(p, 64, 64, false) orelse {
+        l.failed = true;
+        return 0;
+    };
+    defer std.c.free(px);
+    l.tex = gfx.uploadImage(px, 64, 64);
+    return l.tex;
+}
+
+// その都市の事件・事故・火事(Google ニュース)。押すとそこへ飛んで再現する
+const NewsKind = enum { fire, accident, crime };
+const NewsItem = struct { title: [180]u8 = .{0} ** 180, tn: u8 = 0, src: [48]u8 = .{0} ** 48, sn: u8 = 0, place: [48]u8 = .{0} ** 48, pn: u8 = 0, t: i64 = 0, loc: bool = false, p: [2]f32 = .{ 0, 0 }, kind: NewsKind = .crime };
+var news: [20]NewsItem = undefined;
+var n_news: usize = 0;
+/// 再現しているニュースの番号と、始めた時刻
+var sim: ?usize = null;
+var sim_t0: f32 = 0;
+
+// その地方の鉄道の運行情報(Yahoo!路線情報)
+const Delay = struct { line: [64]u8 = .{0} ** 64, ln: u8 = 0, status: [24]u8 = .{0} ** 24, sn: u8 = 0, text: [120]u8 = .{0} ** 120, tn: u8 = 0 };
+var delays: [24]Delay = undefined;
+var n_delays: usize = 0;
+
+// ライブカメラ(YouTube の生配信)。選んだ 1 つを作戦室の動画で流し、ほかは縮小画像
+const Cam = struct { id: [12]u8 = .{0} ** 12, title: [150]u8 = .{0} ** 150, tn: u8 = 0, stream: [2048]u8 = undefined, sn: u16 = 0, thumb: [300]u8 = undefined, thn: u16 = 0, tex: c.GLuint = 0, failed: bool = false };
+var cams: [4]Cam = undefined;
+var n_cams: usize = 0;
+var cam_sel: usize = 0;
+
+fn setLong(dst: []u8, s: []const u8) usize {
+    const n = @min(s.len, dst.len);
+    @memcpy(dst[0..n], s[0..n]);
+    return n;
+}
+
+/// 作戦室の動画が流す URL(選んだカメラ。流せなかったものは飛ばす)
+pub fn camStream() []const u8 {
+    if (cam_sel >= n_cams) return "";
+    const cm = &cams[cam_sel];
+    return if (cm.failed) "" else cm.stream[0..cm.sn];
+}
+
+pub fn camFailed() void {
+    if (cam_sel >= n_cams) return;
+    cams[cam_sel].failed = true;
+    // 次の流せるものへ
+    for (0..n_cams) |k| {
+        const i = (cam_sel + 1 + k) % n_cams;
+        if (!cams[i].failed) {
+            cam_sel = i;
+            return;
+        }
+    }
+}
+
+fn camTex(cm: *Cam) c.GLuint {
+    if (cm.tex != 0 or cm.thn == 0) return cm.tex;
+    var pb: [310]u8 = undefined;
+    const p = std.fmt.bufPrintZ(&pb, "{s}", .{cm.thumb[0..cm.thn]}) catch return 0;
+    const px = icons.decode(p, 320, 180, true) orelse {
+        cm.thn = 0;
+        return 0;
+    };
+    defer std.c.free(px);
+    cm.tex = gfx.uploadImage(px, 320, 180);
+    return cm.tex;
+}
+
 fn setLabel(dst: []u8, s: []const u8) u8 {
     var n = @min(s.len, dst.len);
     // UTF-8 の途中で切らない
@@ -179,30 +287,112 @@ fn handle(app: *App, line: []const u8) void {
         const v = std.json.parseFromSliceLeaky(B, a, line, o) catch return;
         queueMesh(v.m, v.path);
     } else if (eq(u8, k, "net")) {
-        const N = struct { path: []const u8, st: []const std.json.Value = &.{} };
+        const D = struct { st: []const std.json.Value = &.{}, pl: []const std.json.Value = &.{}, rv: []const std.json.Value = &.{} };
+        const N = struct { path: []const u8, d: D = .{} };
         const v = std.json.parseFromSliceLeaky(N, a, line, o) catch return;
         loadNet(v.path);
         n_stations = 0;
-        for (v.st) |s| {
-            if (n_stations == stations.len) break;
-            if (s != .array or s.array.items.len < 3) continue;
-            const la = num(s.array.items[0]);
-            const lo = num(s.array.items[1]);
-            if (s.array.items[2] != .string) continue;
+        for (v.d.st) |s| {
+            if (s != .array or s.array.items.len < 4 or s.array.items[2] != .string) continue;
             const nm = s.array.items[2].string;
-            // 同じ名前の駅(出入口・路線ごと)は 1 つに
-            var dup = false;
-            for (stations[0..n_stations]) |*e| if (eq(u8, e.name[0..e.n], nm[0..@min(nm.len, e.name.len)])) {
-                dup = true;
-                break;
+            // 同じ名前の駅(出入口・路線・会社ごと)は 1 つにまとめ、会社を足していく
+            const st: *Station = for (stations[0..n_stations]) |*e| {
+                if (eq(u8, e.name[0..e.n], nm[0..@min(nm.len, e.name.len)])) break e;
+            } else blk: {
+                if (n_stations == stations.len) break;
+                stations[n_stations] = .{ .p = toXZ(num(s.array.items[0]), num(s.array.items[1])) };
+                stations[n_stations].n = setLabel(&stations[n_stations].name, nm);
+                n_stations += 1;
+                break :blk &stations[n_stations - 1];
             };
-            if (dup) continue;
-            var st = Station{ .p = toXZ(la, lo) };
-            st.n = setLabel(&st.name, nm);
-            stations[n_stations] = st;
-            n_stations += 1;
+            if (s.array.items[3] != .string) continue;
+            var it = std.mem.splitScalar(u8, s.array.items[3].string, 0x3b);
+            while (it.next()) |opn| if (citydata.opOf(opn)) |op| {
+                const oi: u8 = @intCast((@intFromPtr(op) - @intFromPtr(&citydata.ops[0])) / @sizeOf(citydata.Op));
+                if (std.mem.indexOfScalar(u8, &st.ops, oi) != null) continue;
+                if (std.mem.indexOfScalar(u8, &st.ops, 255)) |free| st.ops[free] = oi;
+                _ = logoFor(op.site);
+            };
+        }
+        n_places = 0;
+        for (v.d.pl) |s| {
+            if (n_places == places.len) break;
+            if (s != .array or s.array.items.len < 5 or s.array.items[2] != .string or s.array.items[3] != .string or s.array.items[4] != .string) continue;
+            var pl = Place{ .p = toXZ(num(s.array.items[0]), num(s.array.items[1])) };
+            pl.n = setLabel(&pl.name, s.array.items[2].string);
+            pl.kn = setLabel(&pl.kind, s.array.items[3].string);
+            pl.logo = logoFor(s.array.items[4].string);
+            places[n_places] = pl;
+            n_places += 1;
+        }
+        n_rivers = 0;
+        for (v.d.rv) |s| {
+            if (n_rivers == rivers.len) break;
+            if (s != .array or s.array.items.len < 3 or s.array.items[0] != .string) continue;
+            var rv = River{ .p = toXZ(num(s.array.items[1]), num(s.array.items[2])) };
+            rv.n = setLabel(&rv.name, s.array.items[0].string);
+            rivers[n_rivers] = rv;
+            n_rivers += 1;
         }
         spawnPeople();
+    } else if (eq(u8, k, "logo")) {
+        const L = struct { d: []const u8, path: []const u8 };
+        const v = std.json.parseFromSliceLeaky(L, a, line, o) catch return;
+        const i = logoFor(v.d);
+        if (i != NO_LOGO) logos[i].pn = setLabel(&logos[i].path, v.path);
+    } else if (eq(u8, k, "news")) {
+        const T = struct { n: []const struct { title: []const u8 = "", src: []const u8 = "", t: i64 = 0, kind: []const u8 = "", lat: f64 = 0, lon: f64 = 0, loc: bool = false, place: []const u8 = "" } };
+        const v = std.json.parseFromSliceLeaky(T, a, line, o) catch return;
+        const keep = if (sim) |s| news[s] else null;
+        sim = null;
+        n_news = 0;
+        for (v.n) |x| {
+            if (n_news == news.len) break;
+            var nw = NewsItem{ .t = x.t, .loc = x.loc, .p = if (x.loc) toXZ(x.lat, x.lon) else .{ 0, 0 }, .kind = if (eq(u8, x.kind, "火災")) .fire else if (eq(u8, x.kind, "事故")) .accident else .crime };
+            nw.tn = setLabel(&nw.title, x.title);
+            nw.sn = setLabel(&nw.src, x.src);
+            nw.pn = setLabel(&nw.place, x.place);
+            // 再現している最中のものは、取り直しても続ける
+            if (keep) |kp| if (eq(u8, kp.title[0..kp.tn], nw.title[0..nw.tn])) {
+                sim = n_news;
+            };
+            news[n_news] = nw;
+            n_news += 1;
+        }
+    } else if (eq(u8, k, "delay")) {
+        const T = struct { d: []const struct { line: []const u8 = "", status: []const u8 = "", text: []const u8 = "" } };
+        const v = std.json.parseFromSliceLeaky(T, a, line, o) catch return;
+        n_delays = 0;
+        for (v.d) |x| {
+            if (n_delays == delays.len) break;
+            var d = Delay{};
+            d.ln = setLabel(&d.line, x.line);
+            d.sn = setLabel(&d.status, x.status);
+            d.tn = setLabel(&d.text, x.text);
+            delays[n_delays] = d;
+            n_delays += 1;
+        }
+    } else if (eq(u8, k, "cam")) {
+        const T = struct { v: u32 = 0, c: []const struct { id: []const u8 = "", title: []const u8 = "", stream: []const u8 = "", thumb: []const u8 = "" } };
+        const v = std.json.parseFromSliceLeaky(T, a, line, o) catch return;
+        const was = if (cam_sel < n_cams) cams[cam_sel].id else [_]u8{0} ** 12;
+        for (cams[0..n_cams]) |*cm| if (cm.tex != 0) {
+            c.glDeleteTextures(1, &cm.tex);
+            cm.tex = 0;
+        };
+        n_cams = 0;
+        for (v.c) |x| {
+            if (n_cams == cams.len) break;
+            var cm = Cam{};
+            _ = setLabel(&cm.id, x.id);
+            cm.tn = setLabel(&cm.title, x.title);
+            cm.sn = @intCast(setLong(&cm.stream, x.stream));
+            cm.thn = @intCast(setLong(&cm.thumb, x.thumb));
+            cams[n_cams] = cm;
+            if (eq(u8, &cm.id, &was)) cam_sel = n_cams;
+            n_cams += 1;
+        }
+        if (cam_sel >= n_cams) cam_sel = 0;
     } else if (eq(u8, k, "train")) {
         const T = struct { tr: []const struct { id: []const u8 = "", line: []const u8 = "", a: [2]f64, b: [2]f64, dl: i64 = 0, to: []const u8 = "" } };
         const v = std.json.parseFromSliceLeaky(T, a, line, o) catch return;
@@ -272,7 +462,8 @@ fn num(v: std.json.Value) f64 {
 // 建物(メッシュ 1km ごとに VAO。頂点 = 位置 3・壁の向き 2・建物の高さ・壁の上の長さ)
 // ---------------------------------------------------------------------------
 
-const MeshGL = struct { m: u32 = 0, vao: c.GLuint = 0, vbo: c.GLuint = 0, ibo: c.GLuint = 0, n: c.GLsizei = 0, center: [2]f32 = .{ 0, 0 } };
+/// eibo / ne: 建物の輪郭の線(壁の縦の角・屋上の縁・足元)。頂点は面と同じものを使う
+const MeshGL = struct { m: u32 = 0, vao: c.GLuint = 0, vbo: c.GLuint = 0, ibo: c.GLuint = 0, eibo: c.GLuint = 0, n: c.GLsizei = 0, ne: c.GLsizei = 0, center: [2]f32 = .{ 0, 0 } };
 var meshes: [25]MeshGL = .{MeshGL{}} ** 25;
 var queue: [32]struct { m: u32, path: [400]u8, n: usize } = undefined;
 var n_queue: usize = 0;
@@ -289,6 +480,7 @@ fn queueMesh(m: u32, path: []const u8) void {
 const Build = struct {
     v: std.ArrayList(f32),
     i: std.ArrayList(u32),
+    e: std.ArrayList(u32),
     off: [2]f32,
     n: usize = 0,
     fn add(self: *Build, h: f32, pts: []const [2]f32) void {
@@ -297,8 +489,7 @@ const Build = struct {
         var xz: [2000][2]f32 = undefined;
         // 南西の角からの東・北 → 原点からの x・z
         for (pts, 0..) |p, k| xz[k] = .{ self.off[0] + p[0], self.off[1] - p[1] };
-        var per: f32 = 0;
-        // 壁: 辺ごとに 4 頂点
+        // 壁: 辺ごとに 4 頂点(位置・法線 xz・高さ・壁の中の横の位置・壁の幅)
         for (0..pts.len) |k| {
             const p = xz[k];
             const q = xz[(k + 1) % pts.len];
@@ -308,14 +499,15 @@ const Build = struct {
             if (l < 0.01) continue;
             const nx = dz / l;
             const nz = -dx / l;
-            const b: u32 = @intCast(self.v.items.len / 7);
-            self.v.appendSlice(&.{ p[0], 0, p[1], nx, nz, h, per, q[0], 0, q[1], nx, nz, h, per + l, q[0], h, q[1], nx, nz, h, per + l, p[0], h, p[1], nx, nz, h, per }) catch return;
+            const b: u32 = @intCast(self.v.items.len / 8);
+            self.v.appendSlice(&.{ p[0], 0, p[1], nx, nz, h, 0, l, q[0], 0, q[1], nx, nz, h, l, l, q[0], h, q[1], nx, nz, h, l, l, p[0], h, p[1], nx, nz, h, 0, l }) catch return;
             self.i.appendSlice(&.{ b, b + 1, b + 2, b, b + 2, b + 3 }) catch return;
-            per += l;
+            // 輪郭: 縦の角・屋上の縁・足元
+            self.e.appendSlice(&.{ b, b + 3, b + 3, b + 2, b, b + 1 }) catch return;
         }
         // 屋根
-        const b: u32 = @intCast(self.v.items.len / 7);
-        for (xz[0..pts.len]) |p| self.v.appendSlice(&.{ p[0], h, p[1], 0, 0, h, 0 }) catch return;
+        const b: u32 = @intCast(self.v.items.len / 8);
+        for (xz[0..pts.len]) |p| self.v.appendSlice(&.{ p[0], h, p[1], 0, 0, h, 0, 0 }) catch return;
         plateau.triangulate(pts, &self.i, b) catch {};
     }
 };
@@ -334,7 +526,7 @@ fn work(path: [400]u8, n: usize, m: u32, g: u32) void {
     defer std.heap.c_allocator.free(data);
     if (data.len < 24) return;
     const bd = std.heap.c_allocator.create(Build) catch return;
-    bd.* = .{ .v = std.ArrayList(f32).init(std.heap.c_allocator), .i = std.ArrayList(u32).init(std.heap.c_allocator), .off = toXZ(std.mem.bytesToValue(f64, data[4..12]), std.mem.bytesToValue(f64, data[12..20])) };
+    bd.* = .{ .v = std.ArrayList(f32).init(std.heap.c_allocator), .i = std.ArrayList(u32).init(std.heap.c_allocator), .e = std.ArrayList(u32).init(std.heap.c_allocator), .off = toXZ(std.mem.bytesToValue(f64, data[4..12]), std.mem.bytesToValue(f64, data[12..20])) };
     _ = plateau.decode(data, bd, Build.add) catch {};
     ready_m = m;
     ready_gen = g;
@@ -344,6 +536,7 @@ fn work(path: [400]u8, n: usize, m: u32, g: u32) void {
 fn freeBuild(bd: *Build) void {
     bd.v.deinit();
     bd.i.deinit();
+    bd.e.deinit();
     std.heap.c_allocator.destroy(bd);
 }
 
@@ -386,6 +579,7 @@ fn upload(bd: *Build, m: u32) void {
         c.glGenVertexArrays(1, &g.vao);
         c.glGenBuffers(1, &g.vbo);
         c.glGenBuffers(1, &g.ibo);
+        c.glGenBuffers(1, &g.eibo);
     }
     g.m = m;
     g.center = .{ bd.off[0] + 560, bd.off[1] - 460 };
@@ -397,10 +591,15 @@ fn upload(bd: *Build, m: u32) void {
     c.glBindBuffer(c.GL_ELEMENT_ARRAY_BUFFER, g.ibo);
     c.glBufferData(c.GL_ELEMENT_ARRAY_BUFFER, @intCast(bd.i.items.len * 4), bd.i.items.ptr, c.GL_STATIC_DRAW);
     c.glEnableVertexAttribArray(0);
-    c.glVertexAttribPointer(0, 3, c.GL_FLOAT, c.GL_FALSE, 28, null);
+    c.glVertexAttribPointer(0, 3, c.GL_FLOAT, c.GL_FALSE, 32, null);
     c.glEnableVertexAttribArray(1);
-    c.glVertexAttribPointer(1, 4, c.GL_FLOAT, c.GL_FALSE, 28, @ptrFromInt(12));
+    c.glVertexAttribPointer(1, 4, c.GL_FLOAT, c.GL_FALSE, 32, @ptrFromInt(12));
+    c.glEnableVertexAttribArray(2);
+    c.glVertexAttribPointer(2, 1, c.GL_FLOAT, c.GL_FALSE, 32, @ptrFromInt(28));
     c.glBindVertexArray(0);
+    g.ne = @intCast(bd.e.items.len);
+    c.glBindBuffer(c.GL_ELEMENT_ARRAY_BUFFER, g.eibo);
+    c.glBufferData(c.GL_ELEMENT_ARRAY_BUFFER, @intCast(bd.e.items.len * 4), bd.e.items.ptr, c.GL_STATIC_DRAW);
 }
 
 // ---------------------------------------------------------------------------
@@ -451,6 +650,7 @@ fn loadNet(path: []const u8) void {
             1 => 7,
             2 => 5,
             3 => 2.5,
+            20 => 16,
             else => 3,
         };
         for (1..k) |j| {
@@ -505,7 +705,8 @@ var cars: [1500]Agent = undefined;
 var n_cars: usize = 0;
 var etrains: [120]Agent = undefined;
 var n_etrains: usize = 0;
-const Station = struct { p: [2]f32, name: [36]u8 = .{0} ** 36, n: u8 = 0 };
+/// ops: その駅の鉄道会社(citydata.ops の番号。255 = 無し)
+const Station = struct { p: [2]f32, name: [36]u8 = .{0} ** 36, n: u8 = 0, ops: [4]u8 = .{255} ** 4 };
 var stations: [160]Station = undefined;
 var n_stations: usize = 0;
 const Person = struct { home: u16, p: [2]f32, d: [2]f32 };
@@ -684,50 +885,59 @@ fn project(vp: Mat, p: [3]f32, area: [4]f32) ?[2]f32 {
 // GL
 // ---------------------------------------------------------------------------
 
+// 見た目: 黒い街に白い細い輪郭(線画の 3D 地図のように)。道は白い 2 本の細い線、線路は橙、霧は黒へ溶ける
 const VS_B =
     \\#version 300 es
     \\layout(location=0) in vec3 a_p;
     \\layout(location=1) in vec4 a_n;
+    \\layout(location=2) in float a_w;
     \\uniform mat4 u_vp;
-    \\out vec3 v_p; out vec4 v_n;
-    \\void main(){ v_p = a_p; v_n = a_n; gl_Position = u_vp * vec4(a_p, 1.0); }
+    \\out vec3 v_p; out vec4 v_n; out float v_w;
+    \\void main(){ v_p = a_p; v_n = a_n; v_w = a_w; gl_Position = u_vp * vec4(a_p, 1.0); }
 ;
 const FS_B =
     \\#version 300 es
     \\precision highp float;
-    \\in vec3 v_p; in vec4 v_n;
-    \\uniform vec3 u_eye; uniform vec2 u_center; uniform float u_time; uniform float u_night; uniform vec3 u_sky; uniform float u_fog;
+    \\in vec3 v_p; in vec4 v_n; in float v_w;
+    \\uniform vec3 u_eye; uniform vec2 u_center; uniform float u_time; uniform vec3 u_sky; uniform float u_fog;
     \\out vec4 o;
-    \\float hash(vec2 p){ return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
     \\void main(){
     \\  float h = v_n.z;
     \\  bool roof = abs(v_n.x) + abs(v_n.y) < 0.01;
-    \\  float k = clamp(v_p.y / 180.0, 0.0, 1.0);
-    \\  vec3 col = mix(vec3(0.015, 0.035, 0.07), vec3(0.03, 0.10, 0.17), k);
+    \\  vec3 col;
     \\  if (roof) {
-    \\    col = vec3(0.02, 0.06, 0.10) + vec3(0.0, 0.25, 0.35) * smoothstep(80.0, 250.0, h);
+    \\    col = vec3(0.075, 0.078, 0.085);
     \\  } else {
+    \\    // 壁: ほぼ黒。光の向きで面ごとにわずかに明るさを変え、上ほど少し明るく
     \\    vec3 L = normalize(vec3(-0.4, 0.0, -0.7));
-    \\    col *= 0.7 + 0.5 * max(dot(vec3(v_n.x, 0.0, v_n.y), L), 0.0);
-    \\    // 窓: 階(3.5m)と柱(3m)の格子。夜は灯りの点いた窓がともる
-    \\    float fl = floor(v_p.y / 3.5); float cl = floor(v_n.w / 3.0);
-    \\    vec2 g = vec2(fract(v_n.w / 3.0), fract(v_p.y / 3.5));
-    \\    float win = step(0.25, g.x) * step(g.x, 0.8) * step(0.3, g.y) * step(g.y, 0.75) * step(3.5, v_p.y) * step(v_p.y, h - 1.0);
-    \\    float r = hash(vec2(cl + floor(v_p.x * 0.07) * 31.0, fl + floor(v_p.z * 0.07) * 17.0));
-    \\    float lit = step(1.0 - 0.55 * u_night - 0.08, r);
-    \\    vec3 wc = mix(vec3(1.0, 0.75, 0.45), vec3(0.45, 0.9, 1.0), step(0.6, hash(vec2(r, fl))));
-    \\    col += win * (lit * wc * (0.25 + 0.55 * u_night) + (1.0 - lit) * vec3(0.0, 0.05, 0.08));
-    \\    // 縁(屋上の線)と、足元の光
-    \\    col += vec3(0.1, 0.85, 1.0) * smoothstep(h - 1.2, h, v_p.y) * (0.5 + 0.5 * u_night);
-    \\    col += vec3(0.0, 0.25, 0.4) * (1.0 - smoothstep(0.0, 6.0, v_p.y));
+    \\    float lam = 0.5 + 0.5 * dot(vec3(v_n.x, 0.0, v_n.y), L);
+    \\    col = vec3(0.028, 0.03, 0.034) + vec3(0.035) * lam + vec3(0.02) * clamp(v_p.y / max(h, 1.0), 0.0, 1.0);
+    \\    // 高い建物は階ごとの細い横線(遠くでは消える)
+    \\    float fl = abs(fract(v_p.y / 3.6) - 0.5);
+    \\    float lw = fwidth(v_p.y / 3.6);
+    \\    col += vec3(0.05) * (1.0 - smoothstep(0.0, lw * 1.2, 0.5 - fl)) * step(60.0, h) * (1.0 - smoothstep(0.08, 0.3, lw));
     \\  }
-    \\  // 走査の波: 見ている所から広がる輪
+    \\  // 走査の波: 見ている所から広がる白い輪
     \\  float d = length(v_p.xz - u_center);
     \\  float wave = mod(u_time * 260.0, 3200.0);
-    \\  col += vec3(0.1, 0.9, 1.0) * exp(-abs(d - wave) / 14.0) * 0.6;
+    \\  col += vec3(0.6, 0.62, 0.65) * exp(-abs(d - wave) / 10.0) * 0.25;
     \\  float fd = length(v_p - u_eye);
-    \\  col = mix(col, u_sky, clamp(fd * u_fog, 0.0, 0.85));
+    \\  col = mix(col, u_sky, clamp(fd * u_fog, 0.0, 0.95));
     \\  o = vec4(col, 1.0);
+    \\}
+;
+/// 建物の輪郭の線(足すように重ねる。近いほど白く、遠いほど霧に消える)
+const FS_E =
+    \\#version 300 es
+    \\precision highp float;
+    \\in vec3 v_p; in vec4 v_n; in float v_w;
+    \\uniform vec3 u_eye; uniform float u_fog;
+    \\out vec4 o;
+    \\void main(){
+    \\  float fd = length(v_p - u_eye);
+    \\  float top = step(v_n.z - 0.05, v_p.y);
+    \\  float a = (0.5 + 0.25 * top) * (1.0 - clamp(fd * u_fog * 1.1, 0.0, 0.93));
+    \\  o = vec4(vec3(0.86, 0.88, 0.9) * a, a);
     \\}
 ;
 const VS_N =
@@ -746,19 +956,26 @@ const FS_N =
     \\out vec4 o;
     \\void main(){
     \\  float kind = v_k.x;
+    \\  // 帯の両端の細い線(画面で 1 画素ほど)
+    \\  float s = abs(v_k.z);
+    \\  float fw = max(fwidth(v_k.z), 1e-4);
+    \\  float edge = 1.0 - smoothstep(fw * 0.5, fw * 1.6, 1.0 - s);
+    \\  float mid = 1.0 - smoothstep(0.0, fw * 1.4, s);
     \\  vec3 c; float a;
-    \\  if (kind < 0.5) { c = vec3(1.0, 0.55, 0.15); a = 0.75; }
-    \\  else if (kind < 1.5) { c = vec3(0.15, 0.8, 1.0); a = 0.6; }
-    \\  else if (kind < 2.5) { c = vec3(0.1, 0.55, 0.8); a = 0.45; }
-    \\  else if (kind < 3.5) { c = vec3(0.1, 0.3, 0.45); a = 0.3; }
-    \\  else if (kind < 10.5) { c = vec3(1.0, 0.25, 0.7); a = 0.8; }
-    \\  else if (kind < 11.5) { c = vec3(0.7, 0.3, 1.0); a = 0.45; }
-    \\  else { c = vec3(0.4, 1.0, 0.6); a = 0.7; }
-    \\  // 中心ほど明るく、道のりに沿って光が流れる
-    \\  float edge = 1.0 - abs(v_k.z);
-    \\  float flow = 0.6 + 0.4 * sin(v_k.y * 0.05 - u_time * 4.0);
+    \\  if (kind < 2.5) {
+    \\    // 道路: 白い 2 本の縁と、ごく薄い面。幹線は中央線も
+    \\    c = vec3(0.85, 0.87, 0.9);
+    \\    a = edge * (kind < 0.5 ? 0.6 : 0.45) + 0.05 + (kind < 0.5 ? mid * 0.25 : 0.0);
+    \\  } else if (kind < 3.5) { c = vec3(0.7); a = edge * 0.18 + 0.02; }
+    \\  else if (kind < 19.5) {
+    \\    // 線路: 橙の 2 本のレールと、流れる光
+    \\    c = vec3(1.0, 0.45, 0.12);
+    \\    float flow = 0.55 + 0.45 * sin(v_k.y * 0.04 - u_time * 3.0);
+    \\    a = (edge * 0.85 + 0.12) * (kind < 10.5 ? 1.0 : 0.6) * flow;
+    \\  }
+    \\  else { c = vec3(0.35, 0.45, 0.6); a = edge * 0.35 + 0.1; }
     \\  float fd = length(v_p - u_eye);
-    \\  a *= edge * flow * (1.0 - clamp(fd * u_fog, 0.0, 0.9));
+    \\  a *= 1.0 - clamp(fd * u_fog, 0.0, 0.93);
     \\  o = vec4(c * a, a);
     \\}
 ;
@@ -777,6 +994,22 @@ const FS_P =
     \\out vec4 o;
     \\void main(){ vec2 d = gl_PointCoord - 0.5; float r = dot(d, d) * 4.0; float a = v_c.a * (exp(-r * 6.0) + 0.35 * exp(-r * 1.5)); if (r > 1.0) discard; o = vec4(v_c.rgb * a, a); }
 ;
+/// 乗り物の線(位置と色)
+const VS_L =
+    \\#version 300 es
+    \\layout(location=0) in vec3 a_p;
+    \\layout(location=1) in vec4 a_c;
+    \\uniform mat4 u_vp;
+    \\out vec4 v_c;
+    \\void main(){ v_c = a_c; gl_Position = u_vp * vec4(a_p, 1.0); }
+;
+const FS_L =
+    \\#version 300 es
+    \\precision mediump float;
+    \\in vec4 v_c;
+    \\out vec4 o;
+    \\void main(){ o = vec4(v_c.rgb * v_c.a, v_c.a); }
+;
 const VS_G =
     \\#version 300 es
     \\layout(location=0) in vec2 a_p;
@@ -792,9 +1025,10 @@ const FS_G =
     \\out vec4 o;
     \\void main(){
     \\  vec2 g = abs(fract(v_w / 100.0) - 0.5);
-    \\  float line = 1.0 - smoothstep(0.0, 0.02, min(g.x, g.y));
-    \\  float fade = 1.0 - smoothstep(800.0, 5500.0, length(v_w - u_c));
-    \\  vec3 col = mix(u_sky * 0.6, vec3(0.0, 0.4, 0.55), line * 0.35 * fade);
+    \\  vec2 fw = fwidth(v_w / 100.0);
+    \\  float line = 1.0 - smoothstep(0.0, max(fw.x, fw.y) * 1.2, 0.5 - max(g.x, g.y));
+    \\  float fade = 1.0 - smoothstep(600.0, 4000.0, length(v_w - u_c));
+    \\  vec3 col = mix(u_sky * 1.6, vec3(0.16), line * 0.5 * fade);
     \\  o = vec4(col, 1.0);
     \\}
 ;
@@ -803,6 +1037,12 @@ var prog_b: c.GLuint = 0;
 var prog_n: c.GLuint = 0;
 var prog_p: c.GLuint = 0;
 var prog_g: c.GLuint = 0;
+var prog_e: c.GLuint = 0;
+var prog_l: c.GLuint = 0;
+var lines_vao: c.GLuint = 0;
+var lines_vbo: c.GLuint = 0;
+/// 乗り物の線: 1 頂点 = 位置 3・色 4
+var lbuf: std.ArrayList(f32) = std.ArrayList(f32).init(std.heap.c_allocator);
 var pts_vao: c.GLuint = 0;
 var pts_vbo: c.GLuint = 0;
 var quad_vao: c.GLuint = 0;
@@ -822,7 +1062,9 @@ fn initGL() bool {
     prog_n = gfx.program(VS_N, FS_N) catch 0;
     prog_p = gfx.program(VS_P, FS_P) catch 0;
     prog_g = gfx.program(VS_G, FS_G) catch 0;
-    if (prog_b == 0 or prog_n == 0 or prog_p == 0 or prog_g == 0) {
+    prog_e = gfx.program(VS_B, FS_E) catch 0;
+    prog_l = gfx.program(VS_L, FS_L) catch 0;
+    if (prog_b == 0 or prog_n == 0 or prog_p == 0 or prog_g == 0 or prog_e == 0 or prog_l == 0) {
         gl_failed = true;
         prog_b = 0;
         return false;
@@ -835,6 +1077,14 @@ fn initGL() bool {
     c.glVertexAttribPointer(0, 4, c.GL_FLOAT, c.GL_FALSE, 32, null);
     c.glEnableVertexAttribArray(1);
     c.glVertexAttribPointer(1, 4, c.GL_FLOAT, c.GL_FALSE, 32, @ptrFromInt(16));
+    c.glGenVertexArrays(1, &lines_vao);
+    c.glGenBuffers(1, &lines_vbo);
+    c.glBindVertexArray(lines_vao);
+    c.glBindBuffer(c.GL_ARRAY_BUFFER, lines_vbo);
+    c.glEnableVertexAttribArray(0);
+    c.glVertexAttribPointer(0, 3, c.GL_FLOAT, c.GL_FALSE, 28, null);
+    c.glEnableVertexAttribArray(1);
+    c.glVertexAttribPointer(1, 4, c.GL_FLOAT, c.GL_FALSE, 28, @ptrFromInt(12));
     c.glGenVertexArrays(1, &quad_vao);
     c.glGenBuffers(1, &quad_vbo);
     c.glBindVertexArray(quad_vao);
@@ -884,7 +1134,10 @@ fn freeAll() void {
     net_cum.clearAndFree();
     net_lines.clearAndFree();
     pbuf.clearAndFree();
+    lbuf.clearAndFree();
     clearData();
+    for (logos[0..n_logos]) |*l| if (l.tex != 0) c.glDeleteTextures(1, &l.tex);
+    n_logos = 0;
 }
 
 fn freeMesh(g: *MeshGL) void {
@@ -892,6 +1145,7 @@ fn freeMesh(g: *MeshGL) void {
         c.glDeleteVertexArrays(1, &g.vao);
         c.glDeleteBuffers(1, &g.vbo);
         if (g.ibo != 0) c.glDeleteBuffers(1, &g.ibo);
+        if (g.eibo != 0) c.glDeleteBuffers(1, &g.eibo);
     }
     g.* = .{};
 }
@@ -907,11 +1161,43 @@ fn clearData() void {
     n_etrains = 0;
     n_people = 0;
     n_stations = 0;
+    n_places = 0;
+    n_rivers = 0;
+    n_news = 0;
+    n_delays = 0;
+    sim = null;
+    for (cams[0..n_cams]) |*cm| if (cm.tex != 0) c.glDeleteTextures(1, &cm.tex);
+    n_cams = 0;
+    cam_sel = 0;
     wx = .{};
 }
 
 fn pt(x: f32, y: f32, z: f32, size: f32, col: Color, a: f32) void {
     pbuf.appendSlice(&.{ x, y, z, size, col.r, col.g, col.b, a }) catch {};
+}
+
+/// 線の上の s の所の進む向き(sg = 進む符号)
+fn dirOn(li: u32, s: f32, sg: f32) [2]f32 {
+    const a = along(li, s - 2);
+    const b = along(li, s + 2);
+    const d = norm2(.{ (b[0] - a[0]) * sg, (b[1] - a[1]) * sg });
+    return if (d[0] == 0 and d[1] == 0) .{ 1, 0 } else d;
+}
+
+/// 車体: 中心 p・向き d の箱の 12 本の辺(長さ len・幅 wid・高さ hgt、底は y0)
+fn box(p: [2]f32, d: [2]f32, y0: f32, len: f32, wid: f32, hgt: f32, col: Color, a: f32) void {
+    const f = [2]f32{ d[0] * len / 2, d[1] * len / 2 };
+    const s = [2]f32{ -d[1] * wid / 2, d[0] * wid / 2 };
+    var cn: [8][3]f32 = undefined;
+    for (0..8) |k| {
+        const sf: f32 = if (k & 1 != 0) 1 else -1;
+        const ss: f32 = if (k & 2 != 0) 1 else -1;
+        cn[k] = .{ p[0] + f[0] * sf + s[0] * ss, if (k & 4 != 0) y0 + hgt else y0, p[1] + f[1] * sf + s[1] * ss };
+    }
+    const E = [12][2]u8{ .{ 0, 1 }, .{ 1, 3 }, .{ 3, 2 }, .{ 2, 0 }, .{ 4, 5 }, .{ 5, 7 }, .{ 7, 6 }, .{ 6, 4 }, .{ 0, 4 }, .{ 1, 5 }, .{ 2, 6 }, .{ 3, 7 } };
+    for (E) |e| for (e) |k| {
+        lbuf.appendSlice(&.{ cn[k][0], cn[k][1], cn[k][2], col.r, col.g, col.b, a }) catch return;
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -927,11 +1213,14 @@ pub fn draw(app: *App, cv: *gfx.Canvas, area: [4]f32, u: f32, t: f32, hit: HitFn
     last_t = t;
     loadOneMesh();
     stepAgents(dt);
+    logo_loads = 0;
 
-    const list_w = 230 * u;
-    const view = [4]f32{ area[0] + list_w + 12 * u, area[1], area[2] - list_w - 12 * u, area[3] };
+    const list_w = 200 * u;
+    const side_w = 300 * u;
+    const view = [4]f32{ area[0] + list_w + 10 * u, area[1], area[2] - list_w - side_w - 20 * u, area[3] };
     area_last = view;
     drawList(cv, .{ area[0], area[1] + 34 * u, list_w, area[3] - 34 * u }, u, hit);
+    drawSide(cv, .{ area[0] + area[2] - side_w, area[1], side_w, area[3] }, u, t, hit);
     // 戻る
     cv.rect(area[0], area[1], list_w, 26 * u, 0, CYAN.alpha(0.18));
     cv.rectBorder(area[0], area[1], list_w, 26 * u, 0, .{ .a = 0 }, CYAN.alpha(0.7), 1 * u);
@@ -953,6 +1242,8 @@ pub fn draw(app: *App, cv: *gfx.Canvas, area: [4]f32, u: f32, t: f32, hit: HitFn
         // 読み込み・駅の名前・雨は、鳥のいる所の周りで
         cam_t = .{ eye[0], eye[2] };
         cam_dist = 600;
+        // 全国巡回: この都市で駅を 4 つ巡り、2 分たったら、まだ行っていない近い都市へ
+        if (tour and fly.visits >= 4 and t - city_t0 > 120) return nextCity(app);
     }
     // 地面すれすれまで寄れるように、近くを切る面は目の高さに合わせる
     const vp = mul(perspective(0.9, view[2] / @max(view[3], 1), std.math.clamp(eye[1] * 0.2, 1, 5), 30000), lookAt(eye, at, roll));
@@ -966,20 +1257,14 @@ pub fn draw(app: *App, cv: *gfx.Canvas, area: [4]f32, u: f32, t: f32, hit: HitFn
     const jst = @as(f32, @floatFromInt(@mod(std.time.timestamp() + 9 * 3600, 86400))) / 3600;
     const sun = std.math.clamp(@sin((jst - 6) / 12 * std.math.pi) * 2.5, -1, 1);
     const night: f32 = if (wx.ok and !wx.day) 1 else std.math.clamp(0.5 - sun * 0.5, 0, 1);
-    const sky = Color.mix(Color.hex(0x10324a), Color.hex(0x02060c), night);
+    const sky = Color.mix(Color.hex(0x0b0d10), Color.hex(0x040506), night);
     const fog: f32 = (0.00012 + wx.cloud / 100 * 0.00006 + @min(wx.rain, 10) * 0.00005) * 0.9;
 
+    if (sim != null and t - sim_t0 > 90) sim = null;
     if (initGL()) render3D(cv, view, vp, eye, t, dt, night, sky, fog, u);
 
-    // 地名・駅名・便名(近いものだけ)
-    for (stations[0..n_stations]) |*s| {
-        const d = std.math.hypot(s.p[0] - cam_t[0], s.p[1] - cam_t[1]);
-        if (d > cam_dist * 1.2) continue;
-        if (project(vp, .{ s.p[0], 30, s.p[1] }, view)) |q| {
-            cv.rect(q[0] - 2 * u, q[1] - 2 * u, 4 * u, 4 * u, 2 * u, MAG);
-            _ = cv.text(q[0] + 5 * u, q[1] + 4 * u, 11 * u, INK.alpha(0.85), s.name[0..s.n], .{ .bold = true });
-        }
-    }
+    // 地名: 事件・事故の印、駅(会社つき)、名前のある建物(ロゴつき)、川
+    labels(cv, vp, view, eye, u, t);
     for (planes[0..n_planes]) |*p| {
         const q = planePos(p);
         if (project(vp, q, view)) |s| {
@@ -987,7 +1272,182 @@ pub fn draw(app: *App, cv: *gfx.Canvas, area: [4]f32, u: f32, t: f32, hit: HitFn
         }
     }
     hud(cv, view, u, night);
-    if (fly.on) _ = cv.text(view[0] + view[2] / 2, view[1] + 22 * u, 11 * u, CYAN.alpha(0.8), "鳥の目で巡回中 · 触ると止まる", .{ .bold = true, .alignment = .center });
+    scope(cv, view, u, eye, at);
+    if (fly.on) _ = cv.text(view[0] + view[2] / 2, view[1] + 22 * u, 11 * u, ORANGE.alpha(0.85), if (tour) "全国巡回中 · 鳥の目 · 触ると止まる" else "鳥の目で巡回中 · 触ると止まる", .{ .bold = true, .alignment = .center });
+    // 全国巡回のオン・オフ
+    const tw = 120 * u;
+    const tx = view[0] + view[2] / 2 - tw / 2;
+    const ty = view[1] + view[3] - 40 * u;
+    cv.rect(tx, ty, tw, 24 * u, 2 * u, if (tour) ORANGE.alpha(0.22) else Color.hex(0x050607).alpha(0.8));
+    cv.rectBorder(tx, ty, tw, 24 * u, 2 * u, .{ .a = 0 }, if (tour) ORANGE.alpha(0.8) else Color.hex(0x9aa0a8).alpha(0.6), 1 * u);
+    _ = cv.text(tx + tw / 2, ty + 16 * u, 11 * u, if (tour) INK else DIM, if (tour) "全国巡回 ON" else "全国巡回 OFF", .{ .bold = true, .alignment = .center });
+    hit(tx, ty, tw, 24 * u, 4000);
+    if (sim) |si| simPanel(cv, view, u, t, &news[si]);
+}
+
+// ---------------------------------------------------------------------------
+// 全国巡回: 現在地の都市から、まだ行っていないいちばん近い都市へ順に。全部行ったら最初から
+// ---------------------------------------------------------------------------
+
+var tour = true;
+var visited: [400]bool = [_]bool{false} ** 400;
+var city_t0: f32 = 0;
+
+fn nextCity(app: *App) void {
+    visited[city_sel] = true;
+    const here = cities[city_sel];
+    var best: ?usize = null;
+    var bd: f32 = 1e9;
+    for (cities[0..n_cities], 0..) |*ct, i| {
+        if (visited[i]) continue;
+        const d = @import("ame_lib").hazard.distKm(@floatCast(here.lat), @floatCast(here.lon), @floatCast(ct.lat), @floatCast(ct.lon));
+        if (d < bd) {
+            bd = d;
+            best = i;
+        }
+    }
+    const nx = best orelse blk: {
+        @memset(&visited, false);
+        break :blk (city_sel + 1) % @max(n_cities, 1);
+    };
+    selectCity(app, nx);
+    // 巡回は止めずに、新しい街の上空から降りていく
+    user_t = -100;
+}
+
+// ---------------------------------------------------------------------------
+// 地名(3D の上に重ねる札)
+// ---------------------------------------------------------------------------
+
+/// 札どうしが重ならないように、描いた札の四角を覚えておく
+var placed: [64][4]f32 = undefined;
+var n_placed: usize = 0;
+fn freeSpot(x: f32, y: f32, w: f32, h: f32) bool {
+    for (placed[0..n_placed]) |q| if (x < q[0] + q[2] and x + w > q[0] and y < q[1] + q[3] and y + h > q[1]) return false;
+    if (n_placed < placed.len) {
+        placed[n_placed] = .{ x, y, w, h };
+        n_placed += 1;
+    }
+    return true;
+}
+
+fn kindColor(k: NewsKind) Color {
+    return switch (k) {
+        .fire => Color.hex(0xff7a1a),
+        .accident => Color.hex(0xffd21a),
+        .crime => Color.hex(0xff3355),
+    };
+}
+
+fn labels(cv: *gfx.Canvas, vp: Mat, view: [4]f32, eye: [3]f32, u: f32, t: f32) void {
+    n_placed = 0;
+    const oc = cv.clip;
+    cv.setClip(view[0], view[1], view[2], view[3]);
+    defer cv.clip = oc;
+    const reach: f32 = if (fly.on) 900 else cam_dist * 1.3;
+    const near = struct {
+        fn d(p: [2]f32, e: [3]f32) f32 {
+            return std.math.hypot(p[0] - e[0], p[1] - e[2]);
+        }
+    }.d;
+    // 事件・事故(いちばん上に。遠くても見える)
+    for (news[0..n_news], 0..) |*nw, i| {
+        if (!nw.loc) continue;
+        const q = project(vp, .{ nw.p[0], 140, nw.p[1] }, view) orelse continue;
+        const col = kindColor(nw.kind);
+        const blink = 0.6 + 0.4 * @sin(t * 6 + @as(f32, @floatFromInt(i)));
+        var lb: [64]u8 = undefined;
+        const head = std.fmt.bufPrint(&lb, "⚠ {s}", .{citydata.kindName(@enumFromInt(@intFromEnum(nw.kind)))}) catch "";
+        const w = 190 * u;
+        if (!freeSpot(q[0] - 4 * u, q[1] - 30 * u, w, 30 * u)) continue;
+        cv.rect(q[0] - 4 * u, q[1] - 30 * u, w, 30 * u, 0, Color.hex(0x120206).alpha(0.82));
+        cv.rect(q[0] - 4 * u, q[1] - 30 * u, 3 * u, 30 * u, 0, col.alpha(blink));
+        _ = cv.text(q[0] + 4 * u, q[1] - 18 * u, 10 * u, col, head, .{ .bold = true });
+        _ = cv.text(q[0] + 4 * u, q[1] - 5 * u, 10 * u, INK, nw.title[0..nw.tn], .{ .max_w = w - 12 * u });
+    }
+    // 駅: 名前と会社の札(会社の色、ロゴ)
+    for (stations[0..n_stations]) |*s| {
+        if (near(s.p, eye) > reach) continue;
+        const q = project(vp, .{ s.p[0], 30, s.p[1] }, view) orelse continue;
+        var w = 14 * u + cv.measure(s.name[0..s.n], 12 * u, true);
+        for (s.ops) |oi| if (oi != 255) {
+            w += cv.measure(citydata.ops[oi].short, 9 * u, true) + 24 * u;
+        };
+        if (!freeSpot(q[0] - 4 * u, q[1] - 12 * u, w, 18 * u)) continue;
+        cv.rect(q[0] - 4 * u, q[1] - 12 * u, w, 18 * u, 0, Color.hex(0x02080e).alpha(0.78));
+        cv.rect(q[0] - 4 * u, q[1] - 12 * u, w, 1 * u, 0, MAG.alpha(0.8));
+        cv.rect(q[0] - 1 * u, q[1] - 6 * u, 5 * u, 5 * u, 2.5 * u, MAG);
+        var x = q[0] + 8 * u;
+        x += cv.text(x, q[1] + 2 * u, 12 * u, INK, s.name[0..s.n], .{ .bold = true }) + 6 * u;
+        for (s.ops) |oi| if (oi != 255) {
+            const op = citydata.ops[oi];
+            const col = Color.hex(op.color);
+            const tw = cv.measure(op.short, 9 * u, true);
+            const lt = logoTex(logoFor(op.site));
+            cv.rect(x, q[1] - 9 * u, tw + (if (lt != 0) 18 * u else 8 * u), 13 * u, 2 * u, col.alpha(0.9));
+            var tx = x + 4 * u;
+            if (lt != 0) {
+                cv.rect(x + 2 * u, q[1] - 8 * u, 11 * u, 11 * u, 2 * u, Color.hex(0xffffff));
+                cv.image(lt, x + 2.5 * u, q[1] - 7.5 * u, 10 * u, 10 * u, 0);
+                tx += 10 * u;
+            }
+            _ = cv.text(tx, q[1] + 1 * u, 9 * u, Color.hex(0xffffff), op.short, .{ .bold = true });
+            x += tw + (if (lt != 0) 18 * u else 8 * u) + 4 * u;
+        };
+    }
+    // 名前のある建物・施設: 近いもの 16 個まで(ロゴ・名前・種類)
+    var pick: [16]u16 = undefined;
+    var pd: [16]f32 = undefined;
+    var np: usize = 0;
+    for (places[0..n_places], 0..) |*pl, i| {
+        const d = near(pl.p, eye);
+        if (d > reach * 0.7) continue;
+        // 近い順に差し込む
+        var k = np;
+        if (np < pick.len) np += 1 else if (d >= pd[np - 1]) continue else k = np - 1;
+        while (k > 0 and pd[k - 1] > d) : (k -= 1) {
+            pick[k] = pick[k - 1];
+            pd[k] = pd[k - 1];
+        }
+        pick[k] = @intCast(i);
+        pd[k] = d;
+    }
+    for (pick[0..np]) |i| {
+        const pl = &places[i];
+        const top = project(vp, .{ pl.p[0], 45, pl.p[1] }, view) orelse continue;
+        const lt = logoTex(pl.logo);
+        const nw = cv.measure(pl.name[0..pl.n], 11 * u, true);
+        const kw = cv.measure(pl.kind[0..pl.kn], 9 * u, false);
+        const w = @max(nw, kw) + (if (lt != 0) 34 * u else 12 * u);
+        const x = top[0] + 10 * u;
+        const y = top[1] - 34 * u;
+        if (!freeSpot(x, y, w, 28 * u)) continue;
+        // 引き出し線と、角の括弧(ハッカー風)
+        cv.line(top[0], top[1], x, y + 28 * u, 1 * u, CYAN.alpha(0.6));
+        cv.rect(top[0] - 2 * u, top[1] - 2 * u, 4 * u, 4 * u, 2 * u, CYAN);
+        cv.rect(x, y, w, 28 * u, 0, Color.hex(0x02080e).alpha(0.8));
+        cv.rect(x, y, 6 * u, 1 * u, 0, CYAN);
+        cv.rect(x, y, 1 * u, 6 * u, 0, CYAN);
+        cv.rect(x + w - 6 * u, y + 28 * u - 1 * u, 6 * u, 1 * u, 0, CYAN);
+        cv.rect(x + w - 1 * u, y + 22 * u, 1 * u, 6 * u, 0, CYAN);
+        var tx = x + 6 * u;
+        if (lt != 0) {
+            cv.rect(x + 4 * u, y + 4 * u, 20 * u, 20 * u, 3 * u, Color.hex(0xffffff));
+            cv.image(lt, x + 6 * u, y + 6 * u, 16 * u, 16 * u, 0);
+            tx = x + 28 * u;
+        }
+        _ = cv.text(tx, y + 13 * u, 11 * u, INK, pl.name[0..pl.n], .{ .bold = true });
+        _ = cv.text(tx, y + 24 * u, 9 * u, if (pl.kn > 0) CYAN.alpha(0.85) else DIM, if (pl.kn > 0) pl.kind[0..pl.kn] else "建物", .{});
+    }
+    // 川
+    for (rivers[0..n_rivers]) |*rv| {
+        if (near(rv.p, eye) > reach * 1.5) continue;
+        const q = project(vp, .{ rv.p[0], 4, rv.p[1] }, view) orelse continue;
+        const w = cv.measure(rv.name[0..rv.n], 11 * u, true) + 22 * u;
+        if (!freeSpot(q[0] - w / 2, q[1] - 10 * u, w, 16 * u)) continue;
+        _ = cv.text(q[0] - w / 2, q[1] + 2 * u, 11 * u, Color.hex(0x4aa8ff), "〰", .{});
+        _ = cv.text(q[0] - w / 2 + 16 * u, q[1] + 2 * u, 11 * u, Color.hex(0x9fd0ff), rv.name[0..rv.n], .{ .bold = true, .glow = 4 * u, .glow_color = Color.hex(0x0050ff).alpha(0.6) });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1009,9 +1469,11 @@ const Fly = struct {
     /// 道に乗っている(false = 道がまだ届いていない・取れない: ビルの少し上を行き先へまっすぐ飛ぶ)
     road: bool = false,
     p: [2]f32 = .{ 0, 0 },
+    /// この都市で着いた駅の数(全国巡回で次の都市へ移る目安)
+    visits: u32 = 0,
 };
 var fly: Fly = .{};
-const FLY_SPEED: f32 = 26; // m/s(時速 95 km ほど)
+const FLY_SPEED: f32 = 20; // m/s(時速 72 km ほど。ヘリコプターの巡回)
 const MIN_DIST: f32 = 30;
 
 /// 飛ぶ道: 幅のある道(種類 0〜2)。細い道はビルが近すぎる
@@ -1045,6 +1507,7 @@ fn nearestRoad(p: [2]f32) ?OnRoad {
 /// 次の行き先: 今いる所から離れた駅(駅が無ければ遠くの適当な方向)
 fn newGoal(t: f32) void {
     fly.goal_t = t;
+    fly.visits += 1;
     if (n_stations > 0) {
         for (0..6) |_| {
             fly.goal = stations[rng.random().uintLessThan(usize, n_stations)].p;
@@ -1125,23 +1588,23 @@ fn stepFly(dt: f32, t: f32, eye0: [3]f32, look0: [3]f32) void {
     }
     const p = fly.p;
     if (std.math.hypot(p[0] - fly.goal[0], p[1] - fly.goal[1]) < 150 or t - fly.goal_t > 80) newGoal(t);
-    // 高さ: ふだんはビルの谷間(20〜34 m。道が無ければビルの少し上の 70 m)。行き先が変わると 7 秒かけて舞い上がり、また降りる
-    const since = t - fly.goal_t;
-    const soar: f32 = if (since >= 0 and since < 7) @sin(since / 7 * std.math.pi) else 0;
-    const alt = (if (fly.road) @as(f32, 27) else 70) + 7 * @sin(t * 0.37) + 170 * soar;
-    const ke = @min(dt * 2.2, 1);
-    fly.eye = .{ fly.eye[0] + (p[0] - fly.eye[0]) * ke, fly.eye[1] + (alt - fly.eye[1]) * ke, fly.eye[2] + (p[1] - fly.eye[2]) * ke };
-    const kl = @min(dt * 3, 1);
-    const ly = alt * 0.75 - 4 - 60 * soar;
-    fly.look = .{ fly.look[0] + (ahead[0] - fly.look[0]) * kl, fly.look[1] + (ly - fly.look[1]) * kl, fly.look[2] + (ahead[1] - fly.look[2]) * kl };
-    // 曲がる向きへ傾く(鳥や飛行機のように)
-    const h = std.math.atan2(fly.look[0] - fly.eye[0], fly.look[2] - fly.eye[2]);
-    var dh = h - fly.head;
-    while (dh > std.math.pi) dh -= std.math.tau;
-    while (dh < -std.math.pi) dh += std.math.tau;
-    fly.head = h;
-    const want = std.math.clamp(dh / @max(dt, 0.001) * 0.35, -0.45, 0.45);
-    fly.roll += (want - fly.roll) * @min(dt * 3, 1);
+    // 高さ: ヘリコプターのように一定(ビルの谷間の 27 m。道が無ければビルの少し上の 70 m)。
+    // 上り下りは毎秒 25 m までで、ゆっくり近づける(急降下しない)。傾かない
+    const alt: f32 = if (fly.road) 27 else 70;
+    const ke = @min(dt * 1.6, 1);
+    const vy = std.math.clamp((alt - fly.eye[1]) * @min(dt * 0.6, 1), -25 * dt, 25 * dt);
+    fly.eye = .{ fly.eye[0] + (p[0] - fly.eye[0]) * ke, fly.eye[1] + vy, fly.eye[2] + (p[1] - fly.eye[2]) * ke };
+    // 見る所: 進む先。高い所にいる間は遠くを、ゆるく見下ろす。向きはゆっくり変える
+    const fh = fly.eye[1];
+    // 線の端で先が無いときは今の向きのまま
+    const a0 = norm2(.{ ahead[0] - p[0], ahead[1] - p[1] });
+    if (a0[0] != 0 or a0[1] != 0) fly.head = std.math.atan2(a0[0], a0[1]);
+    const ad = [2]f32{ @sin(fly.head), @cos(fly.head) };
+    const reach = 60 + fh * 1.5;
+    const tgt = [3]f32{ p[0] + ad[0] * reach, fh * 0.6 - 4, p[1] + ad[1] * reach };
+    const kl = @min(dt * 1.2, 1);
+    fly.look = .{ fly.look[0] + (tgt[0] - fly.look[0]) * kl, fly.look[1] + (tgt[1] - fly.look[1]) * kl, fly.look[2] + (tgt[2] - fly.look[2]) * kl };
+    fly.roll = 0;
 }
 
 /// 鳥の目をやめる: 今の視点のまま、ふつうのカメラ(見下ろして回す)に引き継ぐ
@@ -1202,18 +1665,31 @@ fn render3D(cv: *gfx.Canvas, view: [4]f32, vp: Mat, eye: [3]f32, t: f32, dt: f32
     c.glUniform3f(c.glGetUniformLocation(prog_b, "u_eye"), eye[0], eye[1], eye[2]);
     c.glUniform2f(c.glGetUniformLocation(prog_b, "u_center"), cam_t[0], cam_t[1]);
     c.glUniform1f(c.glGetUniformLocation(prog_b, "u_time"), @mod(t, 1000));
-    c.glUniform1f(c.glGetUniformLocation(prog_b, "u_night"), night);
     c.glUniform3f(c.glGetUniformLocation(prog_b, "u_sky"), sky.r, sky.g, sky.b);
     c.glUniform1f(c.glGetUniformLocation(prog_b, "u_fog"), fog);
+    c.glEnable(c.GL_POLYGON_OFFSET_FILL);
+    c.glPolygonOffset(1, 2);
     for (meshes) |g| if (g.m != 0 and g.n > 0) {
         c.glBindVertexArray(g.vao);
+        c.glBindBuffer(c.GL_ELEMENT_ARRAY_BUFFER, g.ibo);
         c.glDrawElements(c.GL_TRIANGLES, g.n, c.GL_UNSIGNED_INT, null);
     };
-
-    // 道・線路(光る帯。深度は書かない)
+    c.glDisable(c.GL_POLYGON_OFFSET_FILL);
+    // 輪郭の線(深度は見るが書かない。足して白く光らせる)
     c.glEnable(c.GL_BLEND);
     c.glBlendFunc(c.GL_ONE, c.GL_ONE);
     c.glDepthMask(c.GL_FALSE);
+    c.glUseProgram(prog_e);
+    c.glUniformMatrix4fv(c.glGetUniformLocation(prog_e, "u_vp"), 1, c.GL_FALSE, &vp);
+    c.glUniform3f(c.glGetUniformLocation(prog_e, "u_eye"), eye[0], eye[1], eye[2]);
+    c.glUniform1f(c.glGetUniformLocation(prog_e, "u_fog"), fog);
+    for (meshes) |g| if (g.m != 0 and g.ne > 0) {
+        c.glBindVertexArray(g.vao);
+        c.glBindBuffer(c.GL_ELEMENT_ARRAY_BUFFER, g.eibo);
+        c.glDrawElements(c.GL_LINES, g.ne, c.GL_UNSIGNED_INT, null);
+    };
+
+    // 道・線路(細い線の帯。深度は書かない)
     if (net_gl.n > 0) {
         c.glUseProgram(prog_n);
         c.glUniformMatrix4fv(c.glGetUniformLocation(prog_n, "u_vp"), 1, c.GL_FALSE, &vp);
@@ -1225,33 +1701,62 @@ fn render3D(cv: *gfx.Canvas, view: [4]f32, vp: Mat, eye: [3]f32, t: f32, dt: f32
         c.glDrawArrays(c.GL_TRIANGLES, 0, net_gl.n);
     }
 
-    // 動くもの(光の点)
+    // 動くもの: 近くは車体の形(線の箱)と灯り、遠くは光の点
     pbuf.clearRetainingCapacity();
-    const car_col = [2]Color{ Color.hex(0xfff2c0), Color.hex(0xff3050) };
+    lbuf.clearRetainingCapacity();
+    const e2 = [2]f32{ eye[0], eye[2] };
     for (cars[0..n_cars]) |*a| {
-        const p = along(a.li, a.s);
-        // 進む向きで前照灯(白)・尾灯(赤)。後ろに短い光の尾
-        const col = car_col[@intFromBool(a.v < 0)];
-        pt(p[0], 1.5, p[1], 10, col, 0.95);
-        const back = along(a.li, a.s - std.math.sign(a.v) * 10);
-        pt(back[0], 1.5, back[1], 4, col, 0.35);
+        const sg = std.math.sign(a.v);
+        const d = dirOn(a.li, a.s, sg);
+        // 左側通行: 進む向きの左の車線へ
+        const L = net_lines.items[a.li];
+        const lane: f32 = switch (L.kind) {
+            0 => 2.3,
+            1 => 1.8,
+            else => 1.2,
+        };
+        const c0 = along(a.li, a.s);
+        const p = [2]f32{ c0[0] + d[1] * lane, c0[1] - d[0] * lane };
+        const dist = std.math.hypot(p[0] - e2[0], p[1] - e2[1]);
+        if (dist < 650) {
+            box(p, d, 0.25, 4.4, 1.8, 1.5, Color.hex(0xf2f4f8), 0.9);
+            // 前照灯(白)・尾灯(赤)
+            pt(p[0] + d[0] * 2.3, 0.8, p[1] + d[1] * 2.3, 1.6, Color.hex(0xffffff), 1);
+            pt(p[0] - d[0] * 2.3, 0.8, p[1] - d[1] * 2.3, 1.3, Color.hex(0xff2a3a), 1);
+        } else pt(p[0], 1.5, p[1], 8, Color.hex(0xf2f4f8), 0.8);
     }
-    for (etrains[0..n_etrains]) |*a| for (0..6) |j| {
-        const p = along(a.li, a.s - std.math.sign(a.v) * @as(f32, @floatFromInt(j)) * 20);
-        pt(p[0], 3, p[1], 9, Color.hex(0x7cff9a), 0.7 - @as(f32, @floatFromInt(j)) * 0.08);
-    };
+    for (etrains[0..n_etrains]) |*a| {
+        const sg = std.math.sign(a.v);
+        // 6 両: 1 両 19 m、線路に沿って曲がる
+        for (0..6) |j| {
+            const sc = a.s - sg * (@as(f32, @floatFromInt(j)) * 20 + 10);
+            const p = along(a.li, sc);
+            if (std.math.hypot(p[0] - e2[0], p[1] - e2[1]) < 1500) {
+                box(p, dirOn(a.li, sc, sg), 0.6, 19, 2.9, 3.6, Color.hex(0xffffff), 0.85);
+            } else pt(p[0], 3, p[1], 9, Color.hex(0xffffff), 0.7);
+        }
+        const hp = along(a.li, a.s);
+        pt(hp[0], 2, hp[1], 3, Color.hex(0xfff6d0), 1);
+    }
     for (trains[0..n_trains]) |*m| {
+        // 都営地下鉄(実データ): 路線の色の 6 両。駅の間はまっすぐ
         const p = moverPos(m, 100);
         const col = Color.hex(LINES[m.line][1]);
-        // 都営地下鉄(実データ): 地下を走るので地面の少し上に大きめの光で
-        pt(p[0], 6, p[1], 26, col, 0.95);
-        pt(p[0], 6, p[1], 60, col, 0.25);
+        const d = norm2(.{ m.b[0] - m.a[0], m.b[1] - m.a[1] });
+        const dd = if (d[0] == 0 and d[1] == 0) [2]f32{ 1, 0 } else d;
+        for (0..6) |j| {
+            const k = @as(f32, @floatFromInt(j)) * 20 + 10;
+            box(.{ p[0] - dd[0] * k, p[1] - dd[1] * k }, dd, 0.6, 19, 2.9, 3.6, col, 1);
+        }
+        pt(p[0], 5, p[1], 30, col, 0.5);
     }
     for (buses[0..n_buses]) |*m| {
         const p = moverPos(m, 60);
-        pt(p[0], 3, p[1], 14, Color.hex(0x30ff80), 0.95);
+        const d = norm2(.{ m.b[0] - m.a[0], m.b[1] - m.a[1] });
+        box(p, if (d[0] == 0 and d[1] == 0) .{ 1, 0 } else d, 0.3, 11, 2.5, 3.1, Color.hex(0x30ff80), 1);
+        pt(p[0], 2, p[1], 6, Color.hex(0x30ff80), 0.6);
     }
-    for (people[0..n_people]) |*p| pt(p.p[0], 1, p.p[1], 5, Color.hex(0xb0e8ff), 0.7);
+    for (people[0..n_people]) |*p| pt(p.p[0], 1, p.p[1], 2.2, Color.hex(0xe8ecf2), 0.85);
     for (planes[0..n_planes]) |*p| {
         const q = planePos(p);
         pt(q[0], q[1], q[2], 30, AMBER, 1);
@@ -1259,6 +1764,7 @@ fn render3D(cv: *gfx.Canvas, view: [4]f32, vp: Mat, eye: [3]f32, t: f32, dt: f32
         var y: f32 = 0;
         while (y < q[1]) : (y += @max(q[1] / 24, 40)) pt(q[0], y, q[2], 3, AMBER, 0.25);
     }
+    incidentPoints(t);
     // 雨: 見ている所の周りに落ちる筋
     if (wx.rain > 0.05) {
         const n: usize = @intFromFloat(std.math.clamp(wx.rain * 300, 100, 1500));
@@ -1271,6 +1777,15 @@ fn render3D(cv: *gfx.Canvas, view: [4]f32, vp: Mat, eye: [3]f32, t: f32, dt: f32
         }
     }
     _ = dt;
+    _ = night;
+    if (lbuf.items.len > 0) {
+        c.glUseProgram(prog_l);
+        c.glUniformMatrix4fv(c.glGetUniformLocation(prog_l, "u_vp"), 1, c.GL_FALSE, &vp);
+        c.glBindVertexArray(lines_vao);
+        c.glBindBuffer(c.GL_ARRAY_BUFFER, lines_vbo);
+        c.glBufferData(c.GL_ARRAY_BUFFER, @intCast(lbuf.items.len * 4), lbuf.items.ptr, c.GL_STREAM_DRAW);
+        c.glDrawArrays(c.GL_LINES, 0, @intCast(lbuf.items.len / 7));
+    }
     if (pbuf.items.len > 0) {
         c.glUseProgram(prog_p);
         c.glUniformMatrix4fv(c.glGetUniformLocation(prog_p, "u_vp"), 1, c.GL_FALSE, &vp);
@@ -1288,7 +1803,7 @@ fn render3D(cv: *gfx.Canvas, view: [4]f32, vp: Mat, eye: [3]f32, t: f32, dt: f32
     c.glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
     c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
     cv.image(fb_tex, view[0], view[1], view[2], view[3], 0);
-    cv.rectBorder(view[0], view[1], view[2], view[3], 0, .{ .a = 0 }, CYAN.alpha(0.35), 1);
+    cv.rectBorder(view[0], view[1], view[2], view[3], 0, .{ .a = 0 }, Color.hex(0x9aa0a8).alpha(0.3), 1);
 }
 
 fn hud(cv: *gfx.Canvas, v: [4]f32, u: f32, night: f32) void {
@@ -1297,9 +1812,10 @@ fn hud(cv: *gfx.Canvas, v: [4]f32, u: f32, night: f32) void {
     const name = if (n_cities > 0) cities[city_sel].name else "";
     const pref = if (n_cities > 0) cities[city_sel].pref else "";
     var lb: [160]u8 = undefined;
-    _ = cv.text(x, y, 22 * u, CYAN, std.fmt.bufPrint(&lb, "{s} {s}", .{ pref, name }) catch "", .{ .bold = true, .glow = 6 * u, .glow_color = CYAN.alpha(0.5) });
-    y += 18 * u;
-    _ = cv.text(x, y, 10 * u, DIM, "CITY TWIN · PLATEAU LIVE", .{ .bold = true });
+    _ = cv.text(x, y - 14 * u, 9 * u, Color.hex(0x9aa0a8), if (fly.on) "TRACE · 巡回" else "MANUAL", .{ .bold = true });
+    _ = cv.text(x, y + 4 * u, 22 * u, Color.hex(0xf2f4f6), std.fmt.bufPrint(&lb, "{s} {s}", .{ pref, name }) catch "", .{ .bold = true });
+    y += 20 * u;
+    _ = cv.text(x, y, 10 * u, Color.hex(0x9aa0a8), "CITY TWIN · PLATEAU LIVE", .{ .bold = true });
     y += 22 * u;
     const rows = [_]struct { Color, []const u8, usize, []const u8 }{
         .{ Color.hex(0xff535f), "都営地下鉄", n_trains, "実況 · ODPT" },
@@ -1329,7 +1845,7 @@ fn hud(cv: *gfx.Canvas, v: [4]f32, u: f32, night: f32) void {
         _ = cv.text(x, y, 11 * u, INK.alpha(0.85), std.fmt.bufPrint(&lb, "{s} {d:.1}℃ · 雲 {d:.0}% · 雨 {d:.1}mm · 風 {d:.0}km/h", .{ wxName(wx.code), wx.temp, wx.cloud, wx.rain, wx.wind }) catch "", .{});
         y += 16 * u;
     }
-    _ = cv.text(x, y, 10 * u, DIM, if (night > 0.5) "夜間 · 窓の灯り" else "昼間", .{});
+    _ = cv.text(x, y, 10 * u, DIM, if (night > 0.5) "夜間" else "昼間", .{});
     if (n_bldg == 0 and n_queue == 0) _ = cv.text(v[0] + v[2] / 2, v[1] + v[3] / 2, 14 * u, DIM, if (pid > 0) "PLATEAU の建物を読み込み中(初回は 1km 四方ごとに数十秒)" else "ame-city を起動できません", .{ .alignment = .center });
     // 操作と出典
     _ = cv.text(v[0] + v[2] - 12 * u, v[1] + 20 * u, 10 * u, DIM, "ドラッグで移動 · 右ドラッグで回転 · ホイールで寄る", .{ .alignment = .right });
@@ -1400,11 +1916,34 @@ fn goHere(app: *App) void {
     if (bd < 15) cam_t = toXZ(h[0], h[1]);
 }
 
-/// 札・一覧を押した(0 = 戻るは ops.zig が処理する)
+/// 札・一覧を押した(0 = 戻るは ops.zig が処理する)。1000+ 都市、2000+ ニュース、3000+ カメラ、4000 全国巡回
 pub fn click(app: *App, idx: usize) void {
+    if (idx == 4000) {
+        tour = !tour;
+        return;
+    }
+    if (idx >= 3000 and idx < 3000 + n_cams) {
+        cam_sel = idx - 3000;
+        cams[cam_sel].failed = false;
+        return;
+    }
+    if (idx >= 2000 and idx < 2000 + n_news) return goNews(idx - 2000);
     if (idx < 1000 or idx - 1000 >= n_cities) return;
     auto_done = true;
     selectCity(app, idx - 1000);
+}
+
+/// ニュースを押した: その場所へ寄って、起きたことを再現する(1 分半)。場所の分からないものは都市の真ん中
+fn goNews(i: usize) void {
+    stopFly();
+    sim = i;
+    sim_t0 = last_t;
+    const nw = &news[i];
+    cam_t = if (nw.loc) nw.p else .{ 0, 0 };
+    dist_target = 420;
+    cam_pitch = 0.5;
+    // 見ている間は飛び始めない(1 分ほど)
+    user_t = last_t + 60;
 }
 
 fn selectCity(app: *App, i: usize) void {
@@ -1423,6 +1962,8 @@ fn selectCity(app: *App, i: usize) void {
     view_written = .{ 0, 0 };
     dist_target = 1800;
     fly.on = false;
+    fly.visits = 0;
+    city_t0 = last_t;
     user_t = last_t; // 新しい街は、まず上から見せてから飛び始める
     start(app);
 }
@@ -1474,4 +2015,324 @@ pub fn pointer(ev: surface.PointerEvent, t: f32) bool {
         },
     }
     return false;
+}
+
+// ---------------------------------------------------------------------------
+// 事件・事故の印と再現(3D の光の点)
+// ---------------------------------------------------------------------------
+
+fn hash01(i: u32) f32 {
+    var x = i *% 2654435761;
+    x ^= x >> 15;
+    x *%= 2246822519;
+    x ^= x >> 13;
+    return @as(f32, @floatFromInt(x & 0xffff)) / 65535;
+}
+
+fn ring(cp: [2]f32, r: f32, y: f32, n: usize, col: Color, a: f32, size: f32) void {
+    for (0..n) |k| {
+        const ang = @as(f32, @floatFromInt(k)) / @as(f32, @floatFromInt(n)) * std.math.tau;
+        pt(cp[0] + @cos(ang) * r, y, cp[1] + @sin(ang) * r, size, col, a);
+    }
+}
+
+fn incidentPoints(t: f32) void {
+    for (news[0..n_news], 0..) |*nw, i| {
+        if (!nw.loc) continue;
+        const col = kindColor(nw.kind);
+        // 光の柱と、地面に広がる輪
+        var y: f32 = 0;
+        while (y < 140) : (y += 7) pt(nw.p[0], y, nw.p[1], 7, col, 0.55);
+        const k = @mod(t * 0.6 + @as(f32, @floatFromInt(i)) * 0.3, 1);
+        ring(nw.p, 15 + 70 * k, 0.6, 28, col, (1 - k) * 0.9, 7);
+        if (sim == i) simPoints(nw, t - sim_t0, t);
+    }
+}
+
+/// 再現(推定): 火事は炎と風に流れる煙、事故・事件は規制線。どれも周りから緊急車両が駆けつける
+fn simPoints(nw: *const NewsItem, el: f32, t: f32) void {
+    const p = nw.p;
+    switch (nw.kind) {
+        .fire => {
+            const wr = wx.wdir * std.math.pi / 180;
+            const wind = [2]f32{ -@sin(wr), @cos(wr) };
+            for (0..50) |k| {
+                const s = hash01(@intCast(k));
+                const ph = @mod(s * 7 + t * (0.9 + s * 0.6), 1);
+                const ang = s * std.math.tau * 3;
+                pt(p[0] + @cos(ang) * 10 * (1 - ph), ph * 40, p[1] + @sin(ang) * 10 * (1 - ph), 16 * (1 - ph) + 3, Color.mix(Color.hex(0xffe066), Color.hex(0xff2a00), ph), 0.9);
+            }
+            for (0..70) |k| {
+                const s = hash01(@intCast(k + 100));
+                const ph = @mod(s * 5 + t * 0.12, 1);
+                const spread = 10 + ph * 50;
+                const drift = ph * (60 + wx.wind * 8);
+                pt(p[0] + wind[0] * drift + (s - 0.5) * spread, 35 + ph * 260, p[1] + wind[1] * drift + (hash01(@intCast(k + 300)) - 0.5) * spread, 30 + ph * 50, Color.hex(0x8a8f99), 0.3 * (1 - ph));
+            }
+        },
+        .accident, .crime => {
+            // 規制線(黄と黒の点線)
+            for (0..40) |k| {
+                const ang = @as(f32, @floatFromInt(k)) / 40 * std.math.tau;
+                pt(p[0] + @cos(ang) * 55, 1.2, p[1] + @sin(ang) * 55, 6, if (k % 2 == 0) Color.hex(0xffd21a) else Color.hex(0x202020), 0.95);
+            }
+        },
+    }
+    // 緊急車両: 4 方向の 900 m 先から、35 秒かけて駆けつける。赤と青(火事は赤と白)の回転灯
+    const k = std.math.clamp(el / 35, 0, 1);
+    const e = 1 - (1 - k) * (1 - k) * (1 - k);
+    for (0..4) |i| {
+        const ang = @as(f32, @floatFromInt(i)) * std.math.pi / 2 + 0.5;
+        const d = [2]f32{ @cos(ang), @sin(ang) };
+        const from = [2]f32{ p[0] + d[0] * 900, p[1] + d[1] * 900 };
+        const to = [2]f32{ p[0] + d[0] * 30, p[1] + d[1] * 30 };
+        const q = [2]f32{ from[0] + (to[0] - from[0]) * e, from[1] + (to[1] - from[1]) * e };
+        const lit = @mod(@floor(t * 6) + @as(f32, @floatFromInt(i)), 2) == 0;
+        const alt = if (nw.kind == .fire) Color.hex(0xffffff) else Color.hex(0x2a6bff);
+        const col = if (lit) Color.hex(0xff1830) else alt;
+        pt(q[0], 2.5, q[1], 14, col, 1);
+        pt(q[0], 2.5, q[1], 50, col, 0.3);
+    }
+}
+
+/// 再現している間の札(見ている画面の左下)
+fn simPanel(cv: *gfx.Canvas, v: [4]f32, u: f32, t: f32, nw: *const NewsItem) void {
+    const w = @min(420 * u, v[2] - 24 * u);
+    const h = 78 * u;
+    const x = v[0] + 12 * u;
+    const y = v[1] + v[3] - h - 50 * u;
+    const col = kindColor(nw.kind);
+    cv.rect(x, y, w, h, 0, Color.hex(0x05020a).alpha(0.88));
+    cv.rectBorder(x, y, w, h, 0, .{ .a = 0 }, col.alpha(0.8), 1 * u);
+    var lb: [96]u8 = undefined;
+    _ = cv.text(x + 10 * u, y + 16 * u, 10 * u, col, std.fmt.bufPrint(&lb, "SIMULATION // {s}の再現(推定)", .{citydata.kindName(@enumFromInt(@intFromEnum(nw.kind)))}) catch "", .{ .bold = true });
+    _ = cv.text(x + w - 10 * u, y + 16 * u, 10 * u, col.alpha(0.6 + 0.4 * @sin(t * 5)), "● LIVE", .{ .bold = true, .alignment = .right });
+    _ = cv.text(x + 10 * u, y + 36 * u, 13 * u, INK, nw.title[0..nw.tn], .{ .bold = true, .max_w = w - 20 * u });
+    var ab: [32]u8 = undefined;
+    _ = cv.text(x + 10 * u, y + 54 * u, 10 * u, DIM, std.fmt.bufPrint(&lb, "{s} · {s} · {s}", .{ if (nw.loc) nw.place[0..nw.pn] else "場所不明(都市の中心)", ago(nw.t, &ab), nw.src[0..nw.sn] }) catch "", .{ .max_w = w - 20 * u });
+    const k = std.math.clamp((t - sim_t0) / 90, 0, 1);
+    cv.rect(x + 10 * u, y + h - 12 * u, (w - 20 * u), 3 * u, 0, col.alpha(0.2));
+    cv.rect(x + 10 * u, y + h - 12 * u, (w - 20 * u) * k, 3 * u, 0, col);
+}
+
+fn ago(ts: i64, out: []u8) []const u8 {
+    if (ts <= 0) return "";
+    const s = std.time.timestamp() - ts;
+    if (s < 3600) return std.fmt.bufPrint(out, "{d}分前", .{@max(@divFloor(s, 60), 1)}) catch "";
+    if (s < 86400) return std.fmt.bufPrint(out, "{d}時間前", .{@divFloor(s, 3600)}) catch "";
+    return std.fmt.bufPrint(out, "{d}日前", .{@divFloor(s, 86400)}) catch "";
+}
+
+// ---------------------------------------------------------------------------
+// 右の欄: ライブカメラ・事件と事故・運行情報・混雑(ハッカーの監視卓のように)
+// ---------------------------------------------------------------------------
+
+fn sideHeader(cv: *gfx.Canvas, x: f32, y: f32, w: f32, u: f32, tag: []const u8, title: []const u8, col: Color) void {
+    cv.rect(x, y, w, 20 * u, 0, col.alpha(0.12));
+    cv.rect(x, y, 3 * u, 20 * u, 0, col);
+    const tw = cv.text(x + 8 * u, y + 14 * u, 10 * u, col, tag, .{ .bold = true });
+    _ = cv.text(x + 16 * u + tw, y + 14 * u, 10 * u, INK.alpha(0.8), title, .{});
+}
+
+fn drawSide(cv: *gfx.Canvas, r: [4]f32, u: f32, t: f32, hit: HitFn) void {
+    cv.rect(r[0], r[1], r[2], r[3], 0, Color.hex(0x02080e).alpha(0.88));
+    cv.rectBorder(r[0], r[1], r[2], r[3], 0, .{ .a = 0 }, CYAN.alpha(0.3), 1);
+    const oc = cv.clip;
+    cv.setClip(r[0], r[1], r[2], r[3]);
+    defer cv.clip = oc;
+    const x = r[0] + 6 * u;
+    const w = r[2] - 12 * u;
+    const bottom = r[1] + r[3];
+    var y = r[1] + 6 * u;
+    var lb: [200]u8 = undefined;
+    const city = if (n_cities > 0) cities[city_sel].name else "";
+
+    // ---- ライブカメラ ----
+    sideHeader(cv, x, y, w, u, "LIVE CAM", std.fmt.bufPrint(&lb, "ライブカメラ · {s}", .{city}) catch "", Color.hex(0xff3355));
+    y += 24 * u;
+    const vh = w * 9 / 16;
+    cv.rect(x, y, w, vh, 0, Color.hex(0x000000));
+    const ok_video = if (@import("ops.zig").cityVideo()) |p| blk: {
+        if (p.tex == 0 or p.w <= 0 or p.h <= 0) break :blk false;
+        const ar = @as(f32, @floatFromInt(p.w)) / @as(f32, @floatFromInt(p.h));
+        const dw = @min(w, vh * ar);
+        const dh = dw / ar;
+        cv.image(p.tex, x + (w - dw) / 2, y + (vh - dh) / 2, dw, dh, 0);
+        break :blk true;
+    } else false;
+    if (!ok_video) {
+        if (cam_sel < n_cams and camTex(&cams[cam_sel]) != 0) {
+            cv.image(cams[cam_sel].tex, x, y, w, vh, 0);
+        } else _ = cv.text(x + w / 2, y + vh / 2, 11 * u, DIM, if (n_cams == 0) "ライブカメラを探しています…" else "映像に接続中…", .{ .alignment = .center });
+    }
+    // 走査線・角の括弧・REC・時刻・カメラ名
+    var sy: f32 = y;
+    while (sy < y + vh) : (sy += 3 * u) cv.rect(x, sy, w, 1 * u, 0, Color.hex(0x000000).alpha(0.18));
+    for ([_][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 1 } }) |cn| {
+        const cx = x + cn[0] * (w - 14 * u);
+        const cy = y + cn[1] * (vh - 14 * u);
+        cv.rect(cx, cy + (if (cn[1] > 0) 13 * u else 0), 14 * u, 1.5 * u, 0, CYAN);
+        cv.rect(cx + (if (cn[0] > 0) 12.5 * u else 0), cy, 1.5 * u, 14 * u, 0, CYAN);
+    }
+    if (n_cams > 0) {
+        cv.rect(x + 10 * u, y + 10 * u, 7 * u, 7 * u, 3.5 * u, Color.hex(0xff2040).alpha(if (@mod(t, 1.2) < 0.7) 1 else 0.2));
+        _ = cv.text(x + 22 * u, y + 17 * u, 10 * u, INK, std.fmt.bufPrint(&lb, "REC · CAM-{d:0>2}{s}", .{ cam_sel + 1, if (ok_video) " · LIVE" else " · STILL" }) catch "", .{ .bold = true });
+        const now = @mod(std.time.timestamp() + 9 * 3600, 86400);
+        _ = cv.text(x + w - 10 * u, y + 17 * u, 10 * u, INK, std.fmt.bufPrint(&lb, "{d:0>2}:{d:0>2}:{d:0>2} JST", .{ @divFloor(now, 3600), @divFloor(@mod(now, 3600), 60), @mod(now, 60) }) catch "", .{ .bold = true, .alignment = .right });
+        if (cam_sel < n_cams) {
+            cv.rect(x, y + vh - 20 * u, w, 20 * u, 0, Color.hex(0x000000).alpha(0.6));
+            _ = cv.text(x + 8 * u, y + vh - 6 * u, 10 * u, INK, cams[cam_sel].title[0..cams[cam_sel].tn], .{ .max_w = w - 16 * u });
+        }
+        hit(x, y, w, vh, 3000 + (cam_sel + 1) % n_cams);
+    }
+    y += vh + 4 * u;
+    if (n_cams > 1) {
+        const tw = (w - 3 * 4 * u) / 4;
+        const th = tw * 9 / 16;
+        for (cams[0..n_cams], 0..) |*cm, i| {
+            const tx = x + @as(f32, @floatFromInt(i)) * (tw + 4 * u);
+            cv.rect(tx, y, tw, th, 0, Color.hex(0x000000));
+            if (camTex(cm) != 0) cv.image(cm.tex, tx, y, tw, th, 0);
+            cv.rectBorder(tx, y, tw, th, 0, .{ .a = 0 }, if (i == cam_sel) CYAN else CYAN.alpha(0.25), if (i == cam_sel) 1.5 * u else 1 * u);
+            _ = cv.text(tx + 3 * u, y + th - 3 * u, 8 * u, INK, std.fmt.bufPrint(&lb, "{d:0>2}", .{i + 1}) catch "", .{ .bold = true });
+            hit(tx, y, tw, th, 3000 + i);
+        }
+        y += th + 4 * u;
+    }
+    y += 6 * u;
+
+    // ---- 事件・事故 ----
+    sideHeader(cv, x, y, w, u, "INCIDENT", std.fmt.bufPrint(&lb, "事件・事故 · {s} · 直近 2 日", .{city}) catch "", Color.hex(0xff7a1a));
+    y += 24 * u;
+    const inc_end = bottom - 150 * u;
+    if (n_news == 0) {
+        _ = cv.text(x + 4 * u, y + 12 * u, 10 * u, DIM, "報道はありません(Google ニュース)", .{});
+        y += 20 * u;
+    }
+    for (news[0..n_news], 0..) |*nw, i| {
+        if (y + 38 * u > inc_end or i >= 6) break;
+        const col = kindColor(nw.kind);
+        if (sim == i) cv.rect(x, y, w, 36 * u, 0, col.alpha(0.16));
+        cv.rect(x, y, 3 * u, 36 * u, 0, col);
+        const kn = citydata.kindName(@enumFromInt(@intFromEnum(nw.kind)));
+        const kw = cv.measure(kn, 9 * u, true) + 8 * u;
+        cv.rect(x + 7 * u, y + 4 * u, kw, 13 * u, 2 * u, col.alpha(0.9));
+        _ = cv.text(x + 11 * u, y + 14 * u, 9 * u, Color.hex(0x000000), kn, .{ .bold = true });
+        _ = cv.text(x + 11 * u + kw, y + 14 * u, 10.5 * u, INK, nw.title[0..nw.tn], .{ .bold = true, .max_w = w - kw - 16 * u });
+        var ab: [32]u8 = undefined;
+        _ = cv.text(x + 11 * u, y + 30 * u, 9 * u, DIM, std.fmt.bufPrint(&lb, "{s}{s} · {s} · {s}", .{ if (nw.loc) "◎ " else "", if (nw.loc) nw.place[0..nw.pn] else "場所不明", ago(nw.t, &ab), nw.src[0..nw.sn] }) catch "", .{ .max_w = w - 16 * u });
+        hit(x, y, w, 36 * u, 2000 + i);
+        y += 38 * u;
+    }
+    y += 4 * u;
+
+    // ---- 運行情報 ----
+    sideHeader(cv, x, y, w, u, "RAIL", "運行情報 · この地方(Yahoo!路線情報)", Color.hex(0xffd21a));
+    y += 24 * u;
+    const rail_end = bottom - 86 * u;
+    if (n_delays == 0) {
+        _ = cv.text(x + 4 * u, y + 12 * u, 10 * u, DIM, "遅れ・運休の情報はありません", .{});
+        y += 20 * u;
+    }
+    for (delays[0..n_delays], 0..) |*d, di| {
+        if (y + 26 * u > rail_end or di >= 5) break;
+        const st = d.status[0..d.sn];
+        const bad = std.mem.indexOf(u8, st, "見合わせ") != null or std.mem.indexOf(u8, st, "運休") != null;
+        const col = if (bad) Color.hex(0xff3355) else if (std.mem.indexOf(u8, st, "遅") != null) Color.hex(0xff9a1a) else Color.hex(0xffd21a);
+        const sw = cv.measure(st, 9 * u, true) + 8 * u;
+        cv.rect(x + 2 * u, y + 2 * u, sw, 13 * u, 2 * u, col.alpha(0.9));
+        _ = cv.text(x + 6 * u, y + 12 * u, 9 * u, Color.hex(0x000000), st, .{ .bold = true });
+        _ = cv.text(x + 8 * u + sw, y + 12 * u, 10.5 * u, INK, d.line[0..d.ln], .{ .bold = true, .max_w = w - sw - 10 * u });
+        _ = cv.text(x + 6 * u, y + 24 * u, 9 * u, DIM, d.text[0..d.tn], .{ .max_w = w - 10 * u });
+        y += 28 * u;
+    }
+    y += 4 * u;
+
+    // ---- 混雑(国道の交通量から推定) ----
+    sideHeader(cv, x, y, w, u, "TRAFFIC", "混雑 · 国道の交通量から推定(JARTIC)", CYAN);
+    y += 24 * u;
+    var top: [4]usize = undefined;
+    var nt: usize = 0;
+    for (obs[0..n_obs], 0..) |o, i| {
+        if (o.v < 150) continue;
+        var k = nt;
+        if (nt < top.len) nt += 1 else if (o.v <= obs[top[nt - 1]].v) continue else k = nt - 1;
+        while (k > 0 and obs[top[k - 1]].v < o.v) : (k -= 1) top[k] = top[k - 1];
+        top[k] = i;
+    }
+    if (nt == 0) _ = cv.text(x + 4 * u, y + 12 * u, 10 * u, DIM, if (n_obs == 0) "観測点のデータを待っています" else "目立った混雑はありません", .{});
+    for (top[0..nt]) |i| {
+        if (y + 14 * u > bottom) break;
+        const o = obs[i];
+        // いちばん近い駅の名前で場所を示す
+        var nm: []const u8 = "国道";
+        var bd: f32 = 2500;
+        for (stations[0..n_stations]) |*s| {
+            const d = std.math.hypot(s.p[0] - o.p[0], s.p[1] - o.p[1]);
+            if (d < bd) {
+                bd = d;
+                nm = s.name[0..s.n];
+            }
+        }
+        const lvl: []const u8 = if (o.v >= 350) "渋滞" else if (o.v >= 250) "混雑" else "やや多い";
+        const col = if (o.v >= 350) Color.hex(0xff3355) else if (o.v >= 250) Color.hex(0xff9a1a) else Color.hex(0xffd21a);
+        _ = cv.text(x + 4 * u, y + 11 * u, 10 * u, col, lvl, .{ .bold = true });
+        _ = cv.text(x + 48 * u, y + 11 * u, 10 * u, INK, std.fmt.bufPrint(&lb, "{s}付近", .{nm}) catch "", .{ .max_w = w - 140 * u });
+        cv.rect(x + w - 88 * u, y + 4 * u, 50 * u, 6 * u, 0, col.alpha(0.2));
+        cv.rect(x + w - 88 * u, y + 4 * u, 50 * u * std.math.clamp(o.v / 450, 0, 1), 6 * u, 0, col);
+        _ = cv.text(x + w - 2 * u, y + 11 * u, 9 * u, DIM, std.fmt.bufPrint(&lb, "{d:.0}台", .{o.v}) catch "", .{ .alignment = .right });
+        y += 16 * u;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 照準の枠(線画の地図に重ねる計器): 四隅の括弧・右の高度の目盛り・方位・時刻
+// ---------------------------------------------------------------------------
+
+fn scope(cv: *gfx.Canvas, v: [4]f32, u: f32, eye: [3]f32, at: [3]f32) void {
+    const W = Color.hex(0xd8dce2);
+    const G = Color.hex(0x8a9098);
+    const m = 8 * u;
+    const L = 22 * u;
+    for ([_][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 1 } }) |cn| {
+        const x = v[0] + m + cn[0] * (v[2] - 2 * m);
+        const y = v[1] + m + cn[1] * (v[3] - 2 * m);
+        const sx: f32 = if (cn[0] > 0) -1 else 1;
+        const sy: f32 = if (cn[1] > 0) -1 else 1;
+        cv.rect(@min(x, x + sx * L), y - (if (sy < 0) 1 * u else 0), L, 1 * u, 0, W.alpha(0.7));
+        cv.rect(x - (if (sx < 0) 1 * u else 0), @min(y, y + sy * L), 1 * u, L, 0, W.alpha(0.7));
+    }
+    // 右の高度の目盛り(0〜500 m。今の高さに橙の印)
+    const rx = v[0] + v[2] - 24 * u;
+    const top = v[1] + v[3] * 0.28;
+    const bot = v[1] + v[3] * 0.82;
+    cv.rect(rx, top, 1 * u, bot - top, 0, G.alpha(0.6));
+    var lb: [48]u8 = undefined;
+    var k: f32 = 0;
+    while (k <= 500) : (k += 50) {
+        const y = bot - (bot - top) * k / 500;
+        const big = @mod(k, 100) == 0;
+        cv.rect(rx - (if (big) 8 * u else 4 * u), y, if (big) 8 * u else 4 * u, 1 * u, 0, G.alpha(0.7));
+        if (big) _ = cv.text(rx - 11 * u, y + 3 * u, 8 * u, G, std.fmt.bufPrint(&lb, "+{d:.0}", .{k}) catch "", .{ .alignment = .right });
+    }
+    const ay = bot - (bot - top) * std.math.clamp(eye[1] / 500, 0, 1);
+    cv.rect(rx - 10 * u, ay - 1 * u, 10 * u, 2 * u, 0, ORANGE);
+    _ = cv.text(rx + 4 * u, ay - 12 * u, 9 * u, ORANGE, "ALT", .{ .bold = true, .alignment = .right });
+    _ = cv.text(rx + 4 * u, ay + 12 * u, 9 * u, ORANGE, std.fmt.bufPrint(&lb, "{d:.1} M", .{eye[1]}) catch "", .{ .bold = true, .alignment = .right });
+    // 下: 方位・見下ろす角度・速さ
+    const hdg = @mod(std.math.atan2(at[0] - eye[0], -(at[2] - eye[2])) * 180 / std.math.pi + 360, 360);
+    const dh = std.math.hypot(at[0] - eye[0], at[2] - eye[2]);
+    const pitch = std.math.atan2(at[1] - eye[1], @max(dh, 0.01)) * 180 / std.math.pi;
+    const bx = v[0] + v[2] - 30 * u;
+    const by = v[1] + v[3] - 58 * u;
+    const cols = [_]struct { []const u8, []const u8 }{
+        .{ "SPD", std.fmt.bufPrint(lb[0..16], "{d:.0}", .{if (fly.on) FLY_SPEED * 3.6 else 0}) catch "" },
+        .{ "PITCH", std.fmt.bufPrint(lb[16..32], "{d:.1}", .{pitch}) catch "" },
+        .{ "HDG", std.fmt.bufPrint(lb[32..48], "{d:0>3.0}", .{hdg}) catch "" },
+    };
+    for (cols, 0..) |cl, i| {
+        const x = bx - @as(f32, @floatFromInt(2 - i)) * 52 * u;
+        _ = cv.text(x, by, 8 * u, G, cl[0], .{ .alignment = .right });
+        _ = cv.text(x, by + 16 * u, 13 * u, if (i == 2) ORANGE else W, cl[1], .{ .bold = true, .alignment = .right });
+    }
 }
