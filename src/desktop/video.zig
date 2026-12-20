@@ -213,6 +213,11 @@ pub const Player = struct {
             last_error = no_libmpv_hint;
             return null;
         };
+        // ネットの動画は https だけ(http・rtmp などの暗号化されていない手段で、途中で差し替えられたものを解かない)
+        if (std.mem.indexOf(u8, path, "://") != null and !std.mem.startsWith(u8, path, "https://")) {
+            last_error = "https 以外の動画は開きません";
+            return null;
+        }
         const m = a.create() orelse return null;
         // 壁紙向け: 音なし・無限ループ・ハードウェア復号・字幕や OSD なし
         const opts = [_][2][*:0]const u8{
@@ -242,6 +247,12 @@ pub const Player = struct {
             .{ "cache", "no" },
             .{ "demuxer-max-bytes", "4MiB" },
             .{ "demuxer-max-back-bytes", "0" },
+            // FFmpeg の脆弱性への備え(配布元の FFmpeg が古いままのことがあるので、入口を狭くする):
+            // 字幕は読まない・デコーダは一般的な動画のものだけ(末尾に , が無いので、ほかへは落ちない)・
+            // 通信の手段も決めたものだけ(入れ物の形式の format_whitelist は mpv からは設定できない)。音(audio=no)とフィルタ(libavfilter)はもともと使わない
+            .{ "sid", "no" },
+            .{ "vd", "lavc:h264,lavc:hevc,lavc:vp8,lavc:vp9,lavc:av1,lavc:libdav1d,lavc:mpeg4,lavc:mpeg2video,lavc:gif" },
+            .{ "demuxer-lavf-o", "protocol_whitelist=[file,https,tls,tcp,crypto,hls,data]" },
         };
         for (opts) |o| _ = a.set_option_string(m, o[0], o[1]);
         // 調べるとき: AME_MPV_LOG=<ファイル> で mpv のくわしいログ(ハードウェア復号が使われたかなど)
