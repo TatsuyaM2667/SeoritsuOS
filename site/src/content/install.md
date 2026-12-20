@@ -12,7 +12,7 @@ sh install.sh
 | OS | 依存パッケージ | River 0.5 | 備考 |
 |---|---|---|---|
 | Chimera Linux | apk で自動 | 無ければソースからビルド | 作者の環境 |
-| Arch Linux(EndeavourOS・Manjaro など) | pacman で自動(公式リポジトリだけ。AUR は使わない) | 公式パッケージ | `scripts/install-arch.sh` |
+| Arch Linux(EndeavourOS・Manjaro など) | pacman で自動(公式リポジトリだけ)。AUR の `ame-shell-git` でも入る | 公式パッケージ | `scripts/install-arch.sh`・`packaging/aur` |
 | FreeBSD 14 / 15 | pkg で自動 | 公式パッケージ(0.4 以降) | `scripts/install-freebsd.sh`。GPU ドライバ・タッチパッド・Bluetooth・SDDM のテーマまで |
 | そのほかの Linux | 足りないものを表示 | 無ければソースからビルド | 表示されたパッケージを入れてから再実行 |
 
@@ -65,6 +65,31 @@ sh install.sh
 3. Zig だけは 0.13 が必要なので、公式の配布物を `~/.cache/ame-shell` に取ってきます(Arch の zig は新しすぎるため)。
 
 Arch の odin パッケージは root しか書けない場所(`/usr/lib/odin`)にあり、kuraokami のビルドが使う部品(kb_text_shape)をそこに作れません。そのため、自分用の Odin の置き場(`~/.cache/ame-shell/toolchain/odin-root`。中身はリンク)を作って使います。
+
+### AUR から入れる {#aur}
+
+```sh
+yay -S ame-shell-git        # または paru -S ame-shell-git
+```
+
+AUR に置く前でも、リポジトリの中の PKGBUILD から同じパッケージを作れます。
+
+```sh
+git clone https://github.com/TatsuyaM2667/SeoritsuOS
+cd SeoritsuOS/packaging/aur/ame-shell-git
+makepkg -si
+```
+
+- 依存は公式リポジトリのものだけです。Zig 0.13 は公式の配布物を取ってきて、SHA-256 で確かめてから使います。
+- パッケージはファイルを置くだけです。ログイン画面・サービス・グループは root の設定なので、入れた後に表示される手順で設定します。
+
+```sh
+sudo sh /usr/share/ame-shell/greeter-setup.sh --prefix /usr --user "$USER"   # ログイン画面を ame-shell に
+sudo systemctl enable --now NetworkManager bluetooth
+sudo usermod -aG video,input "$USER"                                          # 明るさ・Super 単独のランチャー
+```
+
+- 更新は `yay -Syu` で、そのあと `ame-ctl restart`。`install.sh` で入れたもの(/usr/local)とは別の場所(/usr)に入ります。
 
 ## Fedora {#fedora}
 
