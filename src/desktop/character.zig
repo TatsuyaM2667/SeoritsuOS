@@ -16,6 +16,7 @@ const Output = appmod.Output;
 const lib = @import("ame_lib");
 const stage = @import("stage.zig");
 const drum = @import("drum.zig");
+const rails = @import("rails.zig");
 const reach = @import("reach.zig");
 const sway = @import("sway.zig");
 const pv = @import("pv.zig");
@@ -2529,7 +2530,7 @@ fn curls(shape: lib.drum.Shape) [5][3]f32 {
         .relax => .{ .{ 0.1, 0.15, 0.15 }, .{ 0.22, 0.3, 0.2 }, .{ 0.3, 0.36, 0.24 }, .{ 0.36, 0.42, 0.28 }, .{ 0.4, 0.46, 0.3 } },
         .point => .{ .{ 0.3, 0.4, 0.4 }, .{ 0.04, 0.06, 0.04 }, .{ 1.0, 1.25, 0.7 }, .{ 1.15, 1.3, 0.75 }, .{ 1.2, 1.3, 0.75 } },
         .pinch => .{ .{ 0.35, 0.3, 0.25 }, .{ 0.45, 0.4, 0.2 }, .{ 0.6, 0.6, 0.35 }, .{ 0.75, 0.75, 0.45 }, .{ 0.85, 0.8, 0.5 } },
-        .flat => .{ .{ 0.05, 0.08, 0.05 }, .{ 0.05, 0.08, 0.05 }, .{ 0.08, 0.1, 0.06 }, .{ 0.12, 0.14, 0.08 }, .{ 0.16, 0.18, 0.1 } },
+        .flat, .palm => .{ .{ 0.05, 0.08, 0.05 }, .{ 0.05, 0.08, 0.05 }, .{ 0.08, 0.1, 0.06 }, .{ 0.12, 0.14, 0.08 }, .{ 0.16, 0.18, 0.1 } },
     };
 }
 
@@ -2549,7 +2550,7 @@ fn drumPose(m: *const pmx.Model, t: f32) void {
     setOver(st.bn.eyes, rot(st.eye_dir[1], st.eye_dir[0], 0), vis);
     for (0..2) |k| {
         const s: f32 = if (k == 0) 1 else -1; // 左手は +X
-        const h: lib.drum.Hand = if (now) |n| (if (n.side == s) n.hand else .{}) else .{};
+        const h: lib.drum.Hand = drum.handOf(s) orelse .{};
         // 指: 小指から順に、少しずつ遅れて形が変わる
         const want = curls(h.shape);
         const n = palm(m, k);
@@ -2570,6 +2571,7 @@ fn drumPose(m: *const pmx.Model, t: f32) void {
             .point => -0.12,
             .pinch => 0.12,
             .flat => 0.4,
+            .palm => 0.1,
         };
         approach(&st.hand_up[k], up, 8, st.last_dt);
         approach(&st.hand_flat[k], if (h.shape == .flat) 1 else 0, 8, st.last_dt);
@@ -2578,9 +2580,9 @@ fn drumPose(m: *const pmx.Model, t: f32) void {
         setOver(st.bn.shoulders[k], rot(0, s * 0.16 * h.shoulder, s * 0.05 * h.shoulder), vis);
         // 触る点(筒の内側の面)。体が筒の中で少し向きを変えていても、画面で見た θ の所へ
         const r = pl.r - h.off * H;
-        const wp = [3]f32{ pl.mid[0] + r * @sin(h.th), pl.mid[1], pl.mid[2] - r * @cos(h.th) };
+        const wp = if (h.goal) |q| [3]f32{ pl.mid[0] + pl.r * q[0], pl.mid[1] + pl.r * q[1], pl.mid[2] + pl.r * q[2] } else [3]f32{ pl.mid[0] + r * @sin(h.th), pl.mid[1], pl.mid[2] - r * @cos(h.th) };
         const goal = dir3T(rot(0, st.facing, 0), wp);
-        const out = dir3T(rot(0, st.facing, 0), norm(.{ @sin(h.th), 0, -@cos(h.th) }));
+        const out = dir3T(rot(0, st.facing, 0), norm(if (h.goal != null) h.dir else .{ @sin(h.th), 0, -@cos(h.th) }));
         // 1 回解いて、指の曲がりで出た指先のずれを足し戻して、もう一度
         var g = goal;
         for (0..3) |it| {
@@ -2799,7 +2801,20 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         st.placed = true;
         st.idle_until = t + tr().idle[0] * 0.5 + r.float(f32) * 4;
     }
-    if (st == &st_main) drum.step(drumWanted(), if (desk) .build else if (st.ai.state != .idle) .shell else .cpu, dt, t, r.float(f32));
+    if (st == &st_main) {
+        const o = if (st.app) |a| focusedOut(a) else null;
+        drum.step(.{
+            .on = drumWanted(),
+            .lead = if (desk) .build else if (st.ai.state != .idle) .shell else .cpu,
+            .dt = dt,
+            .t = t,
+            .r = r.float(f32),
+            .focus = if (o) |x| x.focused_tags else 1,
+            .used = if (o) |x| x.view_tags else 0,
+            .quiet = if (st.app) |a| a.cfg.reduce_motion else false,
+            .building = st.task.active,
+        });
+    }
     if ((drum.visible() or stage.active(t)) and t - st.kern_t >= 1) kernelTick(t);
     if (!desk) aiStage(t, now);
     if (!desk) console(t, r);
@@ -3006,7 +3021,7 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
     tp *= 1 - gw;
     if (st == &st_main) if (drum.hand()) |n| { // 触る面を見る(目が先に動き、頭が追う)
         ty += (-n.hand.th * 0.9 - ty) * n.hand.look;
-        tp += (-0.32 - tp) * n.hand.look;
+        tp += (n.hand.pitch - tp) * n.hand.look;
     };
     turnTo(&st.yaw, &st.turn.yaw, std.math.clamp(ty, -0.65, 0.65), 3.5, dt);
     turnTo(&st.pitch, &st.turn.pitch, std.math.clamp(tp, -0.4, 0.4), 3.5, dt);
@@ -3337,6 +3352,13 @@ fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, mode
         break :blk .{ .mid = .{ model[12], model[13] + pl.mid[1], model[14] }, .r = pl.r, .tip = tip[0..3].* };
     } else null;
     const mvp = mul(cam.vp, model);
+    if (cyl) |pl| { // CPU の光の道: 体の後ろ、壁紙の上に直接
+        c.glViewport(0, 0, pw, ph); // 筒の絵を描き直したコマは、その大きさのまま残っている
+        const back = [3]f32{ pl.mid[0], pl.mid[1] + pl.r * 0.3, pl.mid[2] + pl.r * 0.25 };
+        c.glBindVertexArray(app.gpu.empty_vao);
+        rails.draw(xform(cam.vp, back), xform(cam.vp, .{ back[0] + pl.r, back[1], back[2] }), .{ @floatFromInt(pw), @floatFromInt(ph) }, theme.accent(app), drum.weight() * alpha);
+        c.glBindVertexArray(0);
+    }
     // 描く矩形(外枠の 8 隅を写した範囲 + 余白)
     var x0: f32 = 1;
     var y0: f32 = 1;
@@ -3398,7 +3420,7 @@ fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, mode
     c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
     if (desk_props) drawProps(0, vp, model, cam.eye);
     drawFx(0, vp, cam.eye);
-    if (cyl) |pl| drum.draw(true, vp, cam.eye, pl, theme.accent(app));
+    if (cyl) |pl| drum.draw(true, vp, cam.eye, pl, theme.accent(app), .{ @floatFromInt(fw), @floatFromInt(fh) });
     c.glUseProgram(st.prog);
     const P = st.prog;
     c.glUniformMatrix4fv(c.glGetUniformLocation(P, "u_vp"), 1, c.GL_FALSE, &vp);
@@ -3455,7 +3477,7 @@ fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, mode
     c.glDisable(c.GL_CULL_FACE);
     if (desk_props) drawProps(1, vp, model, cam.eye);
     drawFx(1, vp, cam.eye);
-    if (cyl) |pl| drum.draw(false, vp, cam.eye, pl, theme.accent(app));
+    if (cyl) |pl| drum.draw(false, vp, cam.eye, pl, theme.accent(app), .{ @floatFromInt(fw), @floatFromInt(fh) });
     c.glDisable(c.GL_DEPTH_TEST);
     c.glBindVertexArray(0);
 
@@ -4186,6 +4208,24 @@ pub fn showDrum(op: []const u8) bool {
     stage.monitor("kernel", 60, st.time);
     startGesture(.operate, st.time);
     for (if (st.app) |a| a.outputs.items else &.{}) |o| if (o.wall) |w| w.characterChanged();
+    return true;
+}
+
+/// ame-ctl character event …: 出来事を偽って送る(試す)。tag 3 | window Zed [タグ] | close [タグ] | spawn zig [数] | load high | load build
+pub fn drumEvent(args: []const u8) bool {
+    if (!drum.visible()) return false;
+    var it = std.mem.tokenizeScalar(u8, args, ' ');
+    const kind = std.meta.stringToEnum(enum { tag, window, close, spawn, load }, it.next() orelse return false) orelse return false;
+    const word = it.next() orelse "";
+    const here: u32 = if (st.app) |a| (if (focusedOut(a)) |o| o.focused_tags else 1) else 1;
+    const num = std.fmt.parseInt(u32, if (kind == .tag or kind == .close) word else it.next() orelse "", 10) catch 0;
+    const mask = if (num >= 1 and num <= 9) @as(u32, 1) << @intCast(num - 1) else here;
+    switch (kind) {
+        .tag => drum.event(.{ .tag = drum.tagOf(mask) orelse 0 }),
+        .window, .close => drum.window(word, mask, kind == .window),
+        .spawn => drum.event(.{ .spawn = .{ .n = @max(num, 1), .name = word, .tag = drum.tagOf(here) orelse 0 } }),
+        .load => drum.request(if (std.mem.eql(u8, word, "build")) .open else .calm), // 負荷は毎秒本物の値が届くので、動きを直に頼む
+    }
     return true;
 }
 

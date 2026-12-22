@@ -455,6 +455,14 @@ pub fn procTicks(pid: u32) ?u64 {
     return drumlib.procTicks(readFile(std.fmt.bufPrintZ(&p, "/proc/{d}/stat", .{pid}) catch return null, &b) orelse return null);
 }
 
+/// そのプロセスが最後に動いたコア
+pub fn procCore(pid: u32) ?u16 {
+    if (is_bsd) return null;
+    var p: [48]u8 = undefined;
+    var b: [512]u8 = undefined;
+    return drumlib.procCore(readFile(std.fmt.bufPrintZ(&p, "/proc/{d}/stat", .{pid}) catch return null, &b) orelse return null);
+}
+
 /// 今あるプロセスの番号(小さい順に out へ。返すのは数)
 pub fn pids(out: []u32) usize {
     if (is_bsd) return 0; // shortcut: FreeBSD は /proc が無いのが普通。プロセスの出入りも出したくなったら kern.proc.all の sysctl で

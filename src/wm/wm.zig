@@ -1314,6 +1314,7 @@ pub const Wm = struct {
                 }
                 @import("../frame/island.zig").windowEvent(self.app, self.outputs.items, @intFromFloat(w.tx + w.tw / 2), @intFromFloat(w.ty + w.th / 2), true);
                 @import("../core/events.zig").emit(.{ .event = "window", .action = "open", .app_id = w.app_id[0..w.app_id_len] });
+                @import("../desktop/drum.zig").window(w.app_id[0..w.app_id_len], w.tags, true);
                 // 初めて表示: 窓の真ん中から水の波紋が広がって現れる(openfx.zig。ロック解除と同じ波紋)。
                 // 撮れないときは、その場で中心から広がる
                 w.placed = true;
@@ -1809,6 +1810,7 @@ fn wClosed(data: ?*anyopaque, obj: ?*c.struct_river_window_v1) callconv(.C) void
     const w: *Window = @ptrCast(@alignCast(data.?));
     const self = w.wm;
     if (w.placed) @import("../frame/island.zig").windowEvent(self.app, self.outputs.items, @intFromFloat(w.tx + w.tw / 2), @intFromFloat(w.ty + w.th / 2), false);
+    if (w.placed) @import("../desktop/drum.zig").window(w.app_id[0..w.app_id_len], w.tags, false);
     if (w.placed) @import("../core/events.zig").emit(.{ .event = "window", .action = "close", .app_id = w.app_id[0..w.app_id_len] });
     for (self.seats.items) |s| {
         // 次の manage で、このワークスペースで直前に使っていた窓へフォーカスが戻る

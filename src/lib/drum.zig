@@ -61,8 +61,32 @@ pub fn ease(x: f32) f32 {
     return t * t * (3 - 2 * t);
 }
 
-pub const Op = enum { spin, press, flip };
-pub const Shape = enum { relax, point, pinch, flat };
+/// 筒: 回す・押す・めくる。糸: はじく・引く・和音。光の道: 拍を振る・抑える・両腕を広げる
+pub const Op = enum { spin, press, flip, pluck, pull, chord, beat, calm, open };
+pub const Shape = enum { relax, point, pinch, flat, palm };
+
+/// 手の決まっている動きの手(右 −1・左 +1・両手 0)。筒の動きは、そのつど替えるので null
+pub fn handOf(op: Op) ?f32 {
+    return switch (op) {
+        .spin, .press, .flip => null,
+        .pluck, .beat => -1,
+        .pull, .calm => 1,
+        .chord, .open => 0,
+    };
+}
+
+/// 糸に触る動きか(行き先が、糸の上の点からの動きになる)
+pub fn onString(op: Op) bool {
+    return op == .pluck or op == .pull or op == .chord;
+}
+
+/// 糸の数の上限(タグ 1〜9)
+pub const STRINGS = 9;
+
+/// 糸の上の点(筒の半径を 1、筒の真ん中を原点に)。f: 手前(体の側)0 … 奥 1、u: 左右 −1 … 1。奥ほど少し高く広い扇形
+pub fn string(f: f32, u: f32) [3]f32 {
+    return .{ u * (0.42 + 0.14 * f), -0.47 + 0.17 * f, -(0.44 + 0.26 * f) };
+}
 
 /// 手の動き 1 つ分。目 → 頭 → 肩 → 手 の順に始まり、面は指が触れている間(contact)だけ動く
 pub const Hand = struct {
@@ -77,6 +101,10 @@ pub const Hand = struct {
     /// 触れてからの進み(0 … 1)
     drag: f32 = 0,
     shape: Shape = .relax,
+    /// 糸と光の道の動き: 指先の行き先(筒の半径を 1、真ん中を原点に。糸の動きは糸の上の点から)と、手の向き・見る高さ
+    goal: ?[3]f32 = null,
+    dir: [3]f32 = .{ 0, 0, -1 },
+    pitch: f32 = -0.32,
 };
 
 pub const TOUCH: f32 = 1.05;
@@ -87,11 +115,27 @@ fn dragTime(op: Op) f32 {
         .spin => 0.42,
         .press => 0.34,
         .flip => 0.6,
+        .pluck => 0.14,
+        .pull => 0.75,
+        .chord => 0.5,
+        .beat => 0.12,
+        .calm => 1.0,
+        .open => 1.8,
+    };
+}
+
+/// 出来事に応える動きは、少し速く
+fn speed(op: Op) f32 {
+    return switch (op) {
+        .pluck => 1.5,
+        .beat => 1.4,
+        .pull, .chord => 1.25,
+        else => 1,
     };
 }
 
 pub fn duration(op: Op) f32 {
-    return TOUCH + dragTime(op) + 0.95;
+    return (TOUCH + dragTime(op) + 0.95) / speed(op);
 }
 
 /// 指先が触れる角度(始まり, 終わり)。side: 右手 −1・左手 +1。
@@ -101,11 +145,30 @@ fn path(op: Op, side: f32) [2]f32 {
         .spin => if (side < 0) .{ -0.52, 0.12 } else .{ -0.06, 0.58 },
         .press => .{ side * 0.12, side * 0.12 },
         .flip => .{ side * 0.3, side * 0.02 },
+        else => .{ 0, 0 },
+    };
+}
+
+/// 糸と光の道の動きの行き先。a: 近づく 0 … 1、k: 触れている間の進み、b: 離れていく 0 … 1
+fn move(op: Op, side: f32, a: f32, k: f32, b: f32) [3]f32 {
+    return switch (op) {
+        // 上から触れ、少し押し下げて、跳ね上げる
+        .pluck => .{ -side * 0.05 * b, 0.12 * (1 - a) - 0.05 * k + 0.2 * b, 0 },
+        // つまんで手前へ引き下ろし、離す
+        .pull => .{ 0, 0.1 * (1 - a) - 0.2 * ease(k) + 0.24 * b, -0.08 * ease(k) + 0.04 * b },
+        .chord => .{ 0, 0.12 * (1 - a) - 0.05 * ease(k * 4) + 0.18 * b, 0 },
+        // 振り上げてから、だんだん速く振り下ろし、少し跳ね返る
+        .beat => .{ side * 0.42, 0.6 - 0.5 * a * a + 0.16 * b, -0.55 - 0.17 * a },
+        // 手のひらを下へ、ゆっくり押さえる
+        .calm => .{ side * 0.42, 0.34 - 0.42 * ease(k) + 0.06 * b, -0.62 },
+        .open => .{ side * (0.4 + 0.52 * a), 0.12 + 0.24 * a, -0.62 + 0.26 * a },
+        else => .{ 0, 0, 0 },
     };
 }
 
 /// d: 始めてからの秒
-pub fn hand(op: Op, side: f32, d: f32) Hand {
+pub fn hand(op: Op, side: f32, sec: f32) Hand {
+    const d = sec * speed(op);
     const drag = dragTime(op);
     const p = path(op, side);
     const end = TOUCH + drag;
@@ -113,20 +176,42 @@ pub fn hand(op: Op, side: f32, d: f32) Hand {
     // 払う指は触れたときから動いている(だんだん速く)。めくる・押すは、ゆっくり始めてゆっくり終わる
     const e = if (op == .spin) k * (0.4 + 0.6 * k) else ease(k);
     const contact = d >= TOUCH and d < end;
-    return .{
+    const away = ease((d - end) / 0.3);
+    var o = Hand{
         .look = ease(d / 0.35) * (1 - ease((d - end - 0.35) / 0.6)),
         .shoulder = ease((d - 0.12) / 0.6) * (1 - ease((d - end - 0.1) / 0.8)),
         .reach = ease((d - 0.22) / 0.72) * (1 - ease((d - end - 0.05) / 0.85)),
         .th = p[0] + (p[1] - p[0]) * e,
-        .off = if (contact) 0 else if (d < TOUCH) HOVER * (1 - ease((d - 0.7) / (TOUCH - 0.7))) else HOVER * ease((d - end) / 0.3),
+        .off = if (contact) 0 else if (d < TOUCH) HOVER * (1 - ease((d - 0.7) / (TOUCH - 0.7))) else HOVER * away,
         .contact = contact,
         .drag = if (d < TOUCH) 0 else e,
         .shape = if (d < 0.3 or d > end + 0.3) .relax else switch (op) {
             .spin => .flat,
             .press => .point,
-            .flip => .pinch,
+            .flip, .pull => .pinch,
+            .pluck, .chord, .beat => .point,
+            .calm, .open => .palm,
         },
     };
+    if (handOf(op) == null) return o;
+    const from: f32 = if (op == .open) 0.3 else 0.7;
+    const g = move(op, side, if (op == .beat) std.math.clamp((d - from) / (TOUCH - from), 0, 1) else ease((d - from) / (TOUCH - from)), k, away);
+    o.goal = g;
+    o.off = 0;
+    o.drag = k;
+    o.dir = switch (op) {
+        .pluck, .pull, .chord => .{ -side * 0.15, -0.55, -0.85 },
+        .beat => .{ 0, 0.7 * g[1] - 0.1, -1 },
+        .open => .{ side * 0.75, 0.15, -0.6 },
+        else => .{ 0, 0.05, -1 },
+    };
+    o.pitch = switch (op) {
+        .pluck, .pull, .chord => -0.4,
+        .beat => -0.05,
+        .open => 0.08,
+        else => -0.3,
+    };
+    return o;
 }
 
 /// 2 本の骨の腕: 肩 s から手首 w へ、肘を pole の側へ曲げたときの肘の位置。届かなければ w の方へまっすぐ
@@ -154,6 +239,14 @@ pub fn procTicks(stat: []const u8) ?u64 {
     const u = std.fmt.parseInt(u64, it.next() orelse return null, 10) catch return null;
     const s = std.fmt.parseInt(u64, it.next() orelse return null, 10) catch return null;
     return u + s;
+}
+
+/// /proc/<pid>/stat の、最後に動いたコアの番号(39 番目)
+pub fn procCore(stat: []const u8) ?u16 {
+    const end = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return null;
+    var it = std.mem.tokenizeScalar(u8, stat[end + 1 ..], ' ');
+    for (0..36) |_| _ = it.next() orelse return null;
+    return std.fmt.parseInt(u16, std.mem.trim(u8, it.next() orelse return null, "\n"), 10) catch null;
 }
 
 /// /proc/stat のコアごとの (idle, total)
@@ -273,6 +366,30 @@ test "手: 触れている間だけ面の上にあり、離れるときも跳ば
     }
 }
 
+test "手: 糸と光の道の動きは、触れている間だけ効き、跳ばず、腕の届く所にある" {
+    for ([_]Op{ .pluck, .pull, .chord, .beat, .calm, .open }) |op| for ([_]f32{ -1, 1 }) |side| {
+        if (handOf(op).? != 0 and handOf(op).? != side) continue;
+        var prev = hand(op, side, 0);
+        var d: f32 = 0;
+        var touched = false;
+        while (d <= duration(op)) : (d += 1.0 / 120.0) {
+            const h = hand(op, side, d);
+            touched = touched or h.contact;
+            if (h.contact) try t_.expect(h.reach > 0.99);
+            try t_.expect(@abs(h.reach - prev.reach) < 0.03 and h.look >= h.shoulder - 1e-4 or h.drag >= 1);
+            var far: f32 = 0;
+            for (0..3) |i| {
+                const base = if (onString(op)) string(1, side * 0.4) else [3]f32{ 0, 0, 0 };
+                try t_.expect(@abs(h.goal.?[i] - prev.goal.?[i]) < 0.05);
+                far += std.math.pow(f32, base[i] + h.goal.?[i] - @as(f32, if (i == 1) 0.25 else if (i == 0) side * 0.2 else 0), 2);
+            }
+            try t_.expect(@sqrt(far) < 1.16); // 筒の半径は腕の長さの 0.86 倍
+            prev = h;
+        }
+        try t_.expect(touched and prev.reach < 0.02);
+    };
+}
+
 test "肘: 2 本の骨の長さを保つ" {
     const s = [3]f32{ 0, 0, 0 };
     const e = elbow(s, .{ 1, 0, -1 }, 1, 0.9, .{ 0, -1, 0 });
@@ -284,6 +401,7 @@ test "肘: 2 本の骨の長さを保つ" {
 test "/proc の読み取り" {
     try t_.expectEqual(@as(?u64, 30), procTicks("12 (a) b) S 1 2 3 4 5 6 7 8 9 10 10 20 0 0"));
     try t_.expectEqual(@as(?u64, null), procTicks("12 (a"));
+    try t_.expectEqual(@as(?u16, 7), procCore("12 (a) S 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 7 40 41\n"));
     var o: [4][2]u64 = undefined;
     try t_.expectEqual(@as(usize, 2), cores("cpu  9 9 9 9 9 9 9 9\ncpu0 1 2 3 4 5 6 7 8 0 0\ncpu1 1 1 1 1 1 1 1 1 0 0\nintr 5\n", &o));
     try t_.expectEqual([2]u64{ 9, 36 }, o[0]);

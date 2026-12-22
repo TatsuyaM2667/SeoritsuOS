@@ -1,7 +1,9 @@
 // OS の中で動いている処理を、キャラクターを囲む筒で見せる: 8 枚の曲がったパネル(CPU・プロセス・メモリ・ディスク・通信・ビルド・
-// シェル・カーネル)。キャラクターが指で回し・押し・めくる(手の動きは lib/drum.zig、腕と指の骨は character.zig)。
+// シェル・カーネル)と、筒の内側の琴の糸(1 本 = 使っているタグ)。キャラクターが指で回し・押し・めくり、糸をはじく
+// (手の動きは lib/drum.zig、起きたことから次の動きを決めるのは lib/cue.zig、腕と指の骨は character.zig)。
+//   * 出来事: 見えている間だけ。タグは前のコマとの差、窓は WM から、プロセスは 1 秒ごとの一覧の差、負荷は 5 秒の平均
 //   * 値: 見えている間だけ、1 秒ごとに読む(プロセスの CPU 時間は、1 コマに 40 個ずつに分けて)
-//   * 絵: 9 マス(8 枚 + めくった裏の詳しい 1 枚)のテクスチャに、値が変わったときだけ描く。それを曲がった面に貼る
+//   * 絵: 11 マス(8 枚 + めくった裏の詳しい 1 枚 + ひらいた窓の札 + 糸の番号)のテクスチャに、値が変わったときだけ描く。それを曲がった面に貼る
 //   * 重なり: 奥の面 → 体 → 手前の面 の順に描く(半透明でも並べ替えがいらない)
 const std = @import("std");
 const c = @import("../c.zig");
@@ -12,17 +14,30 @@ const App = @import("../core/app.zig").App;
 const sys = @import("../platform/sys.zig");
 const stage = @import("stage.zig");
 const lib = @import("ame_lib").drum;
+const cue = @import("ame_lib").cue;
+const rails = @import("rails.zig");
 const Color = anim.Color;
 
 const CW = 320;
 const CH = 240;
-const GRID = 3;
+const GRID = 4;
+const ROWS = 3;
+/// 札と、糸の番号のマス
+const CARD = lib.N + 1;
+const NUMS = lib.N + 2;
+/// 札が出ている秒
+const CARD_T: f32 = 4.2;
+/// 新しいプロセスを「重い」とみなす CPU の使用率(%)
+const HEAVY: f32 = 15;
 const HIST = 60;
 const SEG = 48;
 /// 1 コマに調べるプロセスの数
 const SLICE = 40;
 
 const Ripple = struct { panel: usize = 0, u: f32 = 0, v: f32 = 0, t: f32 = -100 };
+/// 糸 1 本(タグ)。f: 手前 0 … 奥 1 の位置、on: 濃さ、amp・t: 震えの大きさと始まり、hot: 光る強さ
+const String = struct { f: f32 = 0.5, on: f32 = 0, amp: f32 = 0, t: f32 = -100, hot: f32 = 0 };
+
 const Proc = struct { pid: u32 = 0, pct: f32 = 0, name: [24]u8 = undefined, len: u8 = 0 };
 
 /// 60 秒ぶんの値
@@ -54,11 +69,20 @@ const State = struct {
     op: ?lib.Op = null,
     op_t: f32 = 0,
     side: f32 = -1,
-    next_t: f32 = 0,
-    seq: usize = 0,
     grab: f32 = 0,
     was_contact: bool = false,
     sel: usize = 0,
+    // 出来事と糸
+    cues: cue.Queue = .{},
+    now: cue.Cue = .{ .op = .press },
+    forced: ?lib.Op = null,
+    quiet: bool = false,
+    building_now: bool = false,
+    strings: [lib.STRINGS]String = [_]String{.{}} ** lib.STRINGS,
+    focus: ?u32 = null,
+    card: cue.Cue = .{ .op = .pull, .t = -100 },
+    load5: [5]f32 = .{0} ** 5,
+    load_n: usize = 0,
     /// 押し込み(パネルごと)・めくり(0 = 表 … 1 = 裏)と、めくっているパネル
     press: [lib.N]f32 = .{0} ** lib.N,
     turned: f32 = 0,
@@ -102,6 +126,7 @@ const State = struct {
     nbuild: usize = 0,
     // GL
     prog: c.GLuint = 0,
+    str_prog: c.GLuint = 0,
     vao: c.GLuint = 0,
     vbo: c.GLuint = 0,
     atlas: gfx.Target = .{},
@@ -121,13 +146,72 @@ pub fn weight() f32 {
 pub const Now = struct { side: f32, hand: lib.Hand };
 pub fn hand() ?Now {
     const op = s.op orelse return null;
-    return .{ .side = s.side, .hand = lib.hand(op, s.side, s.t - s.op_t) };
+    const fixed = lib.handOf(op) orelse s.side;
+    const side: f32 = if (fixed == 0) -1 else fixed;
+    var h = handOf(side) orelse return null;
+    if (fixed == 0) h.th = 0; // 両手: 真ん中を見る
+    return .{ .side = side, .hand = h };
 }
 
-/// 試す・ほかの道具から: すぐにその操作をする
+/// その側の手(使っていなければ null)
+pub fn handOf(side: f32) ?lib.Hand {
+    const op = s.op orelse return null;
+    const fixed = lib.handOf(op) orelse s.side;
+    if (fixed != 0 and fixed != side) return null;
+    var h = lib.hand(op, side, s.t - s.op_t);
+    if (h.goal) |*g| {
+        if (lib.onString(op)) {
+            const b = lib.string(s.strings[stringOf(side)].f, side * PLUCK);
+            for (0..3) |i| g[i] += b[i];
+        }
+        h.th = std.math.atan2(g[0], -g[2]);
+    }
+    return h;
+}
+
+/// 糸のどこに触るか(左右 −1 … 1)
+const PLUCK: f32 = 0.4;
+
+/// その手が触る糸。和音の左手は、となりの糸(1 本しか無ければ同じ糸)
+fn stringOf(side: f32) usize {
+    const a: usize = s.now.tag;
+    if (s.op != .chord or side < 0) return a;
+    for (1..lib.STRINGS) |d| {
+        if (a + d < lib.STRINGS and s.strings[a + d].on > 0.5) return a + d;
+        if (a >= d and s.strings[a - d].on > 0.5) return a - d;
+    }
+    return a;
+}
+
+/// 試す・ほかの道具から: 手が空いたらその操作をする
 pub fn request(op: lib.Op) void {
-    if (!visible() or s.op != null) return;
-    begin(op);
+    if (visible()) s.forced = op;
+}
+
+/// 試す: 出来事を偽って送る
+pub fn event(ev: cue.Event) void {
+    if (visible()) s.cues.push(ev, s.t);
+}
+
+/// WM から: 窓が増えた・消えた
+pub fn window(app_id: []const u8, tags: u32, opened: bool) void {
+    if (!visible()) return;
+    const i = tagOf(tags) orelse return;
+    // 名前は app_id の最後の部分(dev.zed.Zed → Zed)
+    const name = if (std.mem.lastIndexOfScalar(u8, app_id, '.')) |d| app_id[d + 1 ..] else app_id;
+    if (opened) event(.{ .window = .{ .tag = i, .name = name } }) else ring(i, 0.018, 0.2);
+}
+
+pub fn tagOf(tags: u32) ?u4 {
+    const low = tags & 0x1ff;
+    return if (low == 0) null else @intCast(@ctz(low));
+}
+
+/// 糸を震わせて光らせる
+fn ring(i: usize, amp: f32, hot: f32) void {
+    s.strings[i].amp = amp;
+    s.strings[i].t = s.t;
+    s.strings[i].hot = @max(s.strings[i].hot, hot);
 }
 
 /// そのパネルを正面へ回すための操作を、次に始める(ビルドが始まったときなど)
@@ -138,50 +222,116 @@ fn begin(op: lib.Op) void {
     }
     s.op = op;
     s.op_t = s.t;
+    if (lib.handOf(op)) |h| s.side = if (h == 0) s.side else h;
     s.sel = s.spin.front();
     s.turn_from = s.turned;
     s.was_contact = false;
 }
 
-/// 1 コマ進める。on: 筒を出す。lead: 出たときに正面に来るパネル。r: 次の操作までの間の乱数(0 … 1)
-pub fn step(on: bool, lead: lib.Panel, dt: f32, t: f32, r: f32) void {
+/// 糸と光の道の動きが効く瞬間(quiet のときは手を動かさず、ここだけ)
+fn hit(op: lib.Op) void {
+    const i = s.now.tag;
+    switch (op) {
+        .pluck => ring(i, 0.045, 1),
+        .pull => {
+            ring(i, 0.055, 1);
+            s.card = s.now;
+            s.card.t = s.t;
+            s.dirty = true;
+        },
+        .chord => {
+            ring(i, 0.03, 1);
+            ring(stringOf(1), 0.03, 1);
+            rails.beat(s.now.core);
+        },
+        .beat => rails.beat(s.now.core),
+        .calm => rails.calm(),
+        .open => rails.open(3.5),
+        else => {},
+    }
+}
+
+/// 1 コマ分の、外から渡すもの。on: 筒を出す。lead: 出たときに正面に来るパネル。r: 次の操作までの間の乱数(0 … 1)。
+/// focus・used: 見ているタグと、窓のあるタグ。quiet: 動きを減らす(手を動かさない)
+pub const In = struct { on: bool, lead: lib.Panel, dt: f32, t: f32, r: f32, focus: u32, used: u32, quiet: bool, building: bool };
+
+/// 糸の並び(使っているタグだけ、手前から番号の順)と、タグの切り替え
+fn strings(in: In) void {
+    const used = (in.used | in.focus) & 0x1ff;
+    const n = @popCount(used);
+    var k: usize = 0;
+    for (&s.strings, 0..) |*x, i| {
+        const on = used & (@as(u32, 1) << @intCast(i)) != 0;
+        if (on) {
+            const f: f32 = if (n > 1) @as(f32, @floatFromInt(k)) / @as(f32, @floatFromInt(n - 1)) else 0.5;
+            k += 1;
+            if (x.on < 0.01) x.f = f else x.f += (f - x.f) * (1 - @exp(-in.dt * 6));
+        }
+        x.on += (@as(f32, if (on) 1 else 0) - x.on) * (1 - @exp(-in.dt * 6));
+        x.hot *= @exp(-in.dt * 1.8);
+    }
+    if (s.focus) |f| if (f != in.focus) if (tagOf(in.focus)) |g| event(.{ .tag = g });
+    s.focus = in.focus;
+}
+
+/// 1 コマ進める
+pub fn step(in: In) void {
+    const on = in.on;
+    const lead = in.lead;
+    const dt = in.dt;
+    const t = in.t;
     s.t = t;
+    s.quiet = in.quiet;
+    s.building_now = in.building;
     if (on and s.vis <= 0) {
         s.spin = .{ .a = lib.wrap(-lib.STEP * @as(f32, @floatFromInt(@intFromEnum(lead)))) };
-        s.seq = 1; // まず正面のパネルを押す
+        s.cues = .{ .seq = 1 }; // まず正面のパネルを押す
+        s.focus = null;
     }
     s.vis = std.math.clamp(s.vis + (if (on) dt else -dt) / 0.8, 0, 1);
     if (!on and s.vis <= 0) return hide();
     if (t - s.read_t >= 1 or t < s.read_t) read(t);
     scan();
+    strings(in);
+    rails.step(s.core[0..s.ncore], dt, t, in.quiet);
 
     if (s.op) |op| {
         const d = t - s.op_t;
         const h = lib.hand(op, s.side, d);
         if (h.contact and !s.was_contact) {
             s.grab = s.spin.a - h.th;
-            splash(h.th, 0.5);
+            if (h.goal == null) splash(h.th, 0.5) else if (op != .pluck and op != .pull) hit(op);
         }
         switch (op) {
             .spin => if (h.contact) s.spin.hold(s.grab + h.th, dt),
-            .press => {},
             .flip => if (h.contact or d > lib.TOUCH) {
                 s.turned = if (s.turn_from < 0.5) h.drag else 1 - h.drag;
             },
+            else => {},
         }
-        if (s.was_contact and !h.contact and op == .press) splash(h.th, 0.5);
+        if (s.was_contact and !h.contact) switch (op) {
+            .press => splash(h.th, 0.5),
+            .pluck, .pull => hit(op), // 糸は、離した瞬間に鳴る
+            else => {},
+        };
         s.was_contact = h.contact;
         if (d > lib.duration(op)) {
             s.op = null;
-            s.next_t = t + 0.7 + r * 1.6;
         }
-    } else if (on and s.vis >= 1 and t > s.next_t) {
-        // 回す → 押す → 回す → めくる → 戻す の繰り返し。回すたびに手を替える
-        const plan = [_]lib.Op{ .spin, .press, .spin, .flip, .flip };
-        const op = plan[s.seq % plan.len];
-        s.seq += 1;
-        if (op == .spin) s.side = -s.side;
-        begin(op);
+    }
+    if (on and s.vis >= 1) {
+        const busy = s.op != null;
+        if (s.cues.next(busy, t)) |q| {
+            s.now = q;
+            if (in.quiet) hit(q.op) else begin(q.op);
+        } else if (!busy) if (s.forced) |op| {
+            s.forced = null;
+            if (lib.handOf(op) != null) s.now = .{ .op = op, .tag = tagOf(in.focus) orelse 0, .t = t };
+            if (in.quiet) hit(op) else begin(op);
+        } else if (!in.quiet) if (s.cues.patrol(t, in.r)) |op| {
+            if (op == .spin) s.side = -s.side; // 回すたびに手を替える
+            begin(op);
+        };
     }
     const holding = if (s.op == .spin) s.was_contact else false;
     if (!holding) s.spin.step(dt);
@@ -226,7 +376,10 @@ fn hide() void {
     s.was_n = 0;
     s.npid = 0;
     s.cur = 0;
-    s.next_t = 0;
+    s.forced = null;
+    s.card.t = -100;
+    s.load_n = 0;
+    for (&s.strings) |*x| x.* = .{};
 }
 
 // ---------------------------------------------------------------------------
@@ -251,7 +404,17 @@ fn read(t: f32) void {
         s.core[i] = if (total > 0) 1 - std.math.clamp(@as(f32, @floatFromInt(idle)) / @as(f32, @floatFromInt(total)), 0, 1) else 0;
         sum += s.core[i];
     }
-    if (s.ncore == n and n > 0) s.cpu.push(sum / @as(f32, @floatFromInt(n)));
+    if (s.ncore == n and n > 0) {
+        const v = sum / @as(f32, @floatFromInt(n));
+        s.cpu.push(v);
+        s.load5[s.load_n % s.load5.len] = v;
+        s.load_n += 1;
+        if (s.load_n >= s.load5.len) {
+            var avg: f32 = 0;
+            for (s.load5) |x| avg += x / s.load5.len;
+            event(.{ .load = .{ .avg = avg, .building = s.building_now or s.nbuild > 0 } });
+        }
+    }
     @memcpy(s.cores[0..n], now[0..n]);
     s.ncore = n;
     if (sys.kernel()) |k| {
@@ -296,12 +459,19 @@ fn scan() void {
     if (s.was_n > 0 and dt > 0.2) {
         s.ntop = 0;
         s.nbuild = 0;
+        var born: usize = 0;
+        var big: Proc = .{};
         var j: usize = 0;
         for (0..s.npid) |i| {
             while (j < s.was_n and s.was_pids[j] < s.pids[i]) j += 1;
-            const was = if (j < s.was_n and s.was_pids[j] == s.pids[i]) s.was_ticks[j] else 0; // 前の一巡の後に始まったもの
+            const old = j < s.was_n and s.was_pids[j] == s.pids[i];
+            const was = if (old) s.was_ticks[j] else 0; // 前の一巡の後に始まったもの
             if (s.ticks[i] <= was) continue;
-            insert(&s.top, &s.ntop, .{ .pid = s.pids[i], .pct = rate(s.ticks[i], was, dt) });
+            const pct = rate(s.ticks[i], was, dt);
+            insert(&s.top, &s.ntop, .{ .pid = s.pids[i], .pct = pct });
+            if (old or pct < HEAVY) continue;
+            born += 1;
+            if (pct > big.pct) big = .{ .pid = s.pids[i], .pct = pct };
         }
         for (s.top[0..s.ntop]) |*p| {
             const nm = sys.procName(p.pid, &p.name) orelse "?";
@@ -309,6 +479,12 @@ fn scan() void {
             p.len = @intCast(nm.len);
             if (lib.builder(nm)) insert(&s.building, &s.nbuild, p.*);
         }
+        if (born > 0) event(.{ .spawn = .{
+            .n = born,
+            .name = sys.procName(big.pid, &big.name) orelse "",
+            .core = sys.procCore(big.pid) orelse 0,
+            .tag = tagOf(s.focus orelse 1) orelse 0,
+        } });
         s.dirty = true;
     }
     @memcpy(s.was_pids[0..s.npid], s.pids[0..s.npid]);
@@ -337,10 +513,10 @@ fn insert(list: []Proc, n: *usize, p: Proc) void {
 pub fn prepare(app: *App, task: Task) void {
     if (!visible() or (!s.dirty and s.atlas.tex != 0)) return;
     s.dirty = false;
-    s.atlas.ensure(CW * GRID, CH * GRID);
+    s.atlas.ensure(CW * GRID, CH * ROWS);
     if (s.cv == null) s.cv = gfx.Canvas.init(std.heap.c_allocator, &app.gpu, app.fonts);
     const cv = &s.cv.?;
-    cv.size = .{ CW * GRID, CH * GRID };
+    cv.size = .{ CW * GRID, CH * ROWS };
     cv.output = cv.size;
     cv.origin = .{ 0, 0 };
     cv.scale = 1;
@@ -352,11 +528,19 @@ pub fn prepare(app: *App, task: Task) void {
     c.glDisable(c.GL_DEPTH_TEST);
     c.glClearColor(0, 0, 0, 0);
     c.glClear(c.GL_COLOR_BUFFER_BIT);
-    for (0..lib.N + 1) |i| {
+    for (0..NUMS + 1) |i| {
         cv.save();
         cv.translate(@floatFromInt(i % GRID * CW), @floatFromInt(i / GRID * CH));
         cv.setClip(0, 0, CW, CH);
-        cell(app, cv, @enumFromInt(if (i < lib.N) i else s.detail), i == lib.N, task);
+        switch (i) {
+            CARD => card(app, cv),
+            NUMS => for (0..lib.STRINGS) |k| {
+                var b: [2]u8 = undefined;
+                const n = std.fmt.bufPrint(&b, "{d}", .{k + 1}) catch "";
+                _ = cv.text(@as(f32, @floatFromInt(k % 3)) * CW / 3 + CW / 6, @as(f32, @floatFromInt(k / 3)) * CH / 3 + 56, 44, theme.text(app), n, .{ .alignment = .center, .bold = true });
+            },
+            else => cell(app, cv, @enumFromInt(if (i < lib.N) i else s.detail), i == lib.N, task),
+        }
         cv.setClip(0, 0, 0, 0);
         cv.restore();
     }
@@ -368,6 +552,18 @@ fn bytes(b: []u8, v: f32) []const u8 {
     if (v >= 1 << 30) return std.fmt.bufPrint(b, "{d:.1} GB/s", .{v / (1 << 30)}) catch "";
     if (v >= 1 << 20) return std.fmt.bufPrint(b, "{d:.1} MB/s", .{v / (1 << 20)}) catch "";
     return std.fmt.bufPrint(b, "{d:.0} KB/s", .{v / 1024}) catch "";
+}
+
+/// ひらいた窓の札
+fn card(app: *App, cv: *gfx.Canvas) void {
+    if (s.card.len == 0) return;
+    const acc = theme.accent(app);
+    const fg = theme.text(app);
+    var b: [32]u8 = undefined;
+    cv.rect(16, 20, 4, 20, 2, acc);
+    _ = cv.text(28, 38, 20, fg.alpha(0.7), std.fmt.bufPrint(&b, "タグ {d}", .{s.card.tag + 1}) catch "", .{ .bold = true });
+    _ = cv.text(CW / 2, 140, 46, fg, s.card.text(), .{ .alignment = .center, .bold = true, .max_w = CW - 32 });
+    _ = cv.text(CW / 2, 200, 22, acc, "ひらきました", .{ .alignment = .center });
 }
 
 fn cell(app: *App, cv: *gfx.Canvas, p: lib.Panel, detail: bool, task: Task) void {
@@ -527,9 +723,10 @@ pub fn halfHeight(r: f32) f32 {
 }
 
 /// back: 体より奥の面(体の前に描く)。そうでなければ手前の面(体の後に描く)
-pub fn draw(back: bool, vp: [16]f32, eye: [3]f32, pl: Place, acc: Color) void {
+pub fn draw(back: bool, vp: [16]f32, eye: [3]f32, pl: Place, acc: Color, view: [2]f32) void {
     if (!visible() or s.atlas.tex == 0) return;
     if (s.prog == 0 and !init()) return;
+    if (!back) drawStrings(vp, pl, acc, view); // 糸は体と手前の面の間
     const P = s.prog;
     const loc = struct {
         fn f(p: c.GLuint, n: [*:0]const u8) c.GLint {
@@ -594,6 +791,79 @@ pub fn draw(back: bool, vp: [16]f32, eye: [3]f32, pl: Place, acc: Color) void {
         c.glUniform3fv(loc(P, "u_rip"), 6, &rip);
         c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, (SEG + 1) * 2);
     }
+    if (!back) drawCard(P, h, pl);
+    c.glDepthMask(c.GL_TRUE);
+    c.glBindVertexArray(0);
+}
+
+/// ひらいた窓の札: 糸から上へ浮かび、パネルの列の上で止まって消える
+fn drawCard(P: c.GLuint, h: f32, pl: Place) void {
+    const age = s.t - s.card.t;
+    if (age < 0 or age > CARD_T or s.card.len == 0) return;
+    const loc = struct {
+        fn f(p: c.GLuint, n: [*:0]const u8) c.GLint {
+            return c.glGetUniformLocation(p, n);
+        }
+    }.f;
+    const k = lib.ease(age / 0.7);
+    const from = lib.string(s.strings[s.card.tag].f, PLUCK);
+    const size = 0.2 + 0.5 * k;
+    c.glUniform1f(loc(P, "u_th"), 0.42 + 0.3 * k);
+    c.glUniform1f(loc(P, "u_turn"), 0);
+    c.glUniform1f(loc(P, "u_w"), width() * size);
+    c.glUniform1f(loc(P, "u_h"), h * size);
+    c.glUniform1f(loc(P, "u_y"), pl.r * from[1] * (1 - k) + h * 0.98 * k);
+    c.glUniform1f(loc(P, "u_r"), pl.r * (0.7 + 0.3 * k));
+    c.glUniform2f(loc(P, "u_cell"), @floatFromInt(CARD % GRID), @floatFromInt(CARD / GRID));
+    c.glUniform1f(loc(P, "u_sel"), 1);
+    c.glUniform1f(loc(P, "u_press"), 1 - k);
+    c.glUniform1f(loc(P, "u_alpha"), weight() * lib.ease(age / 0.2) * lib.ease((CARD_T - age) / 0.6));
+    const rip = [_]f32{ 0, 0, 100 } ** 6;
+    c.glUniform3fv(loc(P, "u_rip"), 6, &rip);
+    c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, (SEG + 1) * 2);
+}
+
+/// 琴の糸と、その端の番号。糸はまとめて 1 回で描く
+fn drawStrings(vp: [16]f32, pl: Place, acc: Color, view: [2]f32) void {
+    if (s.str_prog == 0) s.str_prog = gfx.program(str_vs, str_fs) catch return;
+    const P = s.str_prog;
+    const loc = struct {
+        fn f(p: c.GLuint, n: [*:0]const u8) c.GLint {
+            return c.glGetUniformLocation(p, n);
+        }
+    }.f;
+    var a: [lib.STRINGS * 4]f32 = undefined;
+    var b: [lib.STRINGS * 2]f32 = undefined;
+    for (s.strings, 0..) |x, i| {
+        const e = lib.string(x.f, 1);
+        a[i * 4 ..][0..4].* = .{ e[0], e[1], e[2], x.on * weight() };
+        b[i * 2 ..][0..2].* = .{ x.amp * @exp(-(s.t - x.t) * 2.6), @min(x.hot, 1) };
+    }
+    // 引いている糸は、指先まで折れる
+    var pull = [4]f32{ 0, 0, 0, -1 };
+    if (s.op) |op| if (op == .pull or op == .chord or op == .pluck) if (handOf(lib.handOf(op).?)) |hd| if (hd.contact) {
+        const g = hd.goal.?;
+        pull = .{ g[0], g[1], g[2], @floatFromInt(s.now.tag) };
+    };
+    c.glUseProgram(P);
+    c.glUniformMatrix4fv(loc(P, "u_vp"), 1, c.GL_FALSE, &vp);
+    c.glUniform4f(loc(P, "u_mid"), pl.mid[0], pl.mid[1], pl.mid[2], pl.r);
+    c.glUniform4fv(loc(P, "u_a"), lib.STRINGS, &a);
+    c.glUniform2fv(loc(P, "u_b"), lib.STRINGS, &b);
+    c.glUniform4f(loc(P, "u_pull"), pull[0], pull[1], pull[2], pull[3]);
+    c.glUniform2f(loc(P, "u_view"), view[0], view[1]);
+    c.glUniform3f(loc(P, "u_acc"), acc.r, acc.g, acc.b);
+    c.glUniform1f(loc(P, "u_ops"), if (theme.opsOn()) 1 else 0);
+    c.glUniform1f(loc(P, "u_time"), s.t);
+    c.glUniform1i(loc(P, "u_tex"), 0);
+    c.glActiveTexture(c.GL_TEXTURE0);
+    c.glBindTexture(c.GL_TEXTURE_2D, s.atlas.tex);
+    c.glBindVertexArray(s.vao);
+    c.glDepthMask(c.GL_FALSE);
+    c.glUniform1i(loc(P, "u_num"), 0);
+    c.glDrawArraysInstanced(c.GL_TRIANGLE_STRIP, 0, (SEG + 1) * 2, lib.STRINGS);
+    c.glUniform1i(loc(P, "u_num"), 1);
+    c.glDrawArraysInstanced(c.GL_TRIANGLE_STRIP, 0, (SEG + 1) * 2, lib.STRINGS);
     c.glDepthMask(c.GL_TRUE);
     c.glBindVertexArray(0);
 }
@@ -616,6 +886,59 @@ fn init() bool {
     return true;
 }
 
+const str_vs =
+    \\#version 300 es
+    \\layout(location = 0) in vec2 a;
+    \\uniform mat4 u_vp; uniform vec4 u_mid; uniform vec4 u_a[9]; uniform vec2 u_b[9]; uniform vec4 u_pull; uniform vec2 u_view;
+    \\uniform float u_time; uniform int u_num;
+    \\out vec2 v_q; out float v_al; out float v_hot;
+    \\vec4 at(int i, float u){
+    \\  vec4 s = u_a[i];
+    \\  vec3 p = vec3(s.x * u, s.y, s.z);
+    \\  p.y += u_b[i].x * sin(1.5707963 * (u + 1.0)) * sin(u_time * 50.0 + float(i));
+    \\  if (int(u_pull.w) == i) {
+    \\    float w = 1.0 - abs(p.x - u_pull.x) / (p.x < u_pull.x ? u_pull.x + s.x : s.x - u_pull.x);
+    \\    p.yz += (u_pull.yz - s.yz) * clamp(w, 0.0, 1.0);
+    \\  }
+    \\  return u_vp * vec4(u_mid.xyz + p * u_mid.w, 1.0);
+    \\}
+    \\void main(){
+    \\  int i = gl_InstanceID;
+    \\  v_al = u_a[i].w; v_hot = u_b[i].y;
+    \\  if (u_num == 1) {
+    \\    // 左の端の番号
+    \\    gl_Position = at(i, -1.0);
+    \\    float h = 0.075 * u_mid.w * u_vp[1][1];
+    \\    gl_Position.xy += vec2((a.x * 1.33 - 0.6) * h * u_view.y / u_view.x, a.y * h);
+    \\    vec2 c = vec2(float(i % 3), float(i / 3));
+    \\    v_q = vec2((2.0 + (c.x + a.x + 0.5) / 3.0) / 4.0, 1.0 - (2.0 + (c.y + 0.5 - a.y) / 3.0) / 3.0);
+    \\    return;
+    \\  }
+    \\  float u = a.x * 2.0;
+    \\  vec4 p = at(i, u), q = at(i, u + 0.02);
+    \\  vec2 d = normalize((q.xy / q.w - p.xy / p.w) * u_view + vec2(1e-5, 0.0));
+    \\  float W = max(u_view.y / 90.0, 8.0);
+    \\  p.xy += vec2(-d.y, d.x) * a.y * W * 2.0 / u_view * p.w;
+    \\  gl_Position = p; v_q = vec2(u, a.y * W);
+    \\}
+;
+const str_fs =
+    \\#version 300 es
+    \\precision highp float; precision highp int;
+    \\in vec2 v_q; in float v_al; in float v_hot;
+    \\uniform sampler2D u_tex; uniform vec3 u_acc; uniform float u_ops; uniform int u_num; uniform vec2 u_view;
+    \\out vec4 o;
+    \\void main(){
+    \\  if (u_num == 1) { o = texture(u_tex, v_q) * v_al * (0.45 + 0.55 * v_hot); return; }
+    \\  float d = abs(v_q.y), w = max(u_view.y / 900.0, 0.8);
+    \\  vec3 thread = mix(mix(u_acc, vec3(0.86, 0.94, 1.0), 0.6), u_acc, u_ops);
+    \\  vec3 col = mix(thread, vec3(1.0), 0.75 * v_hot);
+    \\  float core = 1.0 - smoothstep(w * 0.6, w * 1.5, d);
+    \\  float glow = exp(-pow(d / (w * 3.0), 2.0)) * (0.12 + 0.7 * v_hot);
+    \\  float al = clamp(core * (0.75 + 0.25 * v_hot) + glow, 0.0, 1.0) * v_al * (1.0 - 0.5 * v_q.x * v_q.x);
+    \\  o = vec4(col * al, al);
+    \\}
+;
 const vs =
     \\#version 300 es
     \\layout(location = 0) in vec2 a;
@@ -671,7 +994,7 @@ const fs =
     \\  vec2 q = clamp(px - push, -SZ * 0.5, SZ * 0.5);
     \\  vec2 uv = q / SZ + 0.5;
     \\  // 絵は上が 1(描く先の縦の向き)。マスは上の段から並ぶ
-    \\  vec4 t = texture(u_tex, vec2((u_cell.x + uv.x) / 3.0, 1.0 - (u_cell.y + 1.0 - uv.y) / 3.0));
+    \\  vec4 t = texture(u_tex, vec2((u_cell.x + uv.x) / 4.0, 1.0 - (u_cell.y + 1.0 - uv.y) / 3.0));
     \\  // 角: 星の海は丸く、朱鏡は四角く
     \\  float rad = mix(16.0, 0.0, u_ops);
     \\  vec2 k = abs(px) - (SZ * 0.5 - rad - 1.0);
