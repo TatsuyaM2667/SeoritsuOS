@@ -137,7 +137,7 @@ const actions = [_]struct { a: Action, icon: []const u8, name: []const u8, desc:
     .{ .a = .character, .icon = "\u{F0004}", .name = "キャラクター", .desc = "3D のキャラクターを選ぶ・追加する・性格(動き方)を変える", .keys = "character kyarakuta 3d pmx mmd model hisho" },
     .{ .a = .pomodoro, .icon = "\u{F13AB}", .name = "一緒に作業", .desc = "キャラクターと一緒に作業する(ポモドーロ)。もう一度選ぶと終わる", .keys = "pomodoro issho sagyou timer focus" },
     .{ .a = .dance, .icon = "\u{F075A}", .name = "ダンス", .desc = "曲に合わせてキャラクターを踊らせる(VMD と曲の入ったフォルダを選ぶ。>ダンス)", .keys = "dance dansu odoru vmd mmd motion music" },
-    .{ .a = .clipboard, .icon = "\u{F014F}", .name = "クリップボードの履歴", .desc = "前にコピーした文字を選んで、もう一度コピーする(>クリップ)", .keys = "clipboard history kurippu rireki copy" },
+    .{ .a = .clipboard, .icon = "\u{F014D}", .name = "クリップボードの履歴", .desc = "前にコピーした文字を選んで、もう一度コピーする(>クリップ)", .keys = "clipboard history kurippu rireki copy" },
     .{ .a = .update, .icon = "\u{F06B0}", .name = "アップデート", .desc = "パッケージと ame-shell を更新する(ame-update)", .keys = "update upgrade appudeto koushin" },
     .{ .a = .lock, .icon = "\u{F033E}", .name = "ロック", .desc = "画面をロックする", .keys = "lock rokku" },
     .{ .a = .face_enroll, .icon = "\u{F0C7B}", .name = "顔を登録", .desc = "パスワードで本人を確かめてから、顔認証用にカメラで顔を登録する", .keys = "face kao touroku faceid ninshou" },
@@ -1101,7 +1101,7 @@ pub const Launcher = struct {
             .clip => {
                 const s = self.app.cliphist.get(res.idx);
                 cv.rect(ix, iy, 38, 38, 11, acc.alpha(0.18));
-                _ = cv.text(ix + 19, iy + 27, 20, txt, "\u{F014F}", .{ .alignment = .center });
+                _ = cv.text(ix + 19, iy + 27, 20, txt, "\u{F014D}", .{ .alignment = .center });
                 // 1 行目を題に、行の数と長さを下に
                 const first = std.mem.trim(u8, s[0 .. std.mem.indexOfScalar(u8, s, '\n') orelse s.len], " \t\r");
                 _ = cv.text(ix + 54, ry + 26, 16, txt, if (first.len > 0) first[0..@min(first.len, 300)] else "(空白)", .{ .bold = true, .max_w = w - 100 });
