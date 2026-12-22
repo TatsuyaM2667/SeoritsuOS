@@ -1228,7 +1228,7 @@ pub const Launcher = struct {
                 _ = cv.text(tx + tw / 2, y + th / 2 + 10, 26, Color.hex(0xffffff).alpha(0.85), switch (wl.mode) {
                     .rain => "\u{F0597}",
                     .aurora => "\u{F0E09}",
-                    .world => "\u{F0F2D}",
+                    .world => "\u{F1741}",
                     else => "\u{F02E9}",
                 }, .{ .alignment = .center });
             }

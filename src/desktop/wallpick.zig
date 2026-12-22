@@ -411,7 +411,7 @@ pub const WallPick = struct {
             if ((wl.mode == .aurora or wl.mode == .rain or wl.mode == .world) and wd > 0.3) {
                 _ = cv.text(cxp, y + ch / 2 + 16, 44 * wd, Color.hex(0xffffff).alpha(0.85 * wd), switch (wl.mode) {
                     .rain => "\u{F0597}",
-                    .world => "\u{F0F2D}",
+                    .world => "\u{F1741}",
                     else => "\u{F0E09}",
                 }, .{ .alignment = .center });
             } else if (wl.mode == .video and wd > 0.3) {
