@@ -1,0 +1,703 @@
+// OS の中で動いている処理を、キャラクターを囲む筒で見せる: 8 枚の曲がったパネル(CPU・プロセス・メモリ・ディスク・通信・ビルド・
+// シェル・カーネル)。キャラクターが指で回し・押し・めくる(手の動きは lib/drum.zig、腕と指の骨は character.zig)。
+//   * 値: 見えている間だけ、1 秒ごとに読む(プロセスの CPU 時間は、1 コマに 40 個ずつに分けて)
+//   * 絵: 9 マス(8 枚 + めくった裏の詳しい 1 枚)のテクスチャに、値が変わったときだけ描く。それを曲がった面に貼る
+//   * 重なり: 奥の面 → 体 → 手前の面 の順に描く(半透明でも並べ替えがいらない)
+const std = @import("std");
+const c = @import("../c.zig");
+const gfx = @import("../gfx/gfx.zig");
+const theme = @import("../gfx/theme.zig");
+const anim = @import("../gfx/anim.zig");
+const App = @import("../core/app.zig").App;
+const sys = @import("../platform/sys.zig");
+const stage = @import("stage.zig");
+const lib = @import("ame_lib").drum;
+const Color = anim.Color;
+
+const CW = 320;
+const CH = 240;
+const GRID = 3;
+const HIST = 60;
+const SEG = 48;
+/// 1 コマに調べるプロセスの数
+const SLICE = 40;
+
+const Ripple = struct { panel: usize = 0, u: f32 = 0, v: f32 = 0, t: f32 = -100 };
+const Proc = struct { pid: u32 = 0, pct: f32 = 0, name: [24]u8 = undefined, len: u8 = 0 };
+
+/// 60 秒ぶんの値
+const Hist = struct {
+    v: [HIST]f32 = [_]f32{0} ** HIST,
+    n: usize = 0,
+    fn push(self: *Hist, x: f32) void {
+        self.v[self.n % HIST] = x;
+        self.n += 1;
+    }
+    fn last(self: *const Hist) f32 {
+        return if (self.n == 0) 0 else self.v[(self.n - 1) % HIST];
+    }
+    fn max(self: *const Hist) f32 {
+        var m: f32 = 0;
+        for (self.v[0..@min(self.n, HIST)]) |x| m = @max(m, x);
+        return m;
+    }
+};
+
+/// ビルド・実行中のコマンド(character.zig が渡す)
+pub const Task = struct { label: []const u8 = "", secs: u64 = 0, active: bool = false, ok: bool = true };
+
+const State = struct {
+    vis: f32 = 0,
+    t: f32 = 0,
+    spin: lib.Spin = .{},
+    // 操作
+    op: ?lib.Op = null,
+    op_t: f32 = 0,
+    side: f32 = -1,
+    next_t: f32 = 0,
+    seq: usize = 0,
+    grab: f32 = 0,
+    was_contact: bool = false,
+    sel: usize = 0,
+    /// 押し込み(パネルごと)・めくり(0 = 表 … 1 = 裏)と、めくっているパネル
+    press: [lib.N]f32 = .{0} ** lib.N,
+    turned: f32 = 0,
+    turn_from: f32 = 0,
+    detail: usize = 0,
+    ripples: [6]Ripple = [_]Ripple{.{}} ** 6,
+    rip_i: usize = 0,
+    // 値
+    read_t: f32 = -100,
+    dirty: bool = true,
+    cores: [64][2]u64 = undefined,
+    ncore: usize = 0,
+    core: [64]f32 = .{0} ** 64,
+    disk_was: ?[2]u64 = null,
+    net_was: ?[2]u64 = null,
+    kern_was: ?sys.Kernel = null,
+    k: sys.Kernel = .{},
+    ctxt: f32 = 0,
+    intr: f32 = 0,
+    forks: f32 = 0,
+    io_wait: ?f32 = null,
+    cpu: Hist = .{},
+    mem: Hist = .{},
+    rd: Hist = .{},
+    wr: Hist = .{},
+    rx: Hist = .{},
+    tx: Hist = .{},
+    // プロセス: 前の一巡(番号順)と、いまの一巡
+    pids: [1024]u32 = undefined,
+    ticks: [1024]u64 = undefined,
+    npid: usize = 0,
+    cur: usize = 0,
+    scan_t: f32 = 0,
+    was_pids: [1024]u32 = undefined,
+    was_ticks: [1024]u64 = undefined,
+    was_n: usize = 0,
+    was_t: f32 = 0,
+    top: [10]Proc = [_]Proc{.{}} ** 10,
+    ntop: usize = 0,
+    building: [4]Proc = [_]Proc{.{}} ** 4,
+    nbuild: usize = 0,
+    // GL
+    prog: c.GLuint = 0,
+    vao: c.GLuint = 0,
+    vbo: c.GLuint = 0,
+    atlas: gfx.Target = .{},
+    cv: ?gfx.Canvas = null,
+};
+var s: State = .{};
+
+pub fn visible() bool {
+    return s.vis > 0.01;
+}
+
+pub fn weight() f32 {
+    return lib.ease(s.vis);
+}
+
+/// いまの手(操作していなければ null)。side: 右手 −1・左手 +1
+pub const Now = struct { side: f32, hand: lib.Hand };
+pub fn hand() ?Now {
+    const op = s.op orelse return null;
+    return .{ .side = s.side, .hand = lib.hand(op, s.side, s.t - s.op_t) };
+}
+
+/// 試す・ほかの道具から: すぐにその操作をする
+pub fn request(op: lib.Op) void {
+    if (!visible() or s.op != null) return;
+    begin(op);
+}
+
+/// そのパネルを正面へ回すための操作を、次に始める(ビルドが始まったときなど)
+fn begin(op: lib.Op) void {
+    if (op == .flip and s.turned < 0.5) {
+        s.detail = s.spin.front();
+        s.dirty = true;
+    }
+    s.op = op;
+    s.op_t = s.t;
+    s.sel = s.spin.front();
+    s.turn_from = s.turned;
+    s.was_contact = false;
+}
+
+/// 1 コマ進める。on: 筒を出す。lead: 出たときに正面に来るパネル。r: 次の操作までの間の乱数(0 … 1)
+pub fn step(on: bool, lead: lib.Panel, dt: f32, t: f32, r: f32) void {
+    s.t = t;
+    if (on and s.vis <= 0) {
+        s.spin = .{ .a = lib.wrap(-lib.STEP * @as(f32, @floatFromInt(@intFromEnum(lead)))) };
+        s.seq = 1; // まず正面のパネルを押す
+    }
+    s.vis = std.math.clamp(s.vis + (if (on) dt else -dt) / 0.8, 0, 1);
+    if (!on and s.vis <= 0) return hide();
+    if (t - s.read_t >= 1 or t < s.read_t) read(t);
+    scan();
+
+    if (s.op) |op| {
+        const d = t - s.op_t;
+        const h = lib.hand(op, s.side, d);
+        if (h.contact and !s.was_contact) {
+            s.grab = s.spin.a - h.th;
+            splash(h.th, 0.5);
+        }
+        switch (op) {
+            .spin => if (h.contact) s.spin.hold(s.grab + h.th, dt),
+            .press => {},
+            .flip => if (h.contact or d > lib.TOUCH) {
+                s.turned = if (s.turn_from < 0.5) h.drag else 1 - h.drag;
+            },
+        }
+        if (s.was_contact and !h.contact and op == .press) splash(h.th, 0.5);
+        s.was_contact = h.contact;
+        if (d > lib.duration(op)) {
+            s.op = null;
+            s.next_t = t + 0.7 + r * 1.6;
+        }
+    } else if (on and s.vis >= 1 and t > s.next_t) {
+        // 回す → 押す → 回す → めくる → 戻す の繰り返し。回すたびに手を替える
+        const plan = [_]lib.Op{ .spin, .press, .spin, .flip, .flip };
+        const op = plan[s.seq % plan.len];
+        s.seq += 1;
+        if (op == .spin) s.side = -s.side;
+        begin(op);
+    }
+    const holding = if (s.op == .spin) s.was_contact else false;
+    if (!holding) s.spin.step(dt);
+    if (s.op == .spin and s.turned > 0) s.turned = @max(0, s.turned - dt * 2); // 裏のまま回したら、表へ戻す
+    for (&s.press, 0..) |*p, i| {
+        const to: f32 = if (s.op == .press and s.was_contact and i == s.sel) 1 else 0;
+        p.* += (to - p.*) * (1 - @exp(-dt * 14));
+    }
+}
+
+/// 触れた所の波紋(θ: 指の角度、v: 面の上からの割合)
+fn splash(th: f32, v: f32) void {
+    for (0..lib.N) |i| {
+        const x = lib.wrap(th - s.spin.angle(i));
+        if (@abs(x) > lib.STEP / 2) continue;
+        s.ripples[s.rip_i] = .{ .panel = i, .u = x / width(), .v = v, .t = s.t };
+        s.rip_i = (s.rip_i + 1) % s.ripples.len;
+        return;
+    }
+}
+
+/// パネル 1 枚の角度の幅
+fn width() f32 {
+    return lib.STEP * 0.92;
+}
+
+/// 見えなくなった: 絵のテクスチャ(4MB)を返す。値は次に出たときに読み直す
+fn hide() void {
+    if (s.atlas.tex != 0) {
+        c.glDeleteFramebuffers(1, &s.atlas.fbo);
+        c.glDeleteTextures(1, &s.atlas.tex);
+        s.atlas = .{};
+    }
+    s.op = null;
+    s.turned = 0;
+    s.read_t = -100;
+    s.dirty = true;
+    s.disk_was = null;
+    s.net_was = null;
+    s.kern_was = null;
+    s.ncore = 0;
+    s.was_n = 0;
+    s.npid = 0;
+    s.cur = 0;
+    s.next_t = 0;
+}
+
+// ---------------------------------------------------------------------------
+// 値
+// ---------------------------------------------------------------------------
+
+fn rate(now: u64, was: u64, dt: f32) f32 {
+    return @as(f32, @floatFromInt(now -| was)) / dt;
+}
+
+fn read(t: f32) void {
+    const dt = t - s.read_t;
+    const first = dt > 10 or dt <= 0;
+    s.read_t = t;
+    s.dirty = true;
+    var now: [64][2]u64 = undefined;
+    const n = sys.coreTimes(&now);
+    var sum: f32 = 0;
+    for (0..n) |i| {
+        const total = now[i][1] -| if (s.ncore == n) s.cores[i][1] else now[i][1];
+        const idle = now[i][0] -| if (s.ncore == n) s.cores[i][0] else now[i][0];
+        s.core[i] = if (total > 0) 1 - std.math.clamp(@as(f32, @floatFromInt(idle)) / @as(f32, @floatFromInt(total)), 0, 1) else 0;
+        sum += s.core[i];
+    }
+    if (s.ncore == n and n > 0) s.cpu.push(sum / @as(f32, @floatFromInt(n)));
+    @memcpy(s.cores[0..n], now[0..n]);
+    s.ncore = n;
+    if (sys.kernel()) |k| {
+        if (s.kern_was) |w| if (!first) {
+            s.ctxt = rate(k.ctxt, w.ctxt, dt);
+            s.intr = rate(k.intr, w.intr, dt);
+            s.forks = rate(k.forks, w.forks, dt);
+        };
+        s.k = k;
+        s.kern_was = k;
+        if (k.mem_total_kb > 0) s.mem.push(@as(f32, @floatFromInt(k.mem_total_kb -| k.mem_avail_kb)) / @as(f32, @floatFromInt(k.mem_total_kb)));
+    }
+    const disk = sys.diskBytes();
+    if (disk) |x| if (s.disk_was) |w| if (!first) {
+        s.rd.push(rate(x[0], w[0], dt));
+        s.wr.push(rate(x[1], w[1], dt));
+    };
+    s.disk_was = disk;
+    const net = sys.netBytes();
+    if (net) |x| if (s.net_was) |w| if (!first) {
+        s.rx.push(rate(x[0], w[0], dt));
+        s.tx.push(rate(x[1], w[1], dt));
+    };
+    s.net_was = net;
+    s.io_wait = sys.pressure("io");
+    // プロセスの一巡を始める(前の一巡が終わっていれば)
+    if (s.cur >= s.npid) {
+        s.npid = sys.pids(&s.pids);
+        s.cur = 0;
+        s.scan_t = t;
+    }
+}
+
+fn scan() void {
+    if (s.cur >= s.npid) return;
+    const end = @min(s.npid, s.cur + SLICE);
+    for (s.cur..end) |i| s.ticks[i] = sys.procTicks(s.pids[i]) orelse 0;
+    s.cur = end;
+    if (end < s.npid) return;
+    // 一巡した: 前の一巡との差から、多い順に
+    const dt = s.scan_t - s.was_t;
+    if (s.was_n > 0 and dt > 0.2) {
+        s.ntop = 0;
+        s.nbuild = 0;
+        var j: usize = 0;
+        for (0..s.npid) |i| {
+            while (j < s.was_n and s.was_pids[j] < s.pids[i]) j += 1;
+            const was = if (j < s.was_n and s.was_pids[j] == s.pids[i]) s.was_ticks[j] else 0; // 前の一巡の後に始まったもの
+            if (s.ticks[i] <= was) continue;
+            insert(&s.top, &s.ntop, .{ .pid = s.pids[i], .pct = rate(s.ticks[i], was, dt) });
+        }
+        for (s.top[0..s.ntop]) |*p| {
+            const nm = sys.procName(p.pid, &p.name) orelse "?";
+            if (nm.ptr != &p.name) @memcpy(p.name[0..nm.len], nm);
+            p.len = @intCast(nm.len);
+            if (lib.builder(nm)) insert(&s.building, &s.nbuild, p.*);
+        }
+        s.dirty = true;
+    }
+    @memcpy(s.was_pids[0..s.npid], s.pids[0..s.npid]);
+    @memcpy(s.was_ticks[0..s.npid], s.ticks[0..s.npid]);
+    s.was_n = s.npid;
+    s.was_t = s.scan_t;
+}
+
+/// 多い順の並びへ入れる(あふれた分は落とす)
+fn insert(list: []Proc, n: *usize, p: Proc) void {
+    var i = n.*;
+    while (i > 0 and list[i - 1].pct < p.pct) i -= 1;
+    if (i >= list.len) return;
+    const m = @min(n.* + 1, list.len);
+    var k = m - 1;
+    while (k > i) : (k -= 1) list[k] = list[k - 1];
+    list[i] = p;
+    n.* = m;
+}
+
+// ---------------------------------------------------------------------------
+// パネルの中身
+// ---------------------------------------------------------------------------
+
+/// 中身の絵を描き直す(値が変わったときだけ)。体を描く前に呼ぶ
+pub fn prepare(app: *App, task: Task) void {
+    if (!visible() or (!s.dirty and s.atlas.tex != 0)) return;
+    s.dirty = false;
+    s.atlas.ensure(CW * GRID, CH * GRID);
+    if (s.cv == null) s.cv = gfx.Canvas.init(std.heap.c_allocator, &app.gpu, app.fonts);
+    const cv = &s.cv.?;
+    cv.size = .{ CW * GRID, CH * GRID };
+    cv.output = cv.size;
+    cv.origin = .{ 0, 0 };
+    cv.scale = 1;
+    cv.blur_tex = app.gpu.black_tex;
+    cv.clear_tex = app.gpu.black_tex;
+    cv.time = s.t;
+    c.glBindFramebuffer(c.GL_FRAMEBUFFER, s.atlas.fbo);
+    c.glViewport(0, 0, s.atlas.w, s.atlas.h);
+    c.glDisable(c.GL_DEPTH_TEST);
+    c.glClearColor(0, 0, 0, 0);
+    c.glClear(c.GL_COLOR_BUFFER_BIT);
+    for (0..lib.N + 1) |i| {
+        cv.save();
+        cv.translate(@floatFromInt(i % GRID * CW), @floatFromInt(i / GRID * CH));
+        cv.setClip(0, 0, CW, CH);
+        cell(app, cv, @enumFromInt(if (i < lib.N) i else s.detail), i == lib.N, task);
+        cv.setClip(0, 0, 0, 0);
+        cv.restore();
+    }
+    cv.flush();
+    c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
+}
+
+fn bytes(b: []u8, v: f32) []const u8 {
+    if (v >= 1 << 30) return std.fmt.bufPrint(b, "{d:.1} GB/s", .{v / (1 << 30)}) catch "";
+    if (v >= 1 << 20) return std.fmt.bufPrint(b, "{d:.1} MB/s", .{v / (1 << 20)}) catch "";
+    return std.fmt.bufPrint(b, "{d:.0} KB/s", .{v / 1024}) catch "";
+}
+
+fn cell(app: *App, cv: *gfx.Canvas, p: lib.Panel, detail: bool, task: Task) void {
+    const acc = theme.accent(app);
+    const fg = theme.text(app);
+    const dim = fg.alpha(0.62);
+    const second = if (theme.opsOn()) theme.ops_gold else Color.hex(0x7fe3ff);
+    var b: [96]u8 = undefined;
+    var b2: [48]u8 = undefined;
+    const title: []const u8 = switch (p) {
+        .cpu => "CPU",
+        .proc => "プロセス",
+        .mem => "メモリ",
+        .disk => "ディスク",
+        .net => "通信",
+        .build => "ビルド",
+        .shell => "シェル",
+        .kernel => "カーネル",
+    };
+    cv.rect(16, 20, 4, 20, 2, acc);
+    _ = cv.text(28, 38, 20, fg, title, .{ .bold = true });
+    const big: []const u8 = switch (p) {
+        .cpu => std.fmt.bufPrint(&b, "{d:.0}%", .{s.cpu.last() * 100}) catch "",
+        .mem => std.fmt.bufPrint(&b, "{d:.0}%", .{s.mem.last() * 100}) catch "",
+        .proc => std.fmt.bufPrint(&b, "{d}", .{s.npid}) catch "",
+        .disk => if (s.disk_was == null) "—" else bytes(&b, s.rd.last() + s.wr.last()),
+        .net => if (s.net_was == null) "—" else bytes(&b, s.rx.last() + s.tx.last()),
+        .build => if (task.active) std.fmt.bufPrint(&b, "{d}:{d:0>2}", .{ task.secs / 60, task.secs % 60 }) catch "" else "",
+        .shell => "",
+        .kernel => std.fmt.bufPrint(&b, "{d:.2}", .{s.k.load[0]}) catch "",
+    };
+    _ = cv.text(CW - 16, 40, 26, acc, big, .{ .alignment = .right, .bold = true });
+    cv.rect(16, 52, CW - 32, 1, 0, acc.alpha(0.35));
+    const body = [4]f32{ 16, 62, CW - 32, CH - 78 };
+    if (detail) switch (p) {
+        .cpu, .mem => {
+            const h = if (p == .cpu) &s.cpu else &s.mem;
+            graph(cv, h, body[0], body[1], body[2], body[3] - 22, 1, acc);
+            _ = cv.text(16, CH - 16, 14, dim, std.fmt.bufPrint(&b, "60 秒の最大 {d:.0}%   負荷 {d:.2} {d:.2} {d:.2}", .{ h.max() * 100, s.k.load[0], s.k.load[1], s.k.load[2] }) catch "", .{});
+            return;
+        },
+        .disk, .net => {
+            const a = if (p == .disk) &s.rd else &s.rx;
+            const z = if (p == .disk) &s.wr else &s.tx;
+            const top = @max(@max(a.max(), z.max()), 64 * 1024);
+            graph(cv, a, body[0], body[1], body[2], body[3] - 22, top, acc);
+            graph(cv, z, body[0], body[1], body[2], body[3] - 22, top, second);
+            _ = cv.text(16, CH - 16, 14, dim, std.fmt.bufPrint(&b, "60 秒の最大 {s}", .{bytes(&b2, top)}) catch "", .{});
+            return;
+        },
+        .proc => return procs(cv, s.top[0..s.ntop], 62, 17, 13, fg, acc),
+        .shell, .kernel => return stage.drawLines(cv, if (p == .shell) .shell else .kern, body, 11.5, fg, acc, s.t),
+        .build => {},
+    };
+    switch (p) {
+        .cpu => {
+            const n: f32 = @floatFromInt(@max(s.ncore, 1));
+            const w = body[2] / n;
+            for (0..s.ncore) |i| {
+                const h = @max(2, s.core[i] * (body[3] - 22));
+                const x = body[0] + w * @as(f32, @floatFromInt(i));
+                cv.rect(x + 1, body[1], w - 2, body[3] - 22, 2, acc.alpha(0.1));
+                cv.rectGrad(x + 1, body[1] + body[3] - 22 - h, w - 2, h, 2, Color.mix(acc, second, s.core[i]), acc.alpha(0.6));
+            }
+            _ = cv.text(16, CH - 16, 14, dim, std.fmt.bufPrint(&b, "{d} コア   実行中 {d}", .{ s.ncore, s.k.running }) catch "", .{});
+        },
+        .proc => procs(cv, s.top[0..@min(s.ntop, 6)], 64, 27, 16, fg, acc),
+        .mem => {
+            const gb = 1048576.0;
+            const used = @as(f32, @floatFromInt(s.k.mem_total_kb -| s.k.mem_avail_kb)) / gb;
+            _ = cv.text(16, 86, 17, fg, std.fmt.bufPrint(&b, "{d:.1} / {d:.1} GiB", .{ used, @as(f32, @floatFromInt(s.k.mem_total_kb)) / gb }) catch "", .{});
+            cv.rect(16, 98, CW - 32, 10, 5, acc.alpha(0.15));
+            cv.rect(16, 98, (CW - 32) * s.mem.last(), 10, 5, acc);
+            graph(cv, &s.mem, 16, 124, CW - 32, CH - 140, 1, second);
+        },
+        .disk, .net => {
+            const a = if (p == .disk) &s.rd else &s.rx;
+            const z = if (p == .disk) &s.wr else &s.tx;
+            if ((if (p == .disk) s.disk_was else s.net_was) == null) {
+                _ = cv.text(16, 90, 16, dim, "この OS では読めません", .{});
+                return;
+            }
+            const names: [2][]const u8 = if (p == .disk) .{ "読む", "書く" } else .{ "受信", "送信" };
+            for ([_]*const Hist{ a, z }, names, [_]Color{ acc, second }, 0..) |h, nm, col, i| {
+                const y = 62 + 72 * @as(f32, @floatFromInt(i));
+                _ = cv.text(16, y + 18, 15, dim, nm, .{});
+                _ = cv.text(CW - 16, y + 18, 15, fg, bytes(&b, h.last()), .{ .alignment = .right });
+                graph(cv, h, 16, y + 26, CW - 32, 36, @max(h.max(), 64 * 1024), col);
+            }
+            if (p == .disk) if (s.io_wait) |w| {
+                _ = cv.text(16, CH - 12, 13, dim, std.fmt.bufPrint(&b, "待ち {d:.1}%", .{w}) catch "", .{});
+            };
+        },
+        .build => {
+            const has = task.label.len > 0;
+            _ = cv.text(16, 84, 16, if (has) fg else dim, if (has) task.label else "動いているコマンドはありません", .{ .max_w = CW - 32 });
+            if (has and !task.active) _ = cv.text(16, 108, 14, if (task.ok) Color.hex(0x5ee6a0) else Color.hex(0xff6b6b), if (task.ok) "終わりました" else "失敗しました", .{});
+            if (task.active) {
+                cv.rect(16, 98, CW - 32, 4, 2, acc.alpha(0.18));
+                cv.rect(16 + (CW - 32) * 0.7 * @mod(s.t * 0.37, 1), 98, (CW - 32) * 0.3, 4, 2, acc);
+            }
+            procs(cv, s.building[0..s.nbuild], 122, 25, 15, fg, second);
+        },
+        .shell => stage.drawLines(cv, .shell, body, 14, fg, acc, s.t),
+        .kernel => {
+            const rows = [_]struct { []const u8, f32 }{ .{ "切り替え", s.ctxt }, .{ "割り込み", s.intr }, .{ "プロセス生成", s.forks } };
+            for (rows, 0..) |r, i| {
+                const y = 84 + 26 * @as(f32, @floatFromInt(i));
+                _ = cv.text(16, y, 15, dim, r[0], .{});
+                _ = cv.text(CW - 16, y, 16, fg, std.fmt.bufPrint(&b, "{d:.0} /秒", .{r[1]}) catch "", .{ .alignment = .right });
+            }
+            stage.drawLines(cv, .kern, .{ 16, 150, CW - 32, CH - 162 }, 11.5, fg, acc, s.t);
+        },
+    }
+}
+
+fn procs(cv: *gfx.Canvas, list: []const Proc, y0: f32, lh: f32, size: f32, fg: Color, acc: Color) void {
+    var b: [16]u8 = undefined;
+    for (list, 0..) |*p, i| {
+        const y = y0 + lh * @as(f32, @floatFromInt(i));
+        cv.rect(16, y + lh - 5, CW - 32, 2, 1, acc.alpha(0.12));
+        cv.rect(16, y + lh - 5, (CW - 32) * std.math.clamp(p.pct / 100, 0, 1), 2, 1, acc.alpha(0.9));
+        _ = cv.text(16, y + lh - 9, size, fg, p.name[0..p.len], .{ .max_w = CW - 110 });
+        _ = cv.text(CW - 16, y + lh - 9, size, acc, std.fmt.bufPrint(&b, "{d:.1}%", .{p.pct}) catch "", .{ .alignment = .right });
+    }
+}
+
+fn graph(cv: *gfx.Canvas, h: *const Hist, x: f32, y: f32, w: f32, ht: f32, top: f32, col: Color) void {
+    const cols = std.math.clamp(h.n, 15, HIST); // 出たばかりのうちは、少ない値を横いっぱいに
+    const n = @min(h.n, HIST);
+    const bw = w / @as(f32, @floatFromInt(cols));
+    cv.rect(x, y + ht, w, 1, 0, col.alpha(0.4));
+    for (0..n) |i| {
+        const v = std.math.clamp(h.v[(h.n - 1 - i) % HIST] / @max(top, 1e-6), 0, 1);
+        const px = x + w - bw * @as(f32, @floatFromInt(i + 1));
+        const bh = @max(1, v * ht);
+        cv.rect(px, y + ht - bh, bw - 1, bh, 0, col.alpha(0.28));
+        cv.rect(px, y + ht - bh, bw - 1, 2, 0, col);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3D
+// ---------------------------------------------------------------------------
+
+/// 筒の置き方(ワールド座標)。mid: 真ん中の高さの中心・r: 半径・tip: 操作している指先
+pub const Place = struct { mid: [3]f32, r: f32, tip: [3]f32 = .{ 0, 0, 0 } };
+
+/// パネルの高さ(絵の縦横の比のまま)
+fn height(r: f32) f32 {
+    return r * width() * CH / CW;
+}
+
+/// 筒の外枠(描く範囲を決めるのに使う)
+pub fn halfHeight(r: f32) f32 {
+    return height(r) * 0.75;
+}
+
+/// back: 体より奥の面(体の前に描く)。そうでなければ手前の面(体の後に描く)
+pub fn draw(back: bool, vp: [16]f32, eye: [3]f32, pl: Place, acc: Color) void {
+    if (!visible() or s.atlas.tex == 0) return;
+    if (s.prog == 0 and !init()) return;
+    const P = s.prog;
+    const loc = struct {
+        fn f(p: c.GLuint, n: [*:0]const u8) c.GLint {
+            return c.glGetUniformLocation(p, n);
+        }
+    }.f;
+    const e = weight();
+    const h = height(pl.r);
+    c.glUseProgram(P);
+    c.glUniformMatrix4fv(loc(P, "u_vp"), 1, c.GL_FALSE, &vp);
+    c.glUniform3f(loc(P, "u_eye"), eye[0], eye[1], eye[2]);
+    c.glUniform3f(loc(P, "u_mid"), pl.mid[0], pl.mid[1], pl.mid[2]);
+    c.glUniform3f(loc(P, "u_acc"), acc.r, acc.g, acc.b);
+    c.glUniform1f(loc(P, "u_ops"), if (theme.opsOn()) 1 else 0);
+    c.glUniform1f(loc(P, "u_time"), s.t);
+    c.glUniform1i(loc(P, "u_tex"), 0);
+    // 指先の近くだけガラスを透かして、奥の手を見せる
+    const h_now = if (hand()) |n| n.hand else lib.Hand{};
+    c.glUniform4f(loc(P, "u_tip"), pl.tip[0], pl.tip[1], pl.tip[2], pl.r);
+    c.glUniform2f(loc(P, "u_touch"), h_now.reach, if (h_now.contact) 1 else 0);
+    c.glActiveTexture(c.GL_TEXTURE0);
+    c.glBindTexture(c.GL_TEXTURE_2D, s.atlas.tex);
+    c.glBindVertexArray(s.vao);
+    c.glDepthMask(c.GL_FALSE);
+    // 上下の細い輪(半周ずつ)
+    c.glUniform1i(loc(P, "u_ring"), 1);
+    c.glUniform1f(loc(P, "u_turn"), 0);
+    c.glUniform1f(loc(P, "u_w"), std.math.pi);
+    c.glUniform1f(loc(P, "u_h"), h * 0.02);
+    c.glUniform1f(loc(P, "u_th"), if (back) std.math.pi else 0);
+    c.glUniform1f(loc(P, "u_spin"), s.spin.a);
+    c.glUniform1f(loc(P, "u_r"), pl.r);
+    c.glUniform1f(loc(P, "u_alpha"), e * @as(f32, if (back) 0.4 else 0.8));
+    for ([_]f32{ -0.62, 0.62 }) |k| {
+        c.glUniform1f(loc(P, "u_y"), h * k * e);
+        c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, (SEG + 1) * 2);
+    }
+    c.glUniform1i(loc(P, "u_ring"), 0);
+    c.glUniform1f(loc(P, "u_y"), 0);
+    c.glUniform1f(loc(P, "u_w"), width());
+    const front = s.spin.front();
+    for (0..lib.N) |i| {
+        const th = s.spin.angle(i);
+        if ((@cos(th) < 0) != back) continue;
+        // 1 枚ずつ、少し遅れて開く
+        const o = lib.ease(s.vis * 1.6 - 0.6 * @abs(th) / std.math.pi);
+        if (o <= 0.01) continue;
+        const turn = if (i == s.detail) s.turned else 0;
+        const cellno: usize = if (turn > 0.5) lib.N else i;
+        c.glUniform1f(loc(P, "u_th"), th);
+        c.glUniform1f(loc(P, "u_turn"), std.math.pi * if (turn > 0.5) turn - 1 else turn);
+        c.glUniform1f(loc(P, "u_h"), h * o);
+        c.glUniform1f(loc(P, "u_r"), pl.r * (1 + 0.07 * s.press[i]));
+        c.glUniform2f(loc(P, "u_cell"), @floatFromInt(cellno % GRID), @floatFromInt(cellno / GRID));
+        c.glUniform1f(loc(P, "u_sel"), if (i == front) 1 else 0);
+        c.glUniform1f(loc(P, "u_press"), s.press[i]);
+        c.glUniform1f(loc(P, "u_alpha"), o * @as(f32, if (back) 0.5 else 1));
+        var rip: [6 * 3]f32 = .{ 0, 0, 100 } ** 6;
+        for (s.ripples, 0..) |rp, k| if (rp.panel == i) {
+            rip[k * 3 ..][0..3].* = .{ rp.u, rp.v, s.t - rp.t };
+        };
+        c.glUniform3fv(loc(P, "u_rip"), 6, &rip);
+        c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, (SEG + 1) * 2);
+    }
+    c.glDepthMask(c.GL_TRUE);
+    c.glBindVertexArray(0);
+}
+
+fn init() bool {
+    s.prog = gfx.program(vs, fs) catch return false;
+    var v: [(SEG + 1) * 4]f32 = undefined;
+    for (0..SEG + 1) |i| {
+        const x = @as(f32, @floatFromInt(i)) / SEG - 0.5;
+        v[i * 4 ..][0..4].* = .{ x, -0.5, x, 0.5 };
+    }
+    c.glGenVertexArrays(1, &s.vao);
+    c.glGenBuffers(1, &s.vbo);
+    c.glBindVertexArray(s.vao);
+    c.glBindBuffer(c.GL_ARRAY_BUFFER, s.vbo);
+    c.glBufferData(c.GL_ARRAY_BUFFER, @sizeOf(@TypeOf(v)), &v, c.GL_STATIC_DRAW);
+    c.glEnableVertexAttribArray(0);
+    c.glVertexAttribPointer(0, 2, c.GL_FLOAT, c.GL_FALSE, 0, null);
+    c.glBindVertexArray(0);
+    return true;
+}
+
+const vs =
+    \\#version 300 es
+    \\layout(location = 0) in vec2 a;
+    \\uniform mat4 u_vp; uniform vec3 u_mid;
+    \\uniform float u_th; uniform float u_w; uniform float u_h; uniform float u_y; uniform float u_r; uniform float u_turn;
+    \\out vec2 v_a; out vec3 v_n; out vec3 v_p; out float v_th;
+    \\void main(){
+    \\  float th = u_th + a.x * u_w;
+    \\  vec3 p = vec3(u_r * sin(th), u_y + a.y * u_h, -u_r * cos(th));
+    \\  vec3 pc = vec3(u_r * sin(u_th), 0.0, -u_r * cos(u_th));
+    \\  float k = cos(u_turn), s = sin(u_turn);
+    \\  mat3 R = mat3(k, 0.0, -s, 0.0, 1.0, 0.0, s, 0.0, k);
+    \\  v_n = R * vec3(sin(th), 0.0, -cos(th));
+    \\  v_p = u_mid + pc + R * (p - pc);
+    \\  v_a = a; v_th = th;
+    \\  gl_Position = u_vp * vec4(v_p, 1.0);
+    \\}
+;
+const fs =
+    \\#version 300 es
+    \\precision highp float;
+    \\in vec2 v_a; in vec3 v_n; in vec3 v_p; in float v_th;
+    \\uniform sampler2D u_tex; uniform vec3 u_eye; uniform vec3 u_acc; uniform vec2 u_cell; uniform vec3 u_rip[6];
+    \\uniform float u_alpha; uniform float u_sel; uniform float u_press; uniform float u_ops; uniform float u_time; uniform float u_spin;
+    \\uniform int u_ring; uniform vec4 u_tip; uniform vec2 u_touch;
+    \\out vec4 o;
+    \\const vec2 SZ = vec2(320.0, 240.0);
+    \\float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+    \\void main(){
+    \\  vec3 V = normalize(u_eye - v_p);
+    \\  float f = dot(normalize(v_n), V);
+    \\  if (u_ring == 1) {
+    \\    // 輪: 細い光と、筒と一緒に回る目盛り
+    \\    float t = fract((v_th - u_spin) / 6.2831853 * 64.0);
+    \\    float a = u_alpha * (0.35 + 0.5 * step(t, 0.12));
+    \\    o = vec4(u_acc * a, a);
+    \\    return;
+    \\  }
+    \\  // 外から見ても内から見ても、文字は正しい向き
+    \\  vec2 a = vec2(f >= 0.0 ? v_a.x : -v_a.x, v_a.y);
+    \\  vec2 px = a * SZ;
+    \\  // 水面の波紋: 触れた所から輪が広がり、中の文字を少し揺らす
+    \\  float wave = 0.0; vec2 push = vec2(0.0);
+    \\  for (int i = 0; i < 6; i++) {
+    \\    float age = u_rip[i].z;
+    \\    if (age > 1.8) continue;
+    \\    vec2 d = px - vec2(f >= 0.0 ? u_rip[i].x : -u_rip[i].x, 0.5 - u_rip[i].y) * SZ;
+    \\    float l = length(d), r = 220.0 * (1.0 - exp(-age * 1.9));
+    \\    float fade = 1.0 - age / 1.8;
+    \\    float w = (exp(-pow((l - r) / 7.0, 2.0)) + 0.55 * exp(-pow((l - r * 0.62) / 5.0, 2.0))) * fade;
+    \\    wave += w; push += d / max(l, 1.0) * w * 5.0;
+    \\  }
+    \\  vec2 q = clamp(px - push, -SZ * 0.5, SZ * 0.5);
+    \\  vec2 uv = q / SZ + 0.5;
+    \\  // 絵は上が 1(描く先の縦の向き)。マスは上の段から並ぶ
+    \\  vec4 t = texture(u_tex, vec2((u_cell.x + uv.x) / 3.0, 1.0 - (u_cell.y + 1.0 - uv.y) / 3.0));
+    \\  // 角: 星の海は丸く、朱鏡は四角く
+    \\  float rad = mix(16.0, 0.0, u_ops);
+    \\  vec2 k = abs(px) - (SZ * 0.5 - rad - 1.0);
+    \\  float sd = length(max(k, 0.0)) + min(max(k.x, k.y), 0.0) - rad;
+    \\  float aa = max(fwidth(sd), 0.5);
+    \\  float inside = 1.0 - smoothstep(-aa, aa, sd);
+    \\  float rim = 1.0 - smoothstep(0.0, 1.4 + aa, abs(sd + 1.5));
+    \\  // 地: 夜の水(下ほど濃い)に、かすかな星。朱鏡は墨
+    \\  vec3 night = mix(vec3(0.020, 0.045, 0.10), vec3(0.035, 0.10, 0.19), uv.y);
+    \\  vec3 base = mix(night, vec3(0.027, 0.031, 0.045), u_ops);
+    \\  vec2 g = floor(px / 9.0);
+    \\  float star = step(0.985, hash(g + u_cell * 31.0)) * smoothstep(3.0, 0.5, length(px - (g + 0.5) * 9.0));
+    \\  base += (1.0 - u_ops) * star * vec3(0.5, 0.7, 0.9) * (0.5 + 0.5 * sin(u_time * 1.3 + hash(g) * 40.0));
+    \\  float edge = pow(1.0 - abs(f), 2.0);
+    \\  base += u_acc * (0.10 * edge + 0.10 * u_press + 0.35 * wave);
+    \\  float tip = length(v_p - u_tip.xyz) / u_tip.w;
+    \\  float clear = u_touch.x * exp(-pow(tip / 0.42, 2.0));
+    \\  base += u_acc * u_touch.y * exp(-pow(tip / 0.06, 2.0)) * 2.0;
+    \\  t *= 1.0 - 0.45 * clear;
+    \\  float ba = (0.52 + 0.10 * u_sel + 0.2 * edge) * (1.0 - 0.72 * clear) * inside;
+    \\  vec3 col = base * ba + u_acc * wave * 0.35 * inside;
+    \\  col = col * (1.0 - t.a) + t.rgb;
+    \\  float al = ba + t.a * (1.0 - ba);
+    \\  float ra = rim * inside * (0.45 + 0.45 * u_sel + 0.4 * u_press);
+    \\  col = col * (1.0 - ra) + u_acc * ra;
+    \\  al = al + ra * (1.0 - al);
+    \\  o = vec4(col, al) * u_alpha;
+    \\}
+;

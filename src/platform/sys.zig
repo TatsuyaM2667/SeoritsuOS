@@ -9,6 +9,7 @@ const builtin = @import("builtin");
 /// FreeBSD では /proc・/sys の代わりに sysctl や FreeBSD のコマンドを使う(bsd.zig)
 const is_bsd = builtin.os.tag == .freebsd;
 const bsd = @import("bsd.zig");
+const drumlib = @import("ame_lib").drum;
 
 /// 電源操作。Linux は loginctl(elogind / systemd-logind)、FreeBSD は ConsoleKit2 を D-Bus で
 /// (どちらも一般ユーザーのまま実行できる)。suspend は画面のロックが先に出るよう 1 秒待つ
@@ -411,6 +412,47 @@ pub fn kernel() ?Kernel {
         }
     }
     return k;
+}
+
+/// 筒(desktop/drum.zig)の値: コアごとの (idle, total)・ディスクと通信の累計のバイト・待たされた割合(PSI)
+pub fn coreTimes(out: [][2]u64) usize {
+    if (is_bsd) {
+        // shortcut: FreeBSD は全体を 1 つのコアとして出す。コアごとに出したくなったら kern.cp_times で
+        const t = cpuSample();
+        if (out.len == 0 or t.total == 0) return 0;
+        out[0] = .{ t.idle, t.total };
+        return 1;
+    }
+    return drumlib.cores(readAll("/proc/stat", &kbuf) orelse return 0, out);
+}
+
+/// shortcut: ディスクと通信は Linux だけ(FreeBSD は null で、筒には「読めません」と出る)。要るなら devstat と getifaddrs で
+pub fn diskBytes() ?[2]u64 {
+    if (is_bsd) return null;
+    return drumlib.disks(readAll("/proc/diskstats", &kbuf) orelse return null);
+}
+
+pub fn netBytes() ?[2]u64 {
+    if (is_bsd) return null;
+    return drumlib.nets(readAll("/proc/net/dev", &kbuf) orelse return null);
+}
+
+/// 直近 10 秒に、io・cpu・memory を待って止まっていた割合(%)
+pub fn pressure(comptime what: []const u8) ?f32 {
+    if (is_bsd) return null;
+    var b: [256]u8 = undefined;
+    const s = readFile("/proc/pressure/" ++ what, &b) orelse return null;
+    const i = std.mem.indexOf(u8, s, "avg10=") orelse return null;
+    const e = std.mem.indexOfScalarPos(u8, s, i, ' ') orelse return null;
+    return std.fmt.parseFloat(f32, s[i + 6 .. e]) catch null;
+}
+
+/// そのプロセスが使った CPU 時間(1/100 秒)
+pub fn procTicks(pid: u32) ?u64 {
+    if (is_bsd) return null;
+    var p: [48]u8 = undefined;
+    var b: [512]u8 = undefined;
+    return drumlib.procTicks(readFile(std.fmt.bufPrintZ(&p, "/proc/{d}/stat", .{pid}) catch return null, &b) orelse return null);
 }
 
 /// 今あるプロセスの番号(小さい順に out へ。返すのは数)

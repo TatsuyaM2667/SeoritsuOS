@@ -15,6 +15,7 @@ const App = appmod.App;
 const Output = appmod.Output;
 const lib = @import("ame_lib");
 const stage = @import("stage.zig");
+const drum = @import("drum.zig");
 const reach = @import("reach.zig");
 const sway = @import("sway.zig");
 const pv = @import("pv.zig");
@@ -246,6 +247,11 @@ const Bones = struct {
     legs: [2]?usize = .{ null, null },
     knees: [2]?usize = .{ null, null },
     ankles: [2]?usize = .{ null, null },
+    /// 筒を操作する手: 肩・手首のひねり・指(親・人差し・中・薬・小の、付け根から)・両目
+    shoulders: [2]?usize = .{ null, null },
+    twists: [2]?usize = .{ null, null },
+    fingers: [2][5][3]?usize = .{.{.{ null, null, null }} ** 5} ** 2,
+    eyes: ?usize = null,
 };
 
 /// 体の太さを測る高さの段の数と、1 段(中心 x, z と、横・前後の広がり。体と服を合わせて)
@@ -608,6 +614,12 @@ const State = struct {
     foot_down: [2]bool = .{ true, true },
     step_t: f32 = -1,
     fbos: [4]Fbo = [_]Fbo{.{}} ** 4,
+    // 筒(drum.zig)を操作する腕と指(drumPose): 骨ごとの上書き・指の曲げ・手の起こし方・目の向き
+    over: []Over = &.{},
+    curl: [2][5][3]f32 = .{.{.{ 0, 0, 0 }} ** 5} ** 2,
+    hand_up: [2]f32 = .{ 0, 0 },
+    hand_flat: [2]f32 = .{ 0, 0 },
+    eye_dir: [2]f32 = .{ 0, 0 },
 };
 /// いま扱っているキャラクターの状態。ふだんは本人(st_main)。2 人で踊るときは、相手(st_partner)を描く間だけ切り替える
 var st_main: State = .{};
@@ -836,6 +848,8 @@ fn upload() bool {
     st.done = ca.alloc(bool, nb) catch return false;
     st.aglobal = ca.alloc(Mat, nb) catch return false;
     st.adone = ca.alloc(bool, nb) catch return false;
+    st.over = ca.alloc(Over, nb) catch return false;
+    @memset(st.over, .{ .r = ident(), .w = 0 });
     st.skin = ca.alloc(f32, @as(usize, @intCast(st.bone_rows)) * BONE_TEX_W * 4) catch return false;
     @memset(st.skin, 0);
     c.glGenTextures(1, &st.bone_tex);
@@ -858,7 +872,15 @@ fn upload() bool {
         .legs = .{ m.findBone("左足D") orelse m.findBone("左足"), m.findBone("右足D") orelse m.findBone("右足") },
         .knees = .{ m.findBone("左ひざD") orelse m.findBone("左ひざ"), m.findBone("右ひざD") orelse m.findBone("右ひざ") },
         .ankles = .{ m.findBone("左足首D") orelse m.findBone("左足首"), m.findBone("右足首D") orelse m.findBone("右足首") },
+        .shoulders = .{ m.findBone("左肩"), m.findBone("右肩") },
+        .twists = .{ m.findBone("左手捩"), m.findBone("右手捩") },
+        .eyes = m.findBone("両目"),
     };
+    inline for (.{ "左", "右" }, 0..) |lr, k| {
+        inline for (.{ .{ "親指０", "親指１", "親指２" }, .{ "人指１", "人指２", "人指３" }, .{ "中指１", "中指２", "中指３" }, .{ "薬指１", "薬指２", "薬指３" }, .{ "小指１", "小指２", "小指３" } }, 0..) |f, fi| {
+            inline for (f, 0..) |nm, j| st.bn.fingers[k][fi][j] = m.findBone(lr ++ nm);
+        }
+    }
     // 大きさ(見えない材質の頂点も含めた外枠。カメラの距離と、描く矩形を決める)
     st.lo = .{ 1e9, 1e9, 1e9 };
     st.hi = .{ -1e9, -1e9, -1e9 };
@@ -903,6 +925,7 @@ fn unload(app: *App) void {
         ca.free(st.done);
         ca.free(st.aglobal);
         ca.free(st.adone);
+        ca.free(st.over);
         st.aglobal = &.{};
         st.adone = &.{};
         ca.free(st.skin);
@@ -1121,6 +1144,10 @@ fn gesturePose(g: Gesture, base: Pose, d: f32) Pose {
             // 横の窓(ファイルマネージャー・エディタ)を操作する: 窓の方へ体を向け、右手を前へ伸ばして触れる。
             // エディタはペンを持って書く(手首を小さく動かす)。窓が閉じたら手を下ろす
             const on = ease(d / 0.5) * (1 - ease((d - st.gest_dur + 0.6) / 0.6));
+            if (drumOk() and stage.kind() == .terminal) { // 筒: 腕は drumPose が決める。ここは少し前へ傾くだけ
+                p.upper[0] -= 0.05 * on;
+                return p;
+            }
             // どの窓もペンで: 右手にペンを持って窓へ伸ばし(届かせるのは penReach)、書く間は手首を小さく動かす。
             // 左手は腰の前で軽く控える(胸の前へ寄せると、窓へ伸ばす右腕と交差する)
             const tp = stage.tap(st.time);
@@ -1395,6 +1422,7 @@ fn localRot(i: usize, t: f32) Mat {
     if (motionLive()) if (st.motion) |*mt| if (i < mt.rot.len) return if (i < st.cloth_w.len and st.cloth_w[i] >= 0) mul(mt.rot[i], clothFollow(i, t)) else mt.rot[i];
     const own = procRot(i, t);
     if (gaitUses(i)) |g| return blendRot(own, g.rot[i], st.gait_w);
+    if (i < st.over.len and st.over[i].w > 0) return blendRot(own, st.over[i].r, st.over[i].w);
     return own;
 }
 
@@ -2402,8 +2430,7 @@ fn resolveArms(m: *const pmx.Model, t: f32) void {
 /// 裏の操作卓: 窓が出ている間はカーネルの数を 1 秒ごとに読んで流し(描くコマの中で読む。窓が無ければ読まない)、
 /// 止まって何もしていない間は、ときどき自分で OS を見回る(/proc を読むコマンドを書いて、その中身を出す)
 fn console(t: f32, r: std.Random) void {
-    if (stage.active(t) and t - st.kern_t >= 1) kernelTick(t);
-    if (stage.wantsCommand(t)) {
+    if (stage.wantsCommand(t) and !drumOk()) {
         const ps = sys.probes;
         var tries: usize = 0;
         while (tries < ps.len) : (tries += 1) {
@@ -2469,6 +2496,185 @@ fn kernelTick(t: f32) void {
     }
     @memcpy(st.pids_was[0..n], now[0..n]);
     st.pids_n = n;
+}
+
+// ---------------------------------------------------------------------------
+// 筒(drum.zig)を指で操作する: 行き先から解く腕(肩・肘・手首・ひねり)と、指の形・目の向き。
+// 骨ごとに上書きする回転(over)を決め、ふだんの姿勢と強さ w で混ぜる(localRot)
+// ---------------------------------------------------------------------------
+
+const Over = struct { r: Mat, w: f32 };
+
+/// 筒を使えるか: 両腕と人差し指の骨があるモデルだけ(無ければ今までの窓とペン)
+fn drumOk() bool {
+    if (!st.ready or st.over.len == 0) return false;
+    for (0..2) |k| {
+        if (st.bn.arms[k] == null or st.bn.elbows[k] == null or st.bn.wrists[k] == null) return false;
+        for (st.bn.fingers[k][1]) |f| if (f == null) return false;
+    }
+    return true;
+}
+
+/// 筒を出すか: 端末の窓が出るとき(OS の見回り・AI の作業)と、長いコマンドを走らせている間
+fn drumWanted() bool {
+    if (st != &st_main or dancing() or !drumOk()) return false;
+    if (st.desk != null) return st.mode == .task and st.task.active;
+    return stage.active(st.time) and stage.kind() == .terminal;
+}
+
+/// 体に対する筒の置き方(モデルの座標): 指先がゆとりをもって届く半径・胸の高さ
+fn drumPlace() drum.Place {
+    const m = &st.loaded.?.model;
+    const H = st.hi[1] - st.lo[1];
+    const sh = m.bone_list[st.bn.arms[1].?].pos;
+    const el = m.bone_list[st.bn.elbows[1].?].pos;
+    const wr = m.bone_list[st.bn.wrists[1].?].pos;
+    const reach_len = dist3(sh, el) + dist3(el, wr) + dist3(wr, fingerTip(m, 1));
+    return .{ .mid = .{ 0, sh[1] - H * 0.085, 0 }, .r = reach_len * 0.86 };
+}
+
+/// 休んだ姿勢の人差し指の先(先の骨の、同じ長さだけ向こう)
+fn fingerTip(m: *const pmx.Model, k: usize) [3]f32 {
+    const f = st.bn.fingers[k][1];
+    const a = m.bone_list[f[1].?].pos;
+    const b = m.bone_list[f[2].?].pos;
+    return .{ b[0] * 2 - a[0], b[1] * 2 - a[1], b[2] * 2 - a[2] };
+}
+
+/// 手のひらの向き(休んだ姿勢。手首・人差し指・小指の付け根の面の、下を向く側)
+fn palm(m: *const pmx.Model, k: usize) [3]f32 {
+    const w = m.bone_list[st.bn.wrists[k].?].pos;
+    const a = m.bone_list[st.bn.fingers[k][1][0].?].pos;
+    const b = m.bone_list[(st.bn.fingers[k][4][0] orelse return .{ 0, -1, 0 })].pos;
+    const n = norm(cross(.{ a[0] - w[0], a[1] - w[1], a[2] - w[2] }, .{ b[0] - w[0], b[1] - w[1], b[2] - w[2] }));
+    return if (n[1] > 0) .{ -n[0], -n[1], -n[2] } else n;
+}
+
+fn setOver(i: ?usize, r: Mat, w: f32) void {
+    if (i) |b| if (w > 0.001) {
+        st.over[b] = .{ .r = r, .w = w };
+    };
+}
+
+/// 指の曲げ(付け根・中・先)。指: 親・人差し・中・薬・小
+fn curls(shape: lib.drum.Shape) [5][3]f32 {
+    return switch (shape) {
+        .relax => .{ .{ 0.1, 0.15, 0.15 }, .{ 0.22, 0.3, 0.2 }, .{ 0.3, 0.36, 0.24 }, .{ 0.36, 0.42, 0.28 }, .{ 0.4, 0.46, 0.3 } },
+        .point => .{ .{ 0.3, 0.4, 0.4 }, .{ 0.04, 0.06, 0.04 }, .{ 1.0, 1.25, 0.7 }, .{ 1.15, 1.3, 0.75 }, .{ 1.2, 1.3, 0.75 } },
+        .pinch => .{ .{ 0.35, 0.3, 0.25 }, .{ 0.45, 0.4, 0.2 }, .{ 0.6, 0.6, 0.35 }, .{ 0.75, 0.75, 0.45 }, .{ 0.85, 0.8, 0.5 } },
+        .flat => .{ .{ 0.05, 0.08, 0.05 }, .{ 0.05, 0.08, 0.05 }, .{ 0.08, 0.1, 0.06 }, .{ 0.12, 0.14, 0.08 }, .{ 0.16, 0.18, 0.1 } },
+    };
+}
+
+/// 筒の 1 コマの姿勢。pose() の中で、ふだんの姿勢が決まった後に呼ぶ
+fn drumPose(m: *const pmx.Model, t: f32) void {
+    if (st.over.len == 0) return;
+    @memset(st.over, .{ .r = ident(), .w = 0 });
+    if (!drum.visible() or !drumOk() or st != &st_main) return;
+    const vis = drum.weight();
+    const now = drum.hand();
+    const H = st.hi[1] - st.lo[1];
+    const pl = drumPlace();
+    // 目: 頭より先に、触る所へ
+    const ey = if (now) |n| n.hand.look else 0;
+    approach(&st.eye_dir[0], if (now) |n| -std.math.clamp(n.hand.th, -0.5, 0.5) * 0.3 * ey else 0, 12, st.last_dt);
+    approach(&st.eye_dir[1], -0.1 * ey, 12, st.last_dt);
+    setOver(st.bn.eyes, rot(st.eye_dir[1], st.eye_dir[0], 0), vis);
+    for (0..2) |k| {
+        const s: f32 = if (k == 0) 1 else -1; // 左手は +X
+        const h: lib.drum.Hand = if (now) |n| (if (n.side == s) n.hand else .{}) else .{};
+        // 指: 小指から順に、少しずつ遅れて形が変わる
+        const want = curls(h.shape);
+        const n = palm(m, k);
+        for (0..5) |fi| for (0..3) |j| {
+            approach(&st.curl[k][fi][j], want[fi][j], 13 - @as(f32, @floatFromInt(4 - fi)) * 1.2, st.last_dt);
+            const b = st.bn.fingers[k][fi][j] orelse continue;
+            const p = m.bone_list[b].pos;
+            const q = if (j < 2) (if (st.bn.fingers[k][fi][j + 1]) |nx| m.bone_list[nx].pos else continue) else blk: {
+                const pv_ = m.bone_list[st.bn.fingers[k][fi][1] orelse continue].pos;
+                break :blk [3]f32{ p[0] * 2 - pv_[0], p[1] * 2 - pv_[1], p[2] * 2 - pv_[2] };
+            };
+            const ax = cross(norm(.{ q[0] - p[0], q[1] - p[1], q[2] - p[2] }), n);
+            if (dot(ax, ax) < 1e-6) continue;
+            setOver(b, ach.rot.rotAxis(norm(ax), st.curl[k][fi][j]), vis);
+        };
+        const up: f32 = switch (h.shape) {
+            .relax => 0,
+            .point => -0.12,
+            .pinch => 0.12,
+            .flat => 0.4,
+        };
+        approach(&st.hand_up[k], up, 8, st.last_dt);
+        approach(&st.hand_flat[k], if (h.shape == .flat) 1 else 0, 8, st.last_dt);
+        if (h.reach <= 0.001) continue;
+        const w = h.reach * vis;
+        setOver(st.bn.shoulders[k], rot(0, s * 0.16 * h.shoulder, s * 0.05 * h.shoulder), vis);
+        // 触る点(筒の内側の面)。体が筒の中で少し向きを変えていても、画面で見た θ の所へ
+        const r = pl.r - h.off * H;
+        const wp = [3]f32{ pl.mid[0] + r * @sin(h.th), pl.mid[1], pl.mid[2] - r * @cos(h.th) };
+        const goal = dir3T(rot(0, st.facing, 0), wp);
+        const out = dir3T(rot(0, st.facing, 0), norm(.{ @sin(h.th), 0, -@cos(h.th) }));
+        // 1 回解いて、指の曲がりで出た指先のずれを足し戻して、もう一度
+        var g = goal;
+        for (0..3) |it| {
+            solveArm(m, t, k, g, out, st.hand_up[k], st.hand_flat[k]);
+            if (it == 2) break;
+            @memset(st.done, false);
+            @memset(st.adone, false);
+            const b = st.bn.fingers[k][1][2].?;
+            _ = boneGlobal(m, b, t);
+            const tip3 = fingerTip(m, k);
+            const bp = m.bone_list[b].pos;
+            const q = xform(st.global[b], .{ tip3[0] - bp[0], tip3[1] - bp[1], tip3[2] - bp[2] });
+            for (0..3) |a| g[a] += goal[a] - q[a];
+        }
+        for ([_]?usize{ st.bn.arms[k], st.bn.elbows[k], st.bn.wrists[k], st.bn.twists[k] }) |b| if (b) |i| {
+            st.over[i].w = w;
+        };
+    }
+}
+
+/// 腕 1 本を解く(すべてモデルの座標): 指先を goal へ、手を out の向き(up だけ上へ起こす)へ。
+/// flat: 手のひらを面へ向ける(払うとき)。0 なら手のひらは下
+fn solveArm(m: *const pmx.Model, t: f32, k: usize, goal: [3]f32, out: [3]f32, up: f32, flat: f32) void {
+    const s: f32 = if (k == 0) 1 else -1;
+    const ai = st.bn.arms[k].?;
+    const ap = m.bone_list[ai].pos;
+    const ep = m.bone_list[st.bn.elbows[k].?].pos;
+    const wp = m.bone_list[st.bn.wrists[k].?].pos;
+    const tp = fingerTip(m, k);
+    const v1 = [3]f32{ ep[0] - ap[0], ep[1] - ap[1], ep[2] - ap[2] };
+    const v2 = [3]f32{ wp[0] - ep[0], wp[1] - ep[1], wp[2] - ep[2] };
+    const v3 = [3]f32{ tp[0] - wp[0], tp[1] - wp[1], tp[2] - wp[2] };
+    @memset(st.done, false);
+    @memset(st.adone, false);
+    _ = boneGlobal(m, ai, t);
+    const S = bonePos(ai).?;
+    const par = m.bone_list[ai].parent;
+    const Gp = if (par >= 0) st.global[@intCast(par)] else ident();
+    const hd = norm(.{ out[0], out[1] + up, out[2] });
+    const l3 = dist3(tp, wp);
+    const W = [3]f32{ goal[0] - hd[0] * l3, goal[1] - hd[1] * l3, goal[2] - hd[2] * l3 };
+    const E = lib.drum.elbow(S, W, dist3(ep, ap), dist3(wp, ep), .{ s * 0.55, -1, 0.25 });
+    const Ra = ach.rot.rotFromTo(norm(v1), norm(dir3T(Gp, .{ E[0] - S[0], E[1] - S[1], E[2] - S[2] })));
+    const Ga = mul(Gp, Ra);
+    const Re = ach.rot.rotFromTo(norm(v2), norm(dir3T(Ga, .{ W[0] - E[0], W[1] - E[1], W[2] - E[2] })));
+    const Ge = mul(Ga, Re);
+    const hl = norm(dir3T(Ge, hd));
+    const Rh = ach.rot.rotFromTo(norm(v3), hl);
+    // 手のひらの向きを合わせる回転(手の向きを軸に)。その分は「手捩」に受け持たせる
+    const pn = dir3(Rh, palm(m, k));
+    const wn = dir3T(Ge, norm(.{ out[0] * flat, -(1 - flat) - 0.001, out[2] * flat }));
+    const side = cross(hl, wn);
+    const roll = std.math.atan2(dot(pn, side), dot(pn, wn) - dot(pn, hl) * dot(wn, hl));
+    const Rw = mul(ach.rot.rotAxis(hl, -roll), Rh);
+    setOver(ai, Ra, 1);
+    setOver(st.bn.elbows[k], Re, 1);
+    if (st.bn.twists[k]) |tw| {
+        const Rt = ach.rot.rotAxis(norm(v2), -roll * 0.7);
+        setOver(tw, Rt, 1);
+        setOver(st.bn.wrists[k], mul(ach.rot.rotAxis(norm(v2), roll * 0.7), Rw), 1);
+    } else setOver(st.bn.wrists[k], Rw, 1);
 }
 
 /// 今の姿勢の右手の指先(モデルの座標)
@@ -2538,6 +2744,7 @@ fn pose(m: *const pmx.Model, t: f32) void {
         resolveArms(m, t);
         penReach(m, t);
         sampleGait(m, t);
+        drumPose(m, t);
     }
     // 体が歩く・回るぶんは、揺れ物もおおかた一緒に運ぶ(全部を慣性にすると、向きを変えるたびに大きく振られる)
     const body = mul(translate(st.walk_x, st.walk_y, st.walk_z), rot(0, st.facing, 0));
@@ -2583,7 +2790,7 @@ fn calmNow() f32 {
 fn seatedNow() bool {
     const m = st.mode orelse return false;
     return switch (m) {
-        .task => st.task.active,
+        .task => st.task.active and !drumOk(), // 筒を使えるなら、立って筒を操作する
         .pomo => st.pomo.phase == .work,
         // 寄り添うとき: 入力が続いている間は隣で一緒にキーを打つ。手が止まって少したったら立って窓を覗き込む
         .follow => st.act.active or loop.nowMs() -| st.act.idle_since_ms < 15_000,
@@ -2637,6 +2844,8 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         st.placed = true;
         st.idle_until = t + tr().idle[0] * 0.5 + r.float(f32) * 4;
     }
+    if (st == &st_main) drum.step(drumWanted(), if (desk) .build else if (st.ai.state != .idle) .shell else .cpu, dt, t, r.float(f32));
+    if ((drum.visible() or stage.active(t)) and t - st.kern_t >= 1) kernelTick(t);
     if (!desk) aiStage(t, now);
     if (!desk) console(t, r);
     // 座って作業する姿勢。終わったら静かにうなずく(失敗したときは少し俯く)
@@ -2730,7 +2939,7 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         // 攻撃は画面の真ん中(通知・エラーの出る側)へ体を向けて、そちらへ打つ(こちらへ向けて打たないように)
         if (st.gest == .strike) face = if (st.walk_x < (xmin + xmax) / 2 - H * 0.03) -1.2 else 1.2;
         // 横の窓(ファイルマネージャー・エディタ)を操作する間は、窓の方へ体を向ける(顔は見えるくらいに)
-        if (st.gest == .operate) face = -0.85 * st.stage_side;
+        if (st.gest == .operate) face = if (drumOk() and stage.kind() == .terminal) 0 else -0.85 * st.stage_side;
         const before = st.facing;
         turnTo(&st.facing, &st.turn.facing, face, if (st.own_glide) 1.4 else 2, dt);
         if (!st.own_glide) st.phase += @abs(st.facing - before) * 2.0;
@@ -2855,6 +3064,10 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
     const gw = gestureWeight(t);
     ty *= 1 - gw;
     tp *= 1 - gw;
+    if (st == &st_main) if (drum.hand()) |n| { // 触る面を見る(目が先に動き、頭が追う)
+        ty += (-n.hand.th * 0.9 - ty) * n.hand.look;
+        tp += (-0.32 - tp) * n.hand.look;
+    };
     turnTo(&st.yaw, &st.turn.yaw, std.math.clamp(ty, -0.65, 0.65), 3.5, dt);
     turnTo(&st.pitch, &st.turn.pitch, std.math.clamp(tp, -0.4, 0.4), 3.5, dt);
 
@@ -2863,6 +3076,16 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
     if (st.gest != .none) p = mix(p, gesturePose(st.gest, p, t - st.gest_t), gw);
     if (front == .follow) p.upper[2] += st.follow_side * 0.05 * @max(0, @sin(t * 0.45)); // 覗き込むとき、体も少し傾ける
     if (st.piano > 0.001) p = mix(p, pianoPose(p, t), ease(st.piano));
+    if (st == &st_main and drum.visible()) { // 筒の中: 操作の合間も、両手を腰の前に控えておく
+        var q = p;
+        for (0..2) |k| {
+            const sway_ = @sin(t * 1.1 + @as(f32, @floatFromInt(k)) * 1.7) * 0.03;
+            q.arm[k] = .{ 0.42 + sway_, 0.05, 1.2 };
+            q.elbow[k] = .{ 0.95 + sway_, 0 };
+            q.wrist[k] = .{ -0.1, 0 };
+        }
+        p = mix(p, q, drum.weight());
+    }
     st.pose = mix(p, workPose(p, t), st.work);
 
     // 微笑む: 振り返ったとき・会釈・つつかれたとき・作業がうまく終わったとき
@@ -3102,11 +3325,14 @@ pub fn cameraView(app: *App, out: *Output, pw: c_int, ph: c_int) ?gfx.View {
 
 /// 覗き込むしぐさの間、カメラを胸元へ寄せる(上半身が大きく写るように。胸が画面の少し下に来るまで)
 fn peekZoom(cam: *Cam) void {
-    if (st.gest != .peek) return;
-    const near = peekNear(st.time - st.gest_t);
+    // 筒を操作する間も寄る(パネルの字が読めるように)。横は今いる所のまま
+    const cyl = drum.visible() and st == &st_main;
+    if (st.gest != .peek and !cyl) return;
+    const near = if (cyl) drum.weight() else peekNear(st.time - st.gest_t);
     if (near < 0.001) return;
     const H = st.hi[1] - st.lo[1];
-    const q = xform(cam.vp, .{ st.walk_x, st.lo[1] + H * 0.72, st.walk_z });
+    const front = st.desk != null; // 手前のパネルでは、いつも真ん中に立つ
+    const q = xform(cam.vp, .{ if (front) 0 else st.walk_x, st.lo[1] + H * 0.72, if (front) 0 else st.walk_z });
     if (q[3] <= 0.001) return;
     const fx = q[0] / q[3];
     const fy = q[1] / q[3];
@@ -3116,7 +3342,7 @@ fn peekZoom(cam: *Cam) void {
     var m = ident();
     m[0] = z;
     m[5] = z;
-    m[12] = -fx * near - z * fx + fx; // 横は画面の真ん中へ(手前へ寄ると、遠近で真ん中から外へずれるので)
+    m[12] = if (cyl) fx - z * fx else -fx * near - z * fx + fx; // 横は画面の真ん中へ(手前へ寄ると、遠近で真ん中から外へずれるので)
     m[13] = ty - z * fy;
     cam.vp = mul(m, cam.vp);
 }
@@ -3152,6 +3378,25 @@ fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, mode
         blo[k] = @min(blo[k], st.props.lo[k]);
         bhi[k] = @max(bhi[k], st.props.hi[k]);
     };
+    const cyl: ?drum.Place = if (st == &st_main and drum.visible() and drumOk()) blk: {
+        const pl = drumPlace();
+        const hh = drum.halfHeight(pl.r);
+        for (0..3) |k| {
+            const e = if (k == 1) hh else pl.r * 1.1;
+            blo[k] = @min(blo[k], pl.mid[k] - e);
+            bhi[k] = @max(bhi[k], pl.mid[k] + e);
+        }
+        drum.prepare(app, .{ .label = st.task.label[0..st.task.label_len], .active = st.task.active, .ok = st.task.ok, .secs = if (st.task.active) (loop.nowMs() -| st.task.start_ms) / 1000 else st.task.secs });
+        const tip: [4]f32 = if (drum.hand()) |n| tp: {
+            const k: usize = if (n.side > 0) 0 else 1;
+            const b = st.bn.fingers[k][1][2].?;
+            const a = fingerTip(m, k);
+            const bp = m.bone_list[b].pos;
+            const q = xform(st.global[b], .{ a[0] - bp[0], a[1] - bp[1], a[2] - bp[2] });
+            break :tp xform(model, q[0..3].*);
+        } else .{ 0, 0, 0, 1 };
+        break :blk .{ .mid = .{ model[12], model[13] + pl.mid[1], model[14] }, .r = pl.r, .tip = tip[0..3].* };
+    } else null;
     const mvp = mul(cam.vp, model);
     // 描く矩形(外枠の 8 隅を写した範囲 + 余白)
     var x0: f32 = 1;
@@ -3214,6 +3459,7 @@ fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, mode
     c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
     if (desk_props) drawProps(0, vp, model, cam.eye);
     drawFx(0, vp, cam.eye);
+    if (cyl) |pl| drum.draw(true, vp, cam.eye, pl, theme.accent(app));
     c.glUseProgram(st.prog);
     const P = st.prog;
     c.glUniformMatrix4fv(c.glGetUniformLocation(P, "u_vp"), 1, c.GL_FALSE, &vp);
@@ -3270,6 +3516,7 @@ fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, mode
     c.glDisable(c.GL_CULL_FACE);
     if (desk_props) drawProps(1, vp, model, cam.eye);
     drawFx(1, vp, cam.eye);
+    if (cyl) |pl| drum.draw(false, vp, cam.eye, pl, theme.accent(app));
     c.glDisable(c.GL_DEPTH_TEST);
     c.glBindVertexArray(0);
 
@@ -3377,7 +3624,7 @@ pub fn draw(app: *App, out: *Output, pw: c_int, ph: c_int, ptr: ?[2]f32, cv: ?*g
         st.hit_out = out;
     }
     // 横の窓(擬似的なファイルマネージャー・エディタ): 体の横、画面の真ん中の側に。右手の指先から光の線を引く
-    if (cv) |canvas| if (stage.active(st.time) and !dancing()) {
+    if (cv) |canvas| if (stage.active(st.time) and !dancing() and !(drumOk() and stage.kind() == .terminal)) {
         const W = @as(f32, @floatFromInt(pw)) / sc;
         const Hs = @as(f32, @floatFromInt(ph)) / sc;
         const cx = st.hit[0] + st.hit[2] / 2;
@@ -3950,7 +4197,8 @@ fn frontDraw(_: *anyopaque, s: *Surface, cv: *gfx.Canvas, _: f32) bool {
     const sc: i32 = @max(s.scale, 1);
     const pw: c_int = @intCast(@as(i32, @intCast(s.width)) * sc);
     const ph: c_int = @intCast(@as(i32, @intCast(s.height)) * sc);
-    const cam = if (isBig(m)) camera(pw, ph, 0.95, 0.1, -0.93) else camera(pw, ph, 0.92, 0, -0.93);
+    var cam = if (isBig(m)) camera(pw, ph, 0.95, if (m == .task and drumOk()) 0 else 0.1, -0.93) else camera(pw, ph, 0.92, 0, -0.93);
+    if (m == .task) peekZoom(&cam);
     behave(dt, st.time, st.hi[1] - st.lo[1], 0, 0, null, false, m);
     // 出てくる・戻るときは、ふわっと
     var alpha = std.math.clamp(@as(f32, @floatFromInt(now -| st.front_t0)) / 350, 0, 1);
@@ -4103,6 +4351,20 @@ fn startGesture(g: Gesture, t: f32) void {
         .strike => STRIKE_DUR,
         .operate => 600, // 窓が閉じたら終える(behave)
     };
+}
+
+/// ame-ctl character drum [spin|press|flip]: 筒を 1 分出す・すぐにその操作をする
+pub fn showDrum(op: []const u8) bool {
+    if (!drumOk() or dancing()) return false;
+    if (std.meta.stringToEnum(lib.drum.Op, op)) |o| {
+        drum.request(o);
+        return drum.visible();
+    }
+    st.walking = false;
+    stage.monitor("kernel", 60, st.time);
+    startGesture(.operate, st.time);
+    for (if (st.app) |a| a.outputs.items else &.{}) |o| if (o.wall) |w| w.characterChanged();
+    return true;
 }
 
 /// ame-ctl character gesture <butterfly|chest|clasp|reach|sit>: すぐにそのしぐさをする(試す・ほかの道具から使う)

@@ -284,6 +284,14 @@ pub fn shell(k: LineKind, txt: []const u8, t: f32) void {
     shell_lines.push(k, txt, t);
 }
 
+/// 筒のパネルに、シェル・カーネルの行を下から積む(drum.zig)
+pub fn drawLines(cv: *gfx.Canvas, which: enum { shell, kern }, r: [4]f32, fs: f32, fg: Color, acc: Color, t: f32) void {
+    switch (which) {
+        .shell => _ = drawRing(cv, &shell_lines, r[0], r[1], r[2], r[3], fs, fs * 1.4, fg, acc, t, false),
+        .kern => _ = drawRing(cv, &kern_lines, r[0], r[1], r[2], r[3], fs, fs * 1.4, fg, acc, t, false),
+    }
+}
+
 /// カーネルの窓に 1 行
 pub fn kern(k: LineKind, txt: []const u8, t: f32) void {
     kern_lines.push(k, txt, t);

@@ -28,6 +28,7 @@ pub const hazard = @import("hazard.zig");
 pub const vuln = @import("vuln.zig");
 pub const ease = @import("ease.zig");
 pub const flip = @import("flip.zig");
+pub const drum = @import("drum.zig");
 
 test {
     _ = lrc;
@@ -58,4 +59,5 @@ test {
     _ = vuln;
     _ = ease;
     _ = flip;
+    _ = drum;
 }

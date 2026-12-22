@@ -448,7 +448,7 @@ fn handle(app: *App, line: []const u8, out: []u8) []const u8 {
         // 3D のキャラクター(PMX)を常駐させるワークスペース: character <モデルの .pmx> / off
         // (設定の character { model … } があればそちらが優先)
         const character = @import("../desktop/character.zig");
-        if (arg.len == 0) return "error: character <xxx.pmx | xxx.vrm> | off | pick | motion <xxx.vmd>|off | camera on|off|toggle | act <コマンド行> | task begin <何を> | task end <終了コード> | ai begin|think|ask|done|end | pomodoro start|stop";
+        if (arg.len == 0) return "error: character <xxx.pmx | xxx.vrm> | off | pick | drum [spin|press|flip] | motion <xxx.vmd>|off | camera on|off|toggle | act <コマンド行> | task begin <何を> | task end <終了コード> | ai begin|think|ask|done|end | pomodoro start|stop";
         // 秘書: 長く走る仕事の始まりと終わり(ターミナルの zsh が送る。ほかの道具からも使える)
         if (eq(u8, arg, "pick")) {
             app.charpick.toggle();
@@ -456,6 +456,10 @@ fn handle(app: *App, line: []const u8, out: []u8) []const u8 {
         }
         if (eq(u8, arg, "gesture")) {
             return if (character.gesture(std.mem.trim(u8, rest[7..], " "))) "ok" else "error: character gesture butterfly|chest|clasp|reach|sit|bow|gaze|cheek|float|peek|feel|strike|open_dir|list|discard|carry|create|send|write";
+        }
+        // OS の中の処理を見せる筒を出す・操作する
+        if (eq(u8, arg, "drum")) {
+            return if (character.showDrum(std.mem.trim(u8, rest[4..], " "))) "ok" else "error: character drum [spin|press|flip](キャラクターが壁紙に出ていて、指の骨のあるモデルのとき)";
         }
         // 端末・エディタの操作を裏で演じる(zsh がエディタを開くときに送る。ほかの道具からも)
         // モーション(MMD の VMD)を流す・止める
