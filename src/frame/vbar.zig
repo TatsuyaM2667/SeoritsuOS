@@ -13,6 +13,7 @@ const sys = @import("../platform/sys.zig");
 const loop = @import("../platform/loop.zig");
 const barmod = @import("../desktop/bar.zig");
 const Frame = @import("frame.zig").Frame;
+const App = @import("../core/app.zig").App;
 
 pub const Pop = enum { none, window, clock, volume, network, bluetooth, battery };
 
@@ -94,6 +95,11 @@ pub const Bar = struct {
         return self.hover[i].x;
     }
 
+    /// 設定の logo が変わった: 次に描くときに読み直す
+    pub fn logoChanged(self: *Bar) void {
+        self.logo_tried = false;
+    }
+
     pub fn draw(self: *Bar, f: *Frame, cv: *gfx.Canvas, dt: f32) bool {
         const app = f.app;
         const BW = f.BW();
@@ -124,17 +130,33 @@ pub const Bar = struct {
         const dark = Color.hex(0x08101e);
         self.n_hits = 0;
         cv.save();
-        cv.translate(-(1 - self.enter.x) * BW, 0); // 起動時に左からすべり込む
-        cv.opacity(std.math.clamp(self.enter.x * 1.5, 0, 1));
+        const intro = @import("../desktop/intro.zig");
+        if (app.cfg.reduce_motion) self.enter.snap(1); // 動きを減らす: すべり込まずに最後の位置から
+        if (intro.active()) {
+            // 起動アニメ「映る波紋」の時刻で入る(左から 70px、少し行き過ぎて戻る。中身は少し遅れて現れる)
+            self.enter.snap(1);
+            cv.translate(intro.barDx(), 0);
+            cv.opacity(intro.barAlpha());
+        } else {
+            cv.translate(-(1 - self.enter.x) * BW, 0); // 起動時に左からすべり込む
+            cv.opacity(std.math.clamp(self.enter.x * 1.5, 0, 1));
+        }
 
         // ---- ロゴ ----
         var y: f32 = T + 6;
         {
             const hi = self.addHit(.logo, 0, y - 4, 40);
             const hv = self.hov(hi);
+            f.logo_at = .{ cx * f.S, (y + 15) * f.S, 26 * f.S };
             if (!self.logo_tried) {
                 self.logo_tried = true;
-                self.logo_tex = loadOsLogo();
+                // 読み直し(設定の logo が変わった)のときは前の絵を捨てる(ここなら GL の文脈がある)
+                if (self.logo_tex != 0) c.glDeleteTextures(1, &self.logo_tex);
+                self.logo_tex = 0;
+                self.logo_glyph = "";
+                self.logo_color = null;
+                if (app.cfg.logo == .seoritsu) self.logo_tex = loadSeoritsuLogo(app);
+                if (self.logo_tex == 0) self.logo_tex = loadOsLogo();
                 if (self.logo_tex == 0) if (osLogoGlyph()) |g| {
                     self.logo_glyph = g.glyph;
                     self.logo_color = g.color;
@@ -144,7 +166,8 @@ pub const Bar = struct {
                 // OS のロゴ(/etc/os-release の LOGO=)。ホバーで少し大きく、背後に淡い光
                 const s: f32 = 26 + 4 * hv;
                 if (hv > 0.01) cv.shadow(cx - s / 2, y + 15 - s / 2, s, s, s / 2, 10, acc.alpha(0.5 * hv));
-                cv.image(self.logo_tex, cx - s / 2, y + 15 - s / 2, s, s, 0);
+                // 起動アニメの間は、大きいロゴが縮んで来てから現れる
+                cv.imageEx(self.logo_tex, cx - s / 2, y + 15 - s / 2, s, s, 0, .{ 0, 0, 1, 1 }, 0, 0, 1, intro.miniAlpha());
             } else if (self.logo_glyph.len > 0) {
                 // OS のロゴの文字(FreeBSD など。Nerd Font の Font Logos)。ホバーで少し大きく、光る
                 const col = self.logo_color orelse Color.mix(acc, txt, 0.2);
@@ -669,6 +692,16 @@ fn osLogoGlyph() ?struct { glyph: []const u8, color: ?Color } {
     // その他の Linux はペンギン(テーマの色)
     if (@import("builtin").os.tag == .linux and id.len > 0) return .{ .glyph = "\u{F31A}", .color = null };
     return null;
+}
+
+/// SeoritsuOS の小さいロゴ(share/ame-shell/logo/seoritsu-logo-small.svg。28px 以下用の太い線)
+fn loadSeoritsuLogo(app: *App) c.GLuint {
+    const icons = @import("../gfx/icons.zig");
+    var pb: [600]u8 = undefined;
+    const p = std.fmt.bufPrintZ(&pb, "{s}/logo/seoritsu-logo-small.svg", .{app.shareDir()}) catch return 0;
+    const px = icons.decode(p, 96, 96, false) orelse return 0;
+    defer std.c.free(px);
+    return gfx.uploadImage(px, 96, 96);
 }
 
 fn loadOsLogo() c.GLuint {

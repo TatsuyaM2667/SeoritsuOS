@@ -789,6 +789,16 @@ pub const Lock = struct {
         };
         const out_bd: ?*gfx.Backdrop = if (out) |o| &o.backdrop else null;
         if (lockui.draw(self, s, out_bd, cv, primary, dt)) animating = true;
+        // ログイン画面: 入れたら、画面が真ん中のシアンの線へ畳まれて黒になる(続く ame-shell の起動アニメ「映る波紋」が黒から始まる)
+        if (self.greeter and self.unlocking) {
+            const W: f32 = @floatFromInt(s.width);
+            const H: f32 = @floatFromInt(s.height);
+            const f = @import("ame_lib").ease.Bezier.at(.{ .x1 = 0.6, .y1 = 0, .x2 = 0.4, .y2 = 1 }, std.math.clamp(self.unlock_s.x / 0.9, 0, 1));
+            const black = Color.hex(0x000000);
+            cv.rect(0, 0, W, H / 2 * f, 0, black);
+            cv.rect(0, H - H / 2 * f, W, H / 2 * f, 0, black);
+            cv.rect(0, H / 2 - 1, W, 2, 0, Color.hex(0x7ab8ff).alpha(std.math.clamp(f * 1.5, 0, 1)));
+        }
         // 水の波紋で解除: 描き終えた絵を写し取る(次のループで ripple.zig がオーバーレイに映す)
         if (self.ripple_req and !self.ripple_started) for (&self.views) |*v| if (v.*) |*vv| if (vv.surf == s and vv.snap == 0) {
             cv.flush();

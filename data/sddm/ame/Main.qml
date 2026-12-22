@@ -359,7 +359,7 @@ Rectangle {
             shakeAnim.restart()
             pw.forceActiveFocus()
         }
-        function onLoginSucceeded() { root.busy = false }
+        function onLoginSucceeded() { root.busy = false; outro.start() }
     }
 
     // ---- 下の隅: セッション(クリックで切り替え)と電源。ロック画面には無いので控えめに ----
@@ -402,6 +402,27 @@ Rectangle {
         Pill { visible: sddm.canSuspend; label: "スリープ"; onClicked: sddm.suspend() }
         Pill { visible: sddm.canReboot; label: "再起動"; onClicked: sddm.reboot() }
         Pill { visible: sddm.canPowerOff; label: "電源オフ"; onClicked: sddm.powerOff() }
+    }
+
+    // ---- ログインできた: 時計と入力を消し、画面が真ん中のシアンの線へ畳まれて黒になる(ame-shell の起動アニメ「映る波紋」へつなぐ)----
+    property real fold: 0
+    Rectangle { x: 0; y: 0; width: parent.width; height: parent.height / 2 * root.fold; color: "black"; visible: root.fold > 0 }
+    Rectangle { x: 0; y: parent.height - height; width: parent.width; height: parent.height / 2 * root.fold; color: "black"; visible: root.fold > 0 }
+    Rectangle {
+        id: seam
+        anchors.centerIn: parent
+        width: parent.width; height: Math.max(1, 2 * root.k)
+        color: "#7ab8ff"
+        opacity: 0
+    }
+    SequentialAnimation {
+        id: outro
+        NumberAnimation { targets: [clock, date, avatarBox, field]; property: "opacity"; to: 0; duration: 150 }
+        ParallelAnimation {
+            NumberAnimation { target: root; property: "fold"; to: 1; duration: 550; easing.type: Easing.BezierSpline; easing.bezierCurve: [0.6, 0, 0.4, 1, 1, 1] }
+            NumberAnimation { target: seam; property: "opacity"; to: 1; duration: 400 }
+        }
+        NumberAnimation { target: seam; property: "opacity"; to: 0; duration: 200 }
     }
 
     Component.onCompleted: { loadState(); pw.forceActiveFocus() }

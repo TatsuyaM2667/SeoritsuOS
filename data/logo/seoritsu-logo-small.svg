@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- 28px 以下用: 線を太く、内側の輪を詰め、地平線の切れ目を狭く -->
+  <g fill="none" stroke="#7ab8ff" stroke-width="4.6" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M7.75 29.4 V18 L32 4 L56.25 18 V29.4"/>
+    <path d="M17.71 29.4 V23.75 L32 15.5 L46.29 23.75 V29.4"/>
+    <path d="M7.75 34.6 V46 L32 60 L56.25 46 V34.6" opacity="0.45"/>
+    <path d="M17.71 34.6 V40.25 L32 48.5 L46.29 40.25 V34.6" opacity="0.45"/>
+  </g>
+  <circle cx="32" cy="32" r="6" fill="#eaf4ff"/>
+</svg>

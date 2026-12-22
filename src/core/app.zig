@@ -271,6 +271,7 @@ pub const App = struct {
             .start_ms = loop_mod.nowMs(),
         };
         app.loadConfig(true);
+        @import("../desktop/intro.zig").arm(app);
 
         app.registry = c.wl_display_get_registry(display).?;
         _ = c.wl_registry_add_listener(app.registry, &registry_listener, app);
@@ -396,6 +397,7 @@ pub const App = struct {
                 self.charpick.reap();
                 @import("../desktop/shot.zig").reap(self);
                 @import("../gfx/ripple.zig").reap(self);
+                @import("../desktop/intro.zig").reap(self);
                 @import("../wm/wobble.zig").reap(self);
                 @import("../wm/openfx.zig").reap(self);
             }
@@ -429,6 +431,7 @@ pub const App = struct {
         }
         if (o.wall == null) o.wall = Wallpaper.create(self, o) catch null;
         self.setupShell(o);
+        @import("../desktop/intro.zig").addOutput(self, o);
         if (self.focused_output == null) self.focused_output = o;
     }
 
@@ -544,6 +547,10 @@ pub const App = struct {
             } else if (self.cfg.layout == .caelestia and (old.frame_thickness != cfg.frame_thickness or old.frame_bar_width != cfg.frame_bar_width or old.ui_scale != cfg.ui_scale)) {
                 for (self.outputs.items) |o| if (o.frame) |f| f.geometryChanged();
             }
+            if (old.logo != cfg.logo) for (self.outputs.items) |o| if (o.frame) |f| {
+                f.bar.logoChanged();
+                f.schedule();
+            };
             if (old.bar_position != cfg.bar_position) {
                 // 上下の入れ替えはアンカーが変わるので作り直す(入場アニメもやり直し)
                 for (self.outputs.items) |o| if (o.bar) |b| {
@@ -998,6 +1005,7 @@ fn onGlobalRemove(data: ?*anyopaque, _: ?*c.struct_wl_registry, name: u32) callc
         @import("../hand/posegui.zig").outputRemoved(o);
         @import("../desktop/shot.zig").outputRemoved(app, o);
         @import("../gfx/ripple.zig").outputRemoved(app, o);
+        @import("../desktop/intro.zig").outputRemoved(o);
         @import("../wm/wobble.zig").outputRemoved(o);
         @import("../wm/openfx.zig").outputRemoved(o);
         @import("../desktop/character.zig").outputRemoved(o);

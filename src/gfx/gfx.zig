@@ -537,7 +537,7 @@ const frame_fs =
     \\uniform vec4 u_hole; uniform float u_hole_r;
     \\uniform vec4 u_box[14]; uniform vec2 u_boxp[14]; uniform int u_n;
     \\uniform vec4 u_tint; uniform vec4 u_rim; uniform vec4 u_sheen; uniform float u_shadow; uniform float u_sparkle;
-    \\uniform vec4 u_win[16]; uniform int u_nw;
+    \\uniform vec4 u_win[16]; uniform int u_nw; uniform float u_alpha;
     \\out vec4 o;
     \\float sdBox(vec2 p, vec2 b, float r){ r = min(r, min(b.x, b.y)); vec2 q = abs(p) - b + r; return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r; }
     \\float smin(float a, float b, float k){ if (k <= 0.01) return min(a, b); float h = max(k - abs(a - b), 0.0) / k; return min(a, b) - h * h * k * 0.25; }
@@ -602,10 +602,10 @@ const frame_fs =
     \\  float m = scene(p);
     \\  float px = 1.0 / u_scale;
     \\  vec4 wo = u_nw > 0 ? drops(p, px) : vec4(0.0);
-    \\  if (m > 36.0) { if (wo.a <= 0.0) discard; o = wo; return; }   // 枠から遠い(窓の領域)
+    \\  if (m > 36.0 || u_alpha <= 0.0) { if (wo.a <= 0.0) discard; o = wo; return; }   // 枠から遠い(窓の領域)
     \\  float a = clamp(0.5 - m / px, 0.0, 1.0);
     \\  float sh = u_shadow * exp(-max(m, 0.0) / 8.0) * (1.0 - a);   // 窓側に落ちる柔らかい影
-    \\  if (a <= 0.0) { vec4 s2 = vec4(0.0, 0.005, 0.02, 1.0) * sh; o = s2 + wo * (1.0 - s2.a); return; }
+    \\  if (a <= 0.0) { vec4 s2 = vec4(0.0, 0.005, 0.02, 1.0) * sh * u_alpha; o = s2 + wo * (1.0 - s2.a); return; }
     \\  vec2 e = vec2(0.75, 0.0);
     \\  vec2 n = normalize(vec2(scene(p + e.xy) - scene(p - e.xy), scene(p + e.yx) - scene(p - e.yx)) + 1e-5);
     \\  float frost = clamp(u_frost, 0.0, 1.0);
@@ -642,7 +642,7 @@ const frame_fs =
     \\      col += vec3(0.8, 0.9, 1.0) * pow(max(0.0, 1.0 - length(p - star) / 1.5), 2.0) * tw * u_sparkle;
     \\    }
     \\  }
-    \\  vec4 fo = vec4(col, 1.0) * a + vec4(0.0, 0.005, 0.02, 1.0) * sh;
+    \\  vec4 fo = (vec4(col, 1.0) * a + vec4(0.0, 0.005, 0.02, 1.0) * sh) * u_alpha;
     \\  o = fo + wo * (1.0 - fo.a);
     \\}
 ;
@@ -755,6 +755,40 @@ const ripple_fs =
     \\}
 ;
 
+/// 起動アニメ「映る波紋」(intro.zig)の幕: 黒い幕に、真ん中から広がる六角形(上が尖る)の穴をあけ、穴の縁に光の線、
+/// 内と外の輪の波紋(六角形の線)を描く。座標は画素(上が 0)。u_*.x = 外接円の半径、.y = 濃さ、u_px = 線の太さの倍率(出力の拡大率)
+const intro_fs =
+    \\#version 300 es
+    \\precision highp float;
+    \\in vec2 v_uv; uniform vec2 u_res; uniform vec2 u_c; uniform float u_hole; uniform float u_black;
+    \\uniform vec2 u_front; uniform vec2 u_r1; uniform vec2 u_r2; uniform float u_px; out vec4 o;
+    \\// 上下が尖った正六角形の距離(R = 外接円の半径)
+    \\float hexd(vec2 p, float R){
+    \\  const vec3 k = vec3(-0.866025404, 0.5, 0.577350269);
+    \\  float r = R * 0.866025404;
+    \\  p = abs(p.yx);
+    \\  p -= 2.0 * min(dot(k.xy, p), 0.0) * k.xy;
+    \\  p -= vec2(clamp(p.x, -k.z * r, k.z * r), r);
+    \\  return length(p) * sign(p.y);
+    \\}
+    \\vec4 over(vec4 top, vec4 under){ return top + under * (1.0 - top.a); }
+    \\vec4 stroke(vec2 p, vec2 ring, float w, vec3 col){
+    \\  if (ring.y <= 0.0 || ring.x <= 0.0) return vec4(0.0);
+    \\  float d = abs(hexd(p, ring.x));
+    \\  float a = clamp(w * 0.5 + 0.5 - d, 0.0, 1.0) * ring.y;
+    \\  return vec4(col, 1.0) * a;
+    \\}
+    \\void main(){
+    \\  vec2 p = vec2(v_uv.x, 1.0 - v_uv.y) * u_res - u_c;
+    \\  float d = u_hole > 0.0 ? hexd(p, u_hole) : 1e6;
+    \\  vec4 col = vec4(0.0, 0.0, 0.0, 1.0) * clamp(d + 0.5, 0.0, 1.0) * u_black;
+    \\  col = over(stroke(p, u_r1, 1.3 * u_px, vec3(0.478, 0.722, 1.0)), col);
+    \\  col = over(stroke(p, u_r2, 1.3 * u_px, vec3(0.478, 0.722, 1.0)), col);
+    \\  col = over(stroke(p, u_front, 2.0 * u_px, vec3(0.918, 0.957, 1.0)), col);
+    \\  o = col;
+    \\}
+;
+
 const blit_fs =
     \\#version 300 es
     \\precision mediump float;
@@ -809,6 +843,7 @@ pub const Gpu = struct {
     ui: c.GLuint = 0,
     wall: c.GLuint = 0,
     ripple: c.GLuint = 0,
+    intro: c.GLuint = 0,
     liquid: c.GLuint = 0,
     down: c.GLuint = 0,
     up: c.GLuint = 0,
@@ -868,6 +903,7 @@ pub const Gpu = struct {
         g.blit = try program(fs_vs, blit_fs);
         g.frame = try program(fs_vs, frame_fs);
         g.ripple = try program(fs_vs, ripple_fs);
+        g.intro = try program(fs_vs, intro_fs);
         g.liquid = try program(liquid_vs, liquid_fs);
         g.u.size = c.glGetUniformLocation(g.ui, "u_size");
         g.u.origin = c.glGetUniformLocation(g.ui, "u_origin");
@@ -1392,6 +1428,7 @@ pub const Canvas = struct {
         c.glUniform1f(c.glGetUniformLocation(P, "u_frost"), sh.frost);
         c.glUniform4fv(c.glGetUniformLocation(P, "u_win"), @intCast(sh.nw), @ptrCast(&sh.wins));
         c.glUniform1i(c.glGetUniformLocation(P, "u_nw"), @intCast(sh.nw));
+        c.glUniform1f(c.glGetUniformLocation(P, "u_alpha"), sh.alpha);
         c.glUniform1i(c.glGetUniformLocation(P, "u_clear"), 5);
         c.glActiveTexture(c.GL_TEXTURE5);
         c.glBindTexture(c.GL_TEXTURE_2D, self.clear_tex);
@@ -1622,6 +1659,8 @@ pub const FrameShape = struct {
     sparkle: f32 = 0.6,
     /// 0 = 液体ガラス・1 = すりガラス(theme の glass)
     frost: f32 = 0,
+    /// 枠の濃さ(起動アニメで 0 → 1)
+    alpha: f32 = 1,
     /// 窓の矩形(下から上の重なり順。論理座標)。角を水滴のように丸め、縁に光、外に影。w = -1 は全画面(隠すだけ)
     wins: [16][4]f32 = undefined,
     nw: usize = 0,

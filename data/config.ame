@@ -9,6 +9,9 @@ shell {
   charge-animation on       // 充電器をつないだ・外したとき、画面全体に充電のリングを出す(iPhone の MagSafe のように)
   island on                 // ダイナミックアイランド(上の中央: AI の目・再生中の曲・通知・作業中・録画中)。ユーティリティの「アイランド」ボタンで切り替えると、そちらを覚えて優先
   memory-guard on           // メモリが尽きそうなら知らせ、固まる直前にはカーネルが選ぶのと同じアプリを止める
+  intro on                  // ログイン直後の起動アニメ「映る波紋」: on | short(波紋から、約 1.7 秒)| off。キーかクリックで飛ばせる
+  logo seoritsu             // 縦バーの左上のロゴ: seoritsu | os(/etc/os-release の OS のロゴ)
+  reduce-motion off         // on: アニメーションを減らす(起動アニメは最後の絵だけ)
   // weather-location "Sapporo"  // 天気の場所(省略すると IP アドレスから推定)
 }
 
@@ -36,7 +39,7 @@ bar {
 }
 
 wallpaper {
-  mode aurora             // aurora | rain | image
+  mode world              // world(星の海。時刻で朝・昼・夕・夜が移る)| aurora | rain | image
   // image "~/Pictures/wallpaper.jpg"
   animate on              // off で完全に静止(待機時 CPU ほぼ 0)
   fps 30                  // AC 電源時

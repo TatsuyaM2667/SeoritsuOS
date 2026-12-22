@@ -95,6 +95,10 @@ pub const Frame = struct {
     S: f32 = 1,
     W: f32 = 0,
     H: f32 = 0,
+    /// 1 回描けたか(起動アニメが準備を待つのに使う)
+    drawn_once: bool = false,
+    /// 縦バーの左上のロゴの中心と大きさ(論理 px)。起動アニメのロゴがここへ縮んで収まる
+    logo_at: [3]f32 = .{ 0, 0, 0 },
 
     dash: Drawer = .{},
     launch: Drawer = .{},
@@ -755,6 +759,17 @@ pub const Frame = struct {
         var sh = gfx.FrameShape{};
         sh.hole = .{ BW_, T_, W - BW_ - T_, H - 2 * T_ };
         sh.hole_r = R_;
+        // 起動アニメ: 枠は少し大きい所から縮みながら現れ、縦バーは左から入る(穴の左端をずらす)
+        const intro = @import("../desktop/intro.zig");
+        if (intro.active()) {
+            animating = true;
+            const fin = intro.frameIn();
+            const hx = @max(T_, BW_ + intro.barDx());
+            sh.hole = .{ hx, T_, W - hx - T_, H - 2 * T_ };
+            const hc = [2]f32{ sh.hole[0] + sh.hole[2] / 2, sh.hole[1] + sh.hole[3] / 2 };
+            sh.hole = .{ hc[0] - sh.hole[2] / 2 * fin[1], hc[1] - sh.hole[3] / 2 * fin[1], sh.hole[2] * fin[1], sh.hole[3] * fin[1] };
+            sh.alpha = fin[0];
+        }
         const g = theme.glass(app);
         sh.tint = theme.tint(app);
         sh.tint.a = app.cfg.frame_opacity;
@@ -910,8 +925,10 @@ pub const Frame = struct {
             };
         };
         cv.frameBg(&sh);
+        self.drawn_once = true;
         cv.save();
         cv.scaleAbout(0, 0, S_);
+        cv.opacity(sh.alpha); // 起動アニメの間は、バーとドロワーも枠と一緒に現れる
         if (err_lv > 0) {
             // 画面の内側の縁に沿った赤い光
             const dz = theme.danger(app);

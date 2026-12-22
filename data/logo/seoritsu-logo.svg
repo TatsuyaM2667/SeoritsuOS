@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- SeoritsuOS: 水面(地平線)で上下に分かれた六角形の輪。下の半分は映り込み -->
+  <g fill="none" stroke="#7ab8ff" stroke-width="3.4" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M7.75 29.8 V18 L32 4 L56.25 18 V29.8"/>
+    <path d="M16.41 29.8 V23 L32 14 L47.59 23 V29.8"/>
+    <path d="M7.75 34.2 V46 L32 60 L56.25 46 V34.2" opacity="0.4"/>
+    <path d="M16.41 34.2 V41 L32 50 L47.59 41 V34.2" opacity="0.4"/>
+  </g>
+  <circle cx="32" cy="32" r="5" fill="#eaf4ff"/>
+</svg>

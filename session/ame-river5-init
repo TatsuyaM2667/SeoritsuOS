@@ -115,9 +115,17 @@ stop_river() {
 }
 
 crashes=""
+# 起動アニメ「映る波紋」は最初の 1 回だけ(落ちて再起動したときは出さない。ログイン画面では出さない)
+intro=1
+[ "${AME_GREETER:-0}" = "1" ] && intro=0
 while :; do
     start=$(date +%s)
-    ame-shell >> "$LOG" 2>&1
+    if [ "$intro" = 1 ]; then
+        intro=0
+        AME_INTRO=1 ame-shell >> "$LOG" 2>&1
+    else
+        ame-shell >> "$LOG" 2>&1
+    fi
     rc=$?
     now=$(date +%s)
     if [ "$rc" -eq 0 ]; then

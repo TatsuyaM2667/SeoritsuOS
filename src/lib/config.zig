@@ -16,6 +16,8 @@ const std = @import("std");
 /// world = 星の海(空と海が地平線で出会う世界。時刻で朝・昼・夕・夜が移る)
 pub const WallMode = enum(c_int) { aurora = 0, rain = 1, image = 2, video = 3, world = 4 };
 pub const BarPos = enum { top, bottom };
+pub const Intro = enum { on, off, short };
+pub const Logo = enum { seoritsu, os };
 
 /// 画面の四隅(ホーム画面のウィジェットの置き場所)
 pub const Corner = enum {
@@ -113,6 +115,12 @@ pub const Config = struct {
     island: bool = true,
     /// メモリが尽きそうなら知らせ、固まる直前にはカーネルが選ぶのと同じプロセスを止める(syswatch.zig)
     memory_guard: bool = true,
+    /// ログインした直後の起動アニメ「映る波紋」(intro.zig)。short = 波紋から(約 1.7 秒)
+    intro: Intro = .on,
+    /// 縦バーの左上のロゴ: SeoritsuOS のロゴか、OS のロゴ(/etc/os-release)
+    logo: Logo = .seoritsu,
+    /// アニメーションを減らす(起動アニメは最後の絵だけ)
+    reduce_motion: bool = false,
     /// AirPods の頭の動きで操作する(airpods.zig)
     airpods_enabled: bool = false,
     airpods_yaw: f32 = 25,
@@ -424,6 +432,12 @@ fn apply(cfg: *Config, sec: []const u8, key: []const u8, val: []const u8, diag: 
             cfg.island = boolean(val) orelse true;
         } else if (eq(u8, key, "memory-guard")) {
             cfg.memory_guard = boolean(val) orelse true;
+        } else if (eq(u8, key, "intro")) {
+            if (std.meta.stringToEnum(Intro, val)) |v| cfg.intro = v else ok = false;
+        } else if (eq(u8, key, "logo")) {
+            if (std.meta.stringToEnum(Logo, val)) |v| cfg.logo = v else ok = false;
+        } else if (eq(u8, key, "reduce-motion")) {
+            cfg.reduce_motion = boolean(val) orelse false;
         } else ok = false;
     } else if (eq(u8, sec, "hand")) {
         if (eq(u8, key, "enabled")) {
@@ -613,12 +627,16 @@ test "parse basic" {
         \\  radius 10 // trailing
         \\}
         \\wallpaper { mode rain; fps 60 }
+        \\shell { intro short; logo os; reduce-motion on }
         \\font { ui "Noto Sans CJK JP" }
     ;
     const cfg = parse(src, .{}, &d);
     try std.testing.expectEqual(@as(u32, 0xff0000), cfg.accent);
     try std.testing.expectEqual(@as(f32, 10), cfg.radius);
     try std.testing.expectEqual(WallMode.rain, cfg.wall_mode);
+    try std.testing.expectEqual(Intro.short, cfg.intro);
+    try std.testing.expectEqual(Logo.os, cfg.logo);
+    try std.testing.expect(cfg.reduce_motion);
     try std.testing.expectEqual(@as(f32, 60), cfg.wall_fps);
     try std.testing.expectEqualStrings("Noto Sans CJK JP", cfg.font_ui.get());
     try std.testing.expectEqual(@as(usize, 0), d.len);

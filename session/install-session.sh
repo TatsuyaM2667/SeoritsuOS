@@ -101,7 +101,7 @@ if [ "$UNINSTALL" = 1 ]; then
     done < "$MANIFEST"
     run rm -f "$MANIFEST"
     # 自分で作った空ディレクトリだけ片付ける(他のファイルがあれば残る)
-    for d in "$DESTDIR$PREFIX/share/icons/ame/cursors" "$DESTDIR$PREFIX/share/icons/ame" "$DESTDIR$PREFIX/share/ame-shell/widgets" "$DESTDIR$PREFIX/share/ame-shell/xdg/foot" "$DESTDIR$PREFIX/share/ame-shell/xdg/fastfetch" "$DESTDIR$PREFIX/share/ame-shell/xdg/xdg-desktop-portal" "$DESTDIR$PREFIX/share/ame-shell/examples" "$DESTDIR$PREFIX/share/ame-shell/ghostty" "$DESTDIR$PREFIX/share/ame-shell/zsh" "$DESTDIR$PREFIX/share/ame-shell/bash" "$DESTDIR$PREFIX/share/ame-shell/xdg" "$DESTDIR$PREFIX/share/ame-shell" "$DESTDIR/usr/share/sddm/themes/ame" "$DESTDIR/usr/local/share/sddm/themes/ame" "$DESTDIR$PREFIX/opt/river-0.5/bin" "$DESTDIR$PREFIX/opt/river-0.5" "$DESTDIR$PREFIX/libexec/ame-shell" "$DESTDIR$PREFIX/share/themes/AmeGlass/gtk-3.0" "$DESTDIR$PREFIX/share/themes/AmeGlass"; do
+    for d in "$DESTDIR$PREFIX/share/icons/ame/cursors" "$DESTDIR$PREFIX/share/icons/ame" "$DESTDIR$PREFIX/share/ame-shell/widgets" "$DESTDIR$PREFIX/share/ame-shell/xdg/foot" "$DESTDIR$PREFIX/share/ame-shell/xdg/fastfetch" "$DESTDIR$PREFIX/share/ame-shell/xdg/xdg-desktop-portal" "$DESTDIR$PREFIX/share/ame-shell/examples" "$DESTDIR$PREFIX/share/ame-shell/ghostty" "$DESTDIR$PREFIX/share/ame-shell/zsh" "$DESTDIR$PREFIX/share/ame-shell/bash" "$DESTDIR$PREFIX/share/ame-shell/xdg" "$DESTDIR$PREFIX/share/ame-shell/logo" "$DESTDIR$PREFIX/share/ame-shell" "$DESTDIR/usr/share/sddm/themes/ame" "$DESTDIR/usr/local/share/sddm/themes/ame" "$DESTDIR$PREFIX/opt/river-0.5/bin" "$DESTDIR$PREFIX/opt/river-0.5" "$DESTDIR$PREFIX/libexec/ame-shell" "$DESTDIR$PREFIX/share/themes/AmeGlass/gtk-3.0" "$DESTDIR$PREFIX/share/themes/AmeGlass"; do
         [ -d "$d" ] && run rmdir "$d" 2>/dev/null
     done
     say "完了しました。"
@@ -262,6 +262,10 @@ install_file "$HERE/ame-river-init" "$PREFIX/share/ame-shell/ame-river-init" 755
 install_file "$HERE/ame-river5-init" "$PREFIX/share/ame-shell/ame-river5-init" 755
 install_file "$HERE/ame-display-scale" "$PREFIX/share/ame-shell/ame-display-scale" 755
 install_file "$OUT/share/ame-shell/config.ame" "$PREFIX/share/ame-shell/config.ame" 644
+# SeoritsuOS のロゴ(縦バーの左上・起動アニメ)
+for f in seoritsu-logo.svg seoritsu-logo-small.svg seoritsu-logo-light.svg; do
+    install_file "$OUT/share/ame-shell/logo/$f" "$PREFIX/share/ame-shell/logo/$f" 644
+done
 install_file "$OUT/share/ame-shell/bt-connect.sh" "$PREFIX/share/ame-shell/bt-connect.sh" 755
 install_file "$OUT/share/ame-shell/xdg/foot/foot.ini" "$PREFIX/share/ame-shell/xdg/foot/foot.ini" 644
 install_file "$OUT/share/ame-shell/xdg/fastfetch/config.jsonc" "$PREFIX/share/ame-shell/xdg/fastfetch/config.jsonc" 644
