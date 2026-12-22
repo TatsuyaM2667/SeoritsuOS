@@ -8,7 +8,7 @@
 // 右に映像(ニュース局のライブ中継・新しい動画)と報道(BBC・CNN を中心に、国際・経済・IT)。
 // 一覧はホイールでスクロールでき、ライブ・速報が先頭、日本語の要約と、製品・サービスのロゴの透かしが付く。
 // 下に MAGI の 3 つの判定と、株価が横に流れる帯(WASM のウィジェット widgets/ticker.zig)。
-// 開くたびに MAGI の起動の演出のあと、各パネルが真ん中から広がる。
+// 見た目は「水鏡の裏側」(配色「朱鏡」): 入ると星の海が地平線を軸に裏返り(opsflip.zig)、パネルは ◈ に近い順に下から浮かぶ。
 // 緊急のものが届くと赤い速報の帯を出し、地球儀をその場所へ回し、ほかのワークスペースにいても通知を出す。
 // 情報は ame-intel(src/cmd/ame-intel.zig)が集めて JSON の行で送ってくる。ame-shell の起動と一緒に動かす。
 // 描くのは壁紙のサーフェス(wallpaper.zig)で、このワークスペースにいる間だけ(窓はその上に並ぶ)。
@@ -16,6 +16,7 @@
 const std = @import("std");
 const c = @import("../c.zig");
 const gfx = @import("../gfx/gfx.zig");
+const theme = @import("../gfx/theme.zig");
 const anim = @import("../gfx/anim.zig");
 const icons = @import("../gfx/icons.zig");
 const loop = @import("../platform/loop.zig");
@@ -141,7 +142,6 @@ var user_t: f32 = -1000;
 /// ボタン・カードで選んだ所へ向かう(緯度・経度・寄り)
 var focus_to: ?[3]f32 = null;
 var last_t: f32 = 0;
-var boot_t0: f32 = -100;
 var back_tags: u32 = 1;
 /// 前のコマの地球儀(ポインタの判定用)
 var g_last: struct { cx: f32 = 0, cy: f32 = 0, r: f32 = 0, area: [4]f32 = .{ 0, 0, 0, 0 } } = .{};
@@ -163,21 +163,33 @@ var ticker: ?*wasm.Widget = null;
 var ticker_tried = false;
 var ticker_rect: [4]f32 = .{ 0, 0, 0, 0 };
 
-const ORANGE = Color.hex(0xff7a1a);
-const AMBER = Color.hex(0xffb340);
-const RED = Color.hex(0xff2a36);
-const GREEN = Color.hex(0x3dffa0);
+// 配色: 作戦空間「朱鏡」。描くたびにテーマ(gfx/theme.zig の ops_scheme)から読む(setPalette)
+var ORANGE = Color.hex(0xf2553a); // 強調 = 朱
+var AMBER = Color.hex(0xe0b85a); // 二番目の強調 = 金
+var RED = Color.hex(0xf2553a); // ライブ・攻撃の印 = 朱
+var GREEN = Color.hex(0xf3eee6); // 平常・承認 = 白
+var INK = Color.hex(0xf3eee6); // 文字
+var DIM = Color.hex(0xa59f95); // 小さい文字
+/// 緊急: 朱の世界では赤が目立たないので白
+const EMER = Color.hex(0xffffff);
 const CYAN = Color.hex(0x48d8ff);
 const MAGENTA = Color.hex(0xff4fd8);
-const INK = Color.hex(0xffe9d6);
-const DIM = Color.hex(0xb08a70);
+
+fn setPalette(app: *App) void {
+    ORANGE = theme.accent(app);
+    RED = ORANGE;
+    AMBER = theme.ops_gold;
+    INK = theme.text(app);
+    GREEN = INK;
+    DIM = theme.subtext(app);
+}
 
 fn sevColor(s: u8) Color {
     return switch (s) {
-        0 => CYAN,
-        1 => Color.hex(0xffd23a),
+        0 => DIM,
+        1 => AMBER,
         2 => ORANGE,
-        else => RED,
+        else => EMER,
     };
 }
 const sev_label = [_][]const u8{ "平常", "注意", "警戒", "緊急" };
@@ -470,7 +482,7 @@ const hubs = [_][2]f32{
     .{ 52.4, 4.9 },   .{ 55.75, 37.6 },   .{ 25.2, 55.3 },   .{ 19.1, 72.9 },   .{ 1.35, 103.8 }, .{ 22.3, 114.2 },
     .{ 37.6, 127.0 }, .{ 35.68, 139.76 }, .{ -33.9, 151.2 }, .{ -26.2, 28.0 },
 };
-const hub_col = [_]Color{ CYAN, MAGENTA, Color.hex(0xffd23a), GREEN };
+const hub_col = [_]Color{ CYAN, MAGENTA, Color.hex(0xffd23a), Color.hex(0x3dffa0) };
 
 fn setAttacks(v: Line) void {
     at_n = @min(v.srcs.len / 3, at_src.len);
@@ -558,7 +570,10 @@ pub fn command(app: *App, arg: []const u8) []const u8 {
     if (go and !in) {
         if (o.focused_tags != 0) back_tags = o.focused_tags;
         app.focusTags(TAG);
-    } else if (!go and in) app.focusTags(back_tags);
+    } else if (!go and in) {
+        // 水鏡の裏側から戻る: パネルを 0.15 秒で消してからタグを戻す(opsflip.zig)
+        if (!@import("opsflip.zig").leaveLater(app, back_tags)) app.focusTags(back_tags);
+    }
     return "ok";
 }
 
@@ -1449,124 +1464,10 @@ fn drawCallouts(cv: *gfx.Canvas, g: *const Globe, area: [4]f32, u: f32, t: f32) 
     }
 }
 
-/// 六角形のタイルが裏返り始める時刻と、全部が裏返り終える時刻(起動の演出の始まりから秒)
-const HEX_FLIP: f32 = 1.75;
-const HEX_SPAN: f32 = 0.9;
-const HEX_TURN: f32 = 0.38;
-const BOOT_END: f32 = HEX_FLIP + HEX_SPAN + HEX_TURN;
-
-/// 起動の演出: MAGI の 3 つの計算機が順に承認し、全会一致になると画面が正六角形のタイルに変わり、
-/// 画面の端から順に裏返って作戦空間が現れる。返り値は 0..1(作戦空間を描く濃さ)
-fn boot(cv: *gfx.Canvas, W: f32, H: f32, u: f32, bt: f32) f32 {
-    if (bt >= BOOT_END) return 1;
-    const e: f32 = if (bt >= HEX_FLIP) 1 else 0;
-    if (bt < HEX_FLIP) cv.rect(0, 0, W, H, 0, Color.hex(0x030100));
-    // MAGI の画面は、タイルが出てくるのと入れ替わりに消える
-    const fade = 1 - std.math.clamp((bt - 1.5) / 0.25, 0, 1);
-    if (fade > 0) {
-        display(cv, true);
-        defer display(cv, false);
-        cv.save();
-        cv.opacity(fade);
-        // 左右に流れる符号
-        var col_x: f32 = 30 * u;
-        var ci: u32 = 0;
-        while (col_x < W) : (col_x += 110 * u) {
-            if (col_x > W * 0.22 and col_x < W * 0.78) {
-                ci += 1;
-                continue;
-            }
-            var ly: f32 = 0;
-            var li: u32 = 0;
-            while (ly < H) : (ly += 18 * u) {
-                const hsh = hash(ci, li + @as(u32, @intFromFloat(bt * 14)));
-                var hb: [16]u8 = undefined;
-                _ = cv.text(col_x, ly + 14 * u, 11 * u, ORANGE.alpha(0.18 + @as(f32, @floatFromInt(hsh % 50)) / 100), std.fmt.bufPrint(&hb, "{X:0>8}", .{hsh}) catch "", .{});
-                li += 1;
-            }
-            ci += 1;
-        }
-        const cx = W / 2;
-        const cy = H / 2 + 10 * u;
-        const bw = 300 * u;
-        const bh = 130 * u;
-        const blocks = [3]struct { name: []const u8, x: f32, y: f32, at: f32 }{
-            .{ .name = "BALTHASAR · 2", .x = cx - bw / 2, .y = cy - bh - 120 * u, .at = 0.35 },
-            .{ .name = "CASPER · 3", .x = cx - bw - 60 * u, .y = cy + 40 * u, .at = 0.65 },
-            .{ .name = "MELCHIOR · 1", .x = cx + 60 * u, .y = cy + 40 * u, .at = 0.95 },
-        };
-        // 3 つをつなぐ線(真ん中の MAGI へ)
-        for (blocks) |b| cv.line(b.x + bw / 2, b.y + bh / 2, cx, cy - 20 * u, 2 * u, ORANGE.alpha(0.35));
-        for (blocks) |b| {
-            const on = bt >= b.at;
-            const flash = if (on) std.math.clamp(1 - (bt - b.at) * 4, 0, 1) else 0;
-            const col = if (on) GREEN else ORANGE;
-            const k = 26 * u;
-            // 角を落とした箱
-            const pts = [_][2]f32{ .{ b.x + k, b.y }, .{ b.x + bw - k, b.y }, .{ b.x + bw, b.y + k }, .{ b.x + bw, b.y + bh - k }, .{ b.x + bw - k, b.y + bh }, .{ b.x + k, b.y + bh }, .{ b.x, b.y + bh - k }, .{ b.x, b.y + k }, .{ b.x + k, b.y } };
-            cv.rect(b.x + 4 * u, b.y + 4 * u, bw - 8 * u, bh - 8 * u, 0, col.alpha(if (on) 0.22 + 0.5 * flash else 0.06));
-            for (0..pts.len - 1) |i| cv.line(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], 2.5 * u, col.alpha(0.9));
-            _ = cv.text(b.x + bw / 2, b.y + 48 * u, 22 * u, col, b.name, .{ .bold = true, .alignment = .center, .glow = 6 * u, .glow_color = col.alpha(0.5) });
-            _ = cv.text(b.x + bw / 2, b.y + 96 * u, 30 * u, col, if (on) "承 認" else "審議中", .{ .bold = true, .alignment = .center, .glow = 8 * u, .glow_color = col.alpha(0.6) });
-        }
-        _ = cv.text(cx, cy - 4 * u, 34 * u, ORANGE, "MAGI", .{ .bold = true, .alignment = .center, .glow = 10 * u, .glow_color = ORANGE.alpha(0.6) });
-        _ = cv.text(cx, 90 * u, 16 * u, AMBER, "作戦空間 起動シーケンス  —  OPERATION SPACE BOOT", .{ .bold = true, .alignment = .center });
-        if (bt > 1.15) {
-            const bl = 0.6 + 0.4 * @sin(bt * 20);
-            _ = cv.text(cx, H - 150 * u, 30 * u, GREEN.alpha(bl), "決議: 全会一致  —  起動承認", .{ .bold = true, .alignment = .center, .glow = 10 * u, .glow_color = GREEN.alpha(0.6) });
-        }
-        // 進み具合と受信の数
-        const pw = 600 * u;
-        const pr = std.math.clamp(bt / 1.6, 0, 1);
-        cv.rect(cx - pw / 2, H - 100 * u, pw, 6 * u, 0, ORANGE.alpha(0.2));
-        cv.rect(cx - pw / 2, H - 100 * u, pw * pr, 6 * u, 0, ORANGE);
-        var sb: [96]u8 = undefined;
-        _ = cv.text(cx, H - 76 * u, 12 * u, DIM, std.fmt.bufPrint(&sb, "情報源に接続 · 受信 {d} 件 · 相場 {d} · ライブ {d}", .{ count(), n_quotes, n_lives }) catch "", .{ .alignment = .center });
-        cv.restore();
-    }
-    hexTiles(cv, W, H, u, bt);
-    return e;
-}
-
-/// 画面いっぱいの正六角形のタイル。全会一致の少し前に現れて画面を覆い、HEX_FLIP から画面の端に近いものから順に
-/// 縦の軸で裏返る(前半は暗い表が縮みながら縁が明るくなり、後半は光る裏が広がりながら消えて、下の作戦空間が見える)
-fn hexTiles(cv: *gfx.Canvas, W: f32, H: f32, u: f32, bt: f32) void {
-    const appear = std.math.clamp((bt - 1.45) / 0.2, 0, 1);
-    if (appear <= 0) return;
-    const R = 40 * u;
-    const dx = R * 1.5;
-    const dy = R * 1.7320508;
-    const far = @min(W, H) / 2;
-    const front = Color.hex(0x050201);
-    var i: i32 = -1;
-    while (@as(f32, @floatFromInt(i)) * dx < W + R) : (i += 1) {
-        const x = @as(f32, @floatFromInt(i)) * dx;
-        var j: i32 = -1;
-        while (@as(f32, @floatFromInt(j)) * dy < H + dy) : (j += 1) {
-            const y = @as(f32, @floatFromInt(j)) * dy + (if (@mod(i, 2) == 1) dy / 2 else 0);
-            // 端に近いほど早く。少しだけばらつかせて、波が揃いすぎないように
-            const edge = std.math.clamp(@min(@min(x, W - x), @min(y, H - y)) / far, 0, 1);
-            const jitter = @as(f32, @floatFromInt(hash(@bitCast(i), @bitCast(j)) % 100)) / 100 * 0.08;
-            const k = std.math.clamp((bt - HEX_FLIP - (edge * (HEX_SPAN - 0.08) + jitter)) / HEX_TURN, 0, 1);
-            if (k >= 1) continue;
-            const sq = @abs(@cos(k * std.math.pi));
-            if (k < 0.5) {
-                // 表: 暗いタイル。裏返り始めると縁が明るく
-                const glow = std.math.clamp(k * 2, 0, 1);
-                cv.hexagon(x, y, R * 1.02, sq, front.alpha(appear), Color.mix(ORANGE.alpha(0.35), AMBER, glow).alpha(appear * (0.35 + 0.65 * glow)), 1.2 * u);
-            } else {
-                // 裏: 光る面が広がりながら消える
-                const a = (1 - k) * 2;
-                cv.hexagon(x, y, R * 1.02, sq, ORANGE.alpha(0.45 * a), AMBER.alpha(a), 1.5 * u);
-            }
-        }
-    }
-}
-
-/// パネルを真ん中から広げる(起動の演出)
-fn spreadBegin(cv: *gfx.Canvas, e: f32, bx: f32, W: f32) void {
+/// パネルを下から浮かべる(水鏡の裏側へ裏返ったあと、◈ に近い順に)
+fn riseBegin(cv: *gfx.Canvas, e: f32, u: f32) void {
     cv.save();
-    cv.translate((W / 2 - bx) * (1 - e), 0);
+    cv.translate(0, (1 - e) * 28 * u);
     cv.opacity(e);
 }
 
@@ -1619,8 +1520,6 @@ pub fn draw(app: *App, out: *Output, cv: *gfx.Canvas, W: f32, H: f32) void {
     _ = out;
     defer display(cv, false);
     const t = app.timeSec();
-    // しばらく描いていなかった(ここへ来た): 起動の演出から
-    if (t - last_t > 1.0) boot_t0 = t;
     const dt = std.math.clamp(t - last_t, 0, 0.25);
     last_t = t;
     loads_this_frame = 0;
@@ -1630,15 +1529,18 @@ pub fn draw(app: *App, out: *Output, cv: *gfx.Canvas, W: f32, H: f32) void {
     const pad = 22 * u;
     // 左の縦バー(論理 56px)と上の縁・真ん中の島を避ける
     const lx: f32 = 64 + pad;
-    const bt = t - boot_t0;
-    // 作戦空間は六角形のタイルの下に、裏返り始める時からそのまま描く(タイルが外れて見えてくる)
-    const e: f32 = if (bt >= HEX_FLIP) 1 else 0;
-    const ease = 1 - (1 - e) * (1 - e) * (1 - e);
+    // 水鏡の裏側へ裏返ったあと、パネルは ◈ に近い順に下から浮かぶ(opsflip.zig。出るときは 0.15 秒で消える)
+    // 順番: 0 左(脆弱性・サイバー)・1 見出し・2 地球儀・3 札と判定・4 株価・5 右(映像・報道)
+    const fl = @import("opsflip.zig").look();
+    const pe = struct {
+        fn f(l: @import("ame_lib").flip.Look, j: usize) f32 {
+            return @import("ame_lib").flip.panelAt(l, j, 6);
+        }
+    }.f;
+    setPalette(app);
 
-    // 地を暗く(壁紙はうっすら見える)と走査線
-    cv.rect(0, 0, W, H, 0, Color.hex(0x050201).alpha(0.86));
-    var sy: f32 = @mod(t * 40 * u, 6 * u);
-    while (sy < H) : (sy += 6 * u) cv.rect(0, sy, W, 1 * u, 0, ORANGE.alpha(0.025));
+    // 地: 水鏡の裏側の世界(壁紙)がうっすら見える墨
+    cv.rect(0, 0, W, H, 0, theme.ops_ink.alpha(0.38 * pe(fl, 2)));
 
     // 速報: 今のものが 12 秒たったら次へ
     if (n_alerts > 0 and t - alert_t0 > 12) {
@@ -1650,11 +1552,10 @@ pub fn draw(app: *App, out: *Output, cv: *gfx.Canvas, W: f32, H: f32) void {
 
     // ---- 見出しの帯 ----
     const hy = pad + 8;
-    cv.save();
-    cv.opacity(ease);
+    riseBegin(cv, pe(fl, 1), u);
     display(cv, true);
     _ = cv.text(lx, hy + 36 * u, 38 * u, ORANGE, "作戦空間", .{ .bold = true, .glow = 8 * u, .glow_color = ORANGE.alpha(0.5) });
-    _ = cv.text(lx + 160 * u, hy + 20 * u, 12 * u, AMBER.alpha(0.8), "OPERATION SPACE · MAGI", .{ .bold = true });
+    _ = cv.text(lx + 160 * u, hy + 20 * u, 12 * u, AMBER.alpha(0.8), "OPERATION SPACE · 水鏡の裏側", .{ .bold = true });
     _ = cv.text(lx + 160 * u, hy + 36 * u, 11 * u, DIM, "INTEL MONITOR // CYBER · WORLD · MARKET", .{});
     cv.line(lx, hy + 50 * u, W - pad, hy + 50 * u, 1.2 * u, ORANGE.alpha(0.5));
     {
@@ -1674,6 +1575,9 @@ pub fn draw(app: *App, out: *Output, cv: *gfx.Canvas, W: f32, H: f32) void {
         const ds = es.getDaySeconds();
         const ues = std.time.epoch.EpochSeconds{ .secs = @intCast(now) };
         var cb: [48]u8 = undefined;
+        // 数字と時計は等幅
+        cv.fonts.mono = true;
+        defer cv.fonts.mono = false;
         _ = cv.text(W - pad, hy + 32 * u, 28 * u, AMBER, std.fmt.bufPrint(&cb, "{d:0>2}:{d:0>2}:{d:0>2}", .{ ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute() }) catch "", .{ .bold = true, .alignment = .right });
         var ub: [48]u8 = undefined;
         _ = cv.text(W - pad - 150 * u, hy + 32 * u, 11 * u, DIM, std.fmt.bufPrint(&ub, "JST / UTC {d:0>2}:{d:0>2}", .{ ues.getDaySeconds().getHoursIntoDay(), ues.getDaySeconds().getMinutesIntoHour() }) catch "", .{ .alignment = .right });
@@ -1687,12 +1591,10 @@ pub fn draw(app: *App, out: *Output, cv: *gfx.Canvas, W: f32, H: f32) void {
 
     // 都市(PLATEAU の 3D 地図): 見出しと株価の帯の間を全部使う別のページ
     if (city.on) {
-        cv.save();
-        cv.opacity(ease);
+        riseBegin(cv, pe(fl, 2), u);
         city.draw(app, cv, .{ lx, top, W - pad - lx, bottom - top }, u, t, cityHit);
         drawTicker(app, cv, lx, H - pad - tick_h, W - pad - lx, tick_h, dt);
         cv.restore();
-        _ = boot(cv, W, H, u, bt);
         return;
     }
 
@@ -1703,7 +1605,7 @@ pub fn draw(app: *App, out: *Output, cv: *gfx.Canvas, W: f32, H: f32) void {
     // ---- 左: 脆弱性・サイバー ----
     if (!full) {
         const x = lx;
-        spreadBegin(cv, ease, x + side_w / 2, W);
+        riseBegin(cv, pe(fl, 0), u);
         defer cv.restore();
         const h1 = (bottom - top) * 0.56;
         panel(cv, x, top, side_w, h1, u, "脆弱性 VULNERABILITY", "NVD · KEV · ORACLE · MSRC · CISCO · CISA", ORANGE);
@@ -1740,7 +1642,7 @@ pub fn draw(app: *App, out: *Output, cv: *gfx.Canvas, W: f32, H: f32) void {
     // ---- 右: 映像・報道 ----
     if (!full) {
         const x = W - pad - side_w;
-        spreadBegin(cv, ease, x + side_w / 2, W);
+        riseBegin(cv, pe(fl, 5), u);
         defer cv.restore();
         const vw = side_w - 20 * u;
         const vh = vw * 9 / 16;
@@ -1820,33 +1722,31 @@ pub fn draw(app: *App, out: *Output, cv: *gfx.Canvas, W: f32, H: f32) void {
         hz.focus = null;
     }
     updateView(t, dt, alert);
-    const g = Globe.init(gcx, gcy, base_r * zoom * (0.4 + 0.6 * ease), view_lon, view_lat);
+    const ge = pe(fl, 2);
+    const g = Globe.init(gcx, gcy, base_r * zoom * (0.4 + 0.6 * ge), view_lon, view_lat);
     g_last = .{ .cx = gcx, .cy = gcy, .r = g.r, .area = .{ cx0, top, cw, globe_bottom - top } };
     if (el.on) {
         // 選挙: 地球儀の代わりに開票速報の画面
-        cv.save();
-        cv.opacity(ease);
+        riseBegin(cv, ge, u);
         el.draw(cv, .{ cx0, top, cw, globe_bottom - top }, u, t, electHit);
         cv.restore();
     } else {
         const oc = cv.clip;
         cv.setClip(cx0, top - 10 * u, cw, globe_bottom - top + 10 * u);
         cv.save();
-        cv.opacity(ease);
+        cv.opacity(ge);
         drawGlobe(cv, &g, u, t);
         cv.restore();
         cv.clip = oc;
     }
-    if (ease >= 1 and trk.mode == .news and !el.on and !hz.on) drawCallouts(cv, &g, .{ cx0, top, cw, globe_bottom - top }, u, t);
+    if (ge >= 1 and trk.mode == .news and !el.on and !hz.on) drawCallouts(cv, &g, .{ cx0, top, cw, globe_bottom - top }, u, t);
     if (hz.on and !el.on) {
-        cv.save();
-        cv.opacity(ease);
+        riseBegin(cv, ge, u);
         hz.drawPanel(cv, .{ cx0, top, cw, globe_bottom - top }, u, t, hazHit);
         cv.restore();
     }
     trk.setView(view_lat, @mod(view_lon + 180, 360) - 180, zoom);
-    cv.save();
-    cv.opacity(ease);
+    riseBegin(cv, pe(fl, 3), u);
     // 操作の札(全体・戦線)と、今の向き
     {
         // 全体・戦線はニュースの地図へ、航空・船舶はその地図へ(もう一度押すとニュースへ)
@@ -1893,14 +1793,13 @@ pub fn draw(app: *App, out: *Output, cv: *gfx.Canvas, W: f32, H: f32) void {
 
     // ---- 株価の帯(画面の幅いっぱい) ----
     {
-        cv.save();
-        cv.opacity(ease);
+        riseBegin(cv, pe(fl, 4), u);
         drawTicker(app, cv, lx, H - pad - tick_h, W - pad - lx, tick_h, dt);
         cv.restore();
     }
 
     // ---- 速報の帯(開票速報を見ている間は出さない。帯が札と議席の帯に重なるため)----
-    if (alert) |ai| if (ease >= 1 and !el.on and !hz.on) {
+    if (alert) |ai| if (ge >= 1 and !el.on and !hz.on) {
         const it = &items[ai];
         const k = std.math.clamp((t - alert_t0) * 3, 0, 1) * std.math.clamp((12 - (t - alert_t0)) * 2, 0, 1);
         const bh = 140 * u;
@@ -1908,7 +1807,9 @@ pub fn draw(app: *App, out: *Output, cv: *gfx.Canvas, W: f32, H: f32) void {
         const bx = cx0;
         cv.save();
         cv.opacity(k);
-        cv.rect(bx, by, cw, bh, 0, Color.hex(0x200000).alpha(0.94));
+        // 朱の帯(墨の地に朱の縞)。文字と画面の縁は白く点滅する(朱の世界では赤が目立たない)
+        cv.rect(bx, by, cw, bh, 0, Color.hex(0x120c0c).alpha(0.94));
+        cv.rect(bx, by, 8 * u, bh, 0, RED);
         // 斜めの縞(帯の上下)
         var sx: f32 = bx - 40 * u + @mod(t * 60 * u, 40 * u);
         while (sx < bx + cw) : (sx += 40 * u) {
@@ -1923,7 +1824,7 @@ pub fn draw(app: *App, out: *Output, cv: *gfx.Canvas, W: f32, H: f32) void {
             tx += (bh - 40 * u) * 16 / 9 + 16 * u;
         }
         display(cv, true);
-        _ = cv.text(tx, by + 48 * u, 34 * u, RED.alpha(blink), "緊急速報", .{ .bold = true, .glow = 10 * u, .glow_color = RED.alpha(0.7) });
+        _ = cv.text(tx, by + 48 * u, 34 * u, EMER.alpha(blink), "緊急速報", .{ .bold = true, .glow = 10 * u, .glow_color = RED.alpha(0.8) });
         display(cv, false);
         var hb: [96]u8 = undefined;
         const cid = if (it.cat != .cve) "" else if (std.mem.startsWith(u8, it.id.get(), "kev:")) it.id.get()[4..] else it.id.get();
@@ -1931,14 +1832,11 @@ pub fn draw(app: *App, out: *Output, cv: *gfx.Canvas, W: f32, H: f32) void {
         cv.textWrap(tx, by + 76 * u, 16 * u, INK, it.title.get(), bx + cw - tx - 20 * u, 1, 20 * u);
         if (it.sum.n > 0) cv.textWrap(tx, by + 102 * u, 14 * u, AMBER, it.sum.get(), bx + cw - tx - 20 * u, 2, 18 * u);
         cv.restore();
-        // 画面の縁を赤く
-        cv.rect(0, 0, W, 4 * u, 0, RED.alpha(blink * k));
-        cv.rect(0, H - 4 * u, W, 4 * u, 0, RED.alpha(blink * k));
+        // 画面の縁を白く点滅
+        cv.rect(0, 0, W, 4 * u, 0, EMER.alpha(blink * k));
+        cv.rect(0, H - 4 * u, W, 4 * u, 0, EMER.alpha(blink * k));
         addHit(bx, by, cw, bh, .item, ai);
     };
-
-    // ---- 起動の演出(いちばん上) ----
-    _ = boot(cv, W, H, u, bt);
 }
 
 /// 地球儀の向きを進める: ドラッグ中はそのまま、離したら惰性、選んだ所・速報の場所へ回る、しばらく触らなければ自分で回る

@@ -157,14 +157,14 @@ pub fn landColor() Color {
 }
 pub fn landColorOf(m: Mode) Color {
     return switch (m) {
-        .news => Color.hex(0xffb340),
+        .news => Color.hex(0xe0b85a), // 朱鏡の金
         .air => Color.hex(0x4f8fd0),
         .sea => Color.hex(0x3fb8a8),
     };
 }
 pub fn seaColor() Color {
     return switch (mode) {
-        .news => Color.hex(0x120804),
+        .news => Color.hex(0x120c0c), // 朱鏡の水面
         .air => Color.hex(0x050b18),
         .sea => Color.hex(0x03141a),
     };

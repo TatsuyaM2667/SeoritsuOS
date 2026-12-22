@@ -101,7 +101,7 @@ if [ "$UNINSTALL" = 1 ]; then
     done < "$MANIFEST"
     run rm -f "$MANIFEST"
     # 自分で作った空ディレクトリだけ片付ける(他のファイルがあれば残る)
-    for d in "$DESTDIR$PREFIX/share/icons/ame/cursors" "$DESTDIR$PREFIX/share/icons/ame" "$DESTDIR$PREFIX/share/ame-shell/widgets" "$DESTDIR$PREFIX/share/ame-shell/xdg/foot" "$DESTDIR$PREFIX/share/ame-shell/xdg/fastfetch" "$DESTDIR$PREFIX/share/ame-shell/xdg/xdg-desktop-portal" "$DESTDIR$PREFIX/share/ame-shell/examples" "$DESTDIR$PREFIX/share/ame-shell/ghostty" "$DESTDIR$PREFIX/share/ame-shell/zsh" "$DESTDIR$PREFIX/share/ame-shell/bash" "$DESTDIR$PREFIX/share/ame-shell/xdg" "$DESTDIR$PREFIX/share/ame-shell/logo" "$DESTDIR$PREFIX/share/ame-shell" "$DESTDIR/usr/share/sddm/themes/ame" "$DESTDIR/usr/local/share/sddm/themes/ame" "$DESTDIR$PREFIX/opt/river-0.5/bin" "$DESTDIR$PREFIX/opt/river-0.5" "$DESTDIR$PREFIX/libexec/ame-shell" "$DESTDIR$PREFIX/share/themes/AmeGlass/gtk-3.0" "$DESTDIR$PREFIX/share/themes/AmeGlass"; do
+    for d in "$DESTDIR$PREFIX/share/icons/ame/cursors" "$DESTDIR$PREFIX/share/icons/ame" "$DESTDIR$PREFIX/share/icons/ame-ops/cursors" "$DESTDIR$PREFIX/share/icons/ame-ops" "$DESTDIR$PREFIX/share/ame-shell/widgets" "$DESTDIR$PREFIX/share/ame-shell/xdg/foot" "$DESTDIR$PREFIX/share/ame-shell/xdg/fastfetch" "$DESTDIR$PREFIX/share/ame-shell/xdg/xdg-desktop-portal" "$DESTDIR$PREFIX/share/ame-shell/examples" "$DESTDIR$PREFIX/share/ame-shell/ghostty" "$DESTDIR$PREFIX/share/ame-shell/zsh" "$DESTDIR$PREFIX/share/ame-shell/bash" "$DESTDIR$PREFIX/share/ame-shell/xdg" "$DESTDIR$PREFIX/share/ame-shell/logo" "$DESTDIR$PREFIX/share/ame-shell" "$DESTDIR/usr/share/sddm/themes/ame" "$DESTDIR/usr/local/share/sddm/themes/ame" "$DESTDIR$PREFIX/opt/river-0.5/bin" "$DESTDIR$PREFIX/opt/river-0.5" "$DESTDIR$PREFIX/libexec/ame-shell" "$DESTDIR$PREFIX/share/themes/AmeGlass/gtk-3.0" "$DESTDIR$PREFIX/share/themes/AmeGlass"; do
         [ -d "$d" ] && run rmdir "$d" 2>/dev/null
     done
     say "完了しました。"
@@ -263,7 +263,7 @@ install_file "$HERE/ame-river5-init" "$PREFIX/share/ame-shell/ame-river5-init" 7
 install_file "$HERE/ame-display-scale" "$PREFIX/share/ame-shell/ame-display-scale" 755
 install_file "$OUT/share/ame-shell/config.ame" "$PREFIX/share/ame-shell/config.ame" 644
 # SeoritsuOS のロゴ(縦バーの左上・起動アニメ)
-for f in seoritsu-logo.svg seoritsu-logo-small.svg seoritsu-logo-light.svg; do
+for f in seoritsu-logo.svg seoritsu-logo-small.svg seoritsu-logo-light.svg seoritsu-logo-shukyo-small.svg; do
     install_file "$OUT/share/ame-shell/logo/$f" "$PREFIX/share/ame-shell/logo/$f" 644
 done
 install_file "$OUT/share/ame-shell/bt-connect.sh" "$PREFIX/share/ame-shell/bt-connect.sh" 755
@@ -284,18 +284,19 @@ for w in "$OUT"/share/ame-shell/widgets/*.wasm; do
     [ -f "$w" ] || continue
     install_file "$w" "$PREFIX/share/ame-shell/widgets/$(basename "$w")" 644
 done
-# マウスカーソルのテーマ "ame"(古い名前・ハッシュの名前は同じファイルへのシンボリックリンク)
-if [ -d "$OUT/share/icons/ame/cursors" ]; then
-    for f in "$OUT"/share/icons/ame/cursors/*; do
+# マウスカーソルのテーマ "ame" と作戦空間の照準 "ame-ops"(古い名前・ハッシュの名前は同じファイルへのシンボリックリンク)
+for th in ame ame-ops; do
+    [ -d "$OUT/share/icons/$th/cursors" ] || continue
+    for f in "$OUT"/share/icons/$th/cursors/*; do
         n=$(basename "$f")
         if [ -L "$f" ]; then
-            install_link "$(readlink "$f")" "$PREFIX/share/icons/ame/cursors/$n"
+            install_link "$(readlink "$f")" "$PREFIX/share/icons/$th/cursors/$n"
         else
-            install_file "$f" "$PREFIX/share/icons/ame/cursors/$n" 644
+            install_file "$f" "$PREFIX/share/icons/$th/cursors/$n" 644
         fi
     done
-    install_file "$OUT/share/icons/ame/index.theme" "$PREFIX/share/icons/ame/index.theme" 644
-fi
+    install_file "$OUT/share/icons/$th/index.theme" "$PREFIX/share/icons/$th/index.theme" 644
+done
 
 # ghostty をソースからビルドした場合(Chimera などパッケージが無い環境。install.sh が ~/.cache に作る)
 GPFX="$UHOME/.cache/ame-shell/toolchain/ghostty-prefix"

@@ -107,6 +107,8 @@ const Cursor = struct {
     /// 回る輪の中心と半径(marks に弧があるとき)
     spin: ?[3]f32 = null,
     aliases: []const []const u8 = &.{},
+    /// 形をそのまま描く(紺の本体と白い縁を付けない)。作戦空間の照準
+    raw: []const u8 = "",
 };
 
 const badge = struct {
@@ -154,6 +156,7 @@ fn svgFor(a: std.mem.Allocator, cur: Cursor, frame: u32) ![:0]u8 {
         m = try std.mem.replaceOwned(u8, a, m, "{AY}", try std.fmt.allocPrint(a, "{d:.3}", .{sp[1] - sp[2] * @cos(end)}));
         marks = m;
     }
+    if (cur.raw.len > 0) return std.fmt.allocPrintZ(a, "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\" width=\"32\" height=\"32\">{s}</svg>", .{cur.raw});
     const tf = if (cur.transform.len > 0) try std.fmt.allocPrint(a, " transform=\"{s}\"", .{cur.transform}) else "";
     return std.fmt.allocPrintZ(a,
         \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
@@ -265,6 +268,18 @@ fn writeXcursor(path: []const u8, imgs: []const Img) !void {
     try bw.flush();
 }
 
+/// 作戦空間「朱鏡」の照準(テーマ "ame-ops"。ふつうの矢印だけを置き換え、ほかは "ame" を受け継ぐ)。
+/// 細い朱の輪と十字、真ん中に金の点。墨の細い縁で、明るい所でも見える
+const SIGHT =
+    "<g fill=\"none\" stroke=\"#07080c\" stroke-width=\"3.2\" stroke-linecap=\"square\">" ++
+    "<circle cx=\"16\" cy=\"16\" r=\"7\"/><path d=\"M16 3V10M16 22V29M3 16H10M22 16H29\"/></g>" ++
+    "<g fill=\"none\" stroke=\"#f2553a\" stroke-width=\"1.4\" stroke-linecap=\"square\">" ++
+    "<circle cx=\"16\" cy=\"16\" r=\"7\"/><path d=\"M16 3V10M16 22V29M3 16H10M22 16H29\"/></g>" ++
+    "<circle cx=\"16\" cy=\"16\" r=\"1.6\" fill=\"#e0b85a\"/>";
+const ops_cursors = [_]Cursor{
+    .{ .name = "default", .shapes = "", .raw = SIGHT, .hot = .{ 16, 16 }, .aliases = &.{ "left_ptr", "arrow", "top_left_arrow", "left-arrow", "right_ptr", "center_ptr" } },
+};
+
 pub fn main() !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
@@ -272,6 +287,7 @@ pub fn main() !void {
     const args = try std.process.argsAlloc(a);
     if (args.len < 2) return error.Usage;
     const out_dir = args[1];
+    const ops = args.len >= 3 and std.mem.eql(u8, args[2], "--ops");
     const cdir = try std.fs.path.join(a, &.{ out_dir, "cursors" });
     try std.fs.cwd().makePath(cdir);
     const rast = c.nsvgCreateRasterizer() orelse return error.Rasterizer;
@@ -285,7 +301,7 @@ pub fn main() !void {
     defer if (preview) |pv| pv.write() catch {};
     defer c.nsvgDeleteRasterizer(rast);
 
-    for (cursors) |cur| {
+    for (if (ops) &ops_cursors else &cursors) |cur| {
         var imgs = std.ArrayList(Img).init(a);
         const nframes: u32 = if (cur.spin != null) FRAMES else 1;
         for (sizes) |size| {
@@ -308,11 +324,17 @@ pub fn main() !void {
         }
     }
     const idx = try std.fs.path.join(a, &.{ out_dir, "index.theme" });
-    try std.fs.cwd().writeFile(.{ .sub_path = idx, .data = 
-    \\[Icon Theme]
-    \\Name=ame
-    \\Comment=ame-shell のマウスカーソル(紺のガラスと白い縁)
-    \\
+    try std.fs.cwd().writeFile(.{ .sub_path = idx, .data = if (ops)
+        \\[Icon Theme]
+        \\Name=ame-ops
+        \\Comment=ame-shell の作戦空間「朱鏡」の照準(ほかは ame を受け継ぐ)
+        \\Inherits=ame
+        \\
+    else
+        \\[Icon Theme]
+        \\Name=ame
+        \\Comment=ame-shell のマウスカーソル(紺のガラスと白い縁)
+        \\
     });
 }
 

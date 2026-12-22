@@ -232,6 +232,9 @@ const wall_fs =
     \\uniform int u_trans;          // 0=波紋 1=円 2=斜めワイプ 3=短冊
     \\uniform vec2 u_origin;        // 円の中心(uv、下が 0)
     \\uniform float u_tod;          // 時刻(0〜24。星の海の朝・昼・夕・夜)
+    \\uniform float u_fold;         // 作戦空間の裏返り: 地平線を軸にした縦の縮み(1 = ふつう、0 = 一本の線)
+    \\uniform float u_glow;         // 一本の線になった地平線の朱の光
+    \\uniform float u_ops;          // 1 = 水鏡の裏側(朱鏡)の世界
     \\out vec4 o;
     \\float h21(vec2 p){ p = fract(p * vec2(233.34, 851.73)); p += dot(p, p + 23.45); return fract(p.x * p.y); }
     \\float noise(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3.0-2.0*f);
@@ -377,6 +380,43 @@ const wall_fs =
     \\  }
     \\  return col;
     \\}
+    \\// 水鏡の裏側(作戦空間「朱鏡」): 墨の空に星はなく、地平線に朱の灯が並び、水面に灯の映り込みが揺れる
+    \\vec3 mirror(vec2 uv, float t){
+    \\  float ar = u_res.x / u_res.y;
+    \\  vec3 shu = vec3(0.949, 0.333, 0.227);
+    \\  vec3 gold = vec3(0.878, 0.722, 0.353);
+    \\  float depth = max(HZ - uv.y, 0.0) / HZ;
+    \\  float w = 0.0;
+    \\  vec3 col;
+    \\  if (uv.y >= HZ) {
+    \\    float h = (uv.y - HZ) / (1.0 - HZ);
+    \\    col = mix(vec3(0.075, 0.040, 0.036), vec3(0.027, 0.031, 0.047), pow(h, 0.45));
+    \\    col += shu * 0.06 * exp(-h * 7.0) * (0.8 + 0.2 * fbm(vec2(uv.x * ar * 2.0 + t * 0.01, h * 4.0)));
+    \\  } else {
+    \\    vec2 pv = vec2((uv.x - 0.5) * ar / (depth + 0.03), 1.0 / (depth + 0.03));
+    \\    w = fbm(pv * vec2(0.9, 0.35) + vec2(t * 0.05, -t * 0.12)) - 0.5;
+    \\    col = mix(vec3(0.090, 0.052, 0.048), vec3(0.071, 0.047, 0.047), pow(depth, 0.6)) * mix(1.0, 0.55, depth);
+    \\    // 金のきらめき
+    \\    float gl = pow(noise(pv * vec2(2.5, 0.8) + vec2(0.0, t * 0.6)), 8.0) * 5.0;
+    \\    col += gold * gl * 0.10 * (1.0 - depth * 0.7);
+    \\  }
+    \\  // 地平線に並ぶ朱の灯と、水面に揺れるその映り込み
+    \\  for (int i = 0; i < 9; i++) {
+    \\    float fi = float(i);
+    \\    float lx = (fi + 0.5) / 9.0 + (h21(vec2(fi, 3.3)) - 0.5) * 0.07;
+    \\    float fl = 0.75 + 0.25 * sin(t * (2.0 + h21(vec2(fi, 1.1)) * 2.0) + fi * 7.0);
+    \\    vec2 d = (uv - vec2(lx, HZ + 0.010)) * vec2(ar, 1.0);
+    \\    col += shu * (exp(-length(d) * 160.0) * 1.6 + exp(-length(d) * 28.0) * 0.18) * fl;
+    \\    if (uv.y < HZ) {
+    \\      float x = (uv.x + w * 0.045 * depth - lx) * ar;
+    \\      float streak = exp(-pow(x * (70.0 - depth * 40.0), 2.0)) * exp(-depth * 3.0);
+    \\      float broken = smoothstep(0.35, 0.7, noise(vec2(x * 30.0, uv.y * 90.0 - t * 1.5)));
+    \\      col += mix(shu, gold, 0.25) * streak * broken * 0.55 * fl;
+    \\    }
+    \\  }
+    \\  col += shu * exp(-abs(uv.y - HZ) * u_res.y / 2.0) * 0.35;
+    \\  return col;
+    \\}
     \\vec3 aurora(vec2 uv, float t){
     \\  vec3 col = mix(vec3(0.006, 0.012, 0.040), vec3(0.025, 0.05, 0.13), uv.y);
     \\  float ar = u_res.x / u_res.y;
@@ -454,7 +494,7 @@ const wall_fs =
     \\vec3 scene(int mode, vec2 uv, sampler2D s, vec2 sz){
     \\  if (mode == 0) return aurora(uv, u_time);
     \\  if (mode == 1) return rain(uv, u_time);
-    \\  if (mode == 4) return world(uv, u_time);
+    \\  if (mode == 4) return u_ops > 0.5 ? mirror(uv, u_time) : world(uv, u_time);
     \\  return cover(s, sz, vec2(uv.x, 1.0 - uv.y));
     \\}
     \\// 新しい壁紙: 少し拡大した状態から元の大きさへ落ち着く(着地感)
@@ -462,6 +502,13 @@ const wall_fs =
     \\float ease(float t){ return t * t * (3.0 - 2.0 * t); }
     \\void main(){
     \\  vec2 uv = v_uv;
+    \\  // 作戦空間の裏返り: 地平線を軸に縦へたたむ(たたんだ外側は墨)
+    \\  float outside = 0.0;
+    \\  if (u_fold < 0.999) {
+    \\    uv.y = HZ + (uv.y - HZ) / max(u_fold, 1e-3);
+    \\    outside = step(1.0, abs(uv.y - 0.5) * 2.0);
+    \\    uv.y = clamp(uv.y, 0.0, 1.0);
+    \\  }
     \\  vec3 col;
     \\  float m = clamp(u_mix, 0.0, 1.0);
     \\  if (u_mix < 1.0) {
@@ -519,6 +566,10 @@ const wall_fs =
     \\  // 周辺減光 + ディザ
     \\  vec2 q = uv - 0.5;
     \\  col *= 1.0 - dot(q, q) * 0.45;
+    \\  col = mix(col, vec3(0.027, 0.031, 0.047), outside);
+    \\  // 一本の線になった地平線が朱に光る
+    \\  float ld = abs(v_uv.y - HZ) * u_res.y;
+    \\  col += (vec3(0.949, 0.333, 0.227) * exp(-ld / 3.0) * 1.1 + vec3(1.0, 0.85, 0.75) * exp(-ld * ld / 1.5) * 0.6 + vec3(0.949, 0.333, 0.227) * exp(-ld / 40.0) * 0.18) * u_glow;
     \\  col += (h21(gl_FragCoord.xy + u_time) - 0.5) / 255.0;
     \\  o = vec4(col, 1.0);
     \\}
@@ -1050,6 +1101,10 @@ pub const WallParams = struct {
     cc: Color,
     /// 時刻(0〜24。星の海)
     tod: f32 = 21,
+    /// 作戦空間の裏返り(src/desktop/opsflip.zig): 縦の縮み・地平線の光・朱鏡の世界か
+    fold: f32 = 1,
+    glow: f32 = 0,
+    ops: bool = false,
 };
 
 /// 1つの出力の壁紙と、そのブラー済みテクスチャ。
@@ -1087,6 +1142,9 @@ pub const Backdrop = struct {
         c.glUniform1i(c.glGetUniformLocation(P, "u_trans"), p.trans);
         c.glUniform2f(c.glGetUniformLocation(P, "u_origin"), p.origin[0], p.origin[1]);
         c.glUniform1f(c.glGetUniformLocation(P, "u_tod"), p.tod);
+        c.glUniform1f(c.glGetUniformLocation(P, "u_fold"), p.fold);
+        c.glUniform1f(c.glGetUniformLocation(P, "u_glow"), p.glow);
+        c.glUniform1f(c.glGetUniformLocation(P, "u_ops"), if (p.ops) 1 else 0);
         c.glActiveTexture(c.GL_TEXTURE3);
         c.glBindTexture(c.GL_TEXTURE_2D, if (p.img != 0) p.img else gpu.black_tex);
         c.glActiveTexture(c.GL_TEXTURE4);

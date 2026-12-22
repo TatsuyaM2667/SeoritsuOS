@@ -50,10 +50,12 @@ pub const Fonts = struct {
     alloc: std.mem.Allocator,
     ft: c.FT_Library,
     faces: std.ArrayList(Face),
-    /// 字体ごとのチェーン: [regular の顔番号..], [bold の顔番号..], [見出しの極太明朝..](無ければ空)
-    chains: [3]std.ArrayList(u16),
+    /// 字体ごとのチェーン: [regular の顔番号..], [bold の顔番号..], [見出しの極太明朝..], [等幅..](無ければ空)
+    chains: [4]std.ArrayList(u16),
     /// 見出しの明朝で描く(オペレーションスペースが描く間だけ true にする。明朝が無ければ効かない)
     display: bool = false,
+    /// 数字と時計を等幅で描く(作戦空間「朱鏡」。等幅が無ければ効かない)
+    mono: bool = false,
     cache: std.AutoHashMap(u64, ?Glyph),
     /// 「この文字はどの顔で描くか」のキャッシュ(フォールバック探索を毎回しない)
     cp_face: std.AutoHashMap(u64, u16),
@@ -80,7 +82,7 @@ pub const Fonts = struct {
             .alloc = alloc,
             .ft = lib,
             .faces = std.ArrayList(Face).init(alloc),
-            .chains = .{ std.ArrayList(u16).init(alloc), std.ArrayList(u16).init(alloc), std.ArrayList(u16).init(alloc) },
+            .chains = .{ std.ArrayList(u16).init(alloc), std.ArrayList(u16).init(alloc), std.ArrayList(u16).init(alloc), std.ArrayList(u16).init(alloc) },
             .cache = std.AutoHashMap(u64, ?Glyph).init(alloc),
             .cp_face = std.AutoHashMap(u64, u16).init(alloc),
             .hb_buf = c.hb_buffer_create().?,
@@ -112,6 +114,14 @@ pub const Fonts = struct {
             if (!is_serif or c.FT_Get_Char_Index(self.faces.items[i].ft, 0x3042) == 0) continue;
             try self.chains[2].append(i);
             if (self.loadPattern("sans-serif:lang=ja")) |j| try self.chains[2].append(j);
+            break;
+        }
+        // 等幅(数字と時計)。アイコン用の JetBrains Mono があればそれ、無ければ monospace。続きはふつうの字体
+        for ([_][:0]const u8{ "JetBrains Mono:weight=bold", "JetBrainsMono Nerd Font Mono:weight=bold", "monospace:weight=bold" }) |pat| {
+            const i = self.loadPattern(pat) orelse continue;
+            if (self.faces.items[i].ft.*.face_flags & c.FT_FACE_FLAG_FIXED_WIDTH == 0) continue;
+            try self.chains[3].append(i);
+            for (self.chains[1].items) |j| try self.chains[3].append(j);
             break;
         }
         if (self.chains[0].items.len == 0) return error.NoFonts;
@@ -211,7 +221,7 @@ pub const Fonts = struct {
     pub fn shape(self: *Fonts, str: []const u8, bold: bool) struct { glyphs: []Placed, width: f32 } {
         self.scratch.clearRetainingCapacity();
         if (str.len == 0) return .{ .glyphs = self.scratch.items, .width = 0 };
-        const chain: u2 = if (self.display and self.chains[2].items.len > 0) 2 else @intFromBool(bold and self.chains[1].items.len > 0);
+        const chain: u2 = if (self.mono and self.chains[3].items.len > 0) 3 else if (self.display and self.chains[2].items.len > 0) 2 else @intFromBool(bold and self.chains[1].items.len > 0);
         var pen: f32 = 0;
         // 同じ顔で描ける区間(ラン)ごとに HarfBuzz に渡す。
         var i: usize = 0;

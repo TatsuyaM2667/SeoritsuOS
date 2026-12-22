@@ -53,6 +53,8 @@ pub const Bar = struct {
     bt_on: bool = false,
     bt_checked_ms: u64 = 0,
     logo_tex: c.GLuint = 0,
+    /// 作戦空間「朱鏡」のロゴ(朱・金・白)
+    logo_ops_tex: c.GLuint = 0,
     logo_tried: bool = false,
     /// 画像のロゴが無い OS のロゴ(Nerd Font の Font Logos の 1 文字)と色
     logo_glyph: []const u8 = "",
@@ -142,6 +144,17 @@ pub const Bar = struct {
             cv.opacity(std.math.clamp(self.enter.x * 1.5, 0, 1));
         }
 
+        // 作戦空間「朱鏡」へ裏返る途中(opsflip.zig): ロゴのたたみ・札への変わり具合
+        const opsflip = @import("../desktop/opsflip.zig");
+        const fl = opsflip.look();
+        if (opsflip.moving()) animating = true;
+        const card = struct {
+            fn r(l: anytype, i: usize, rad: f32) f32 {
+                // 液体の丸い形(rad)から、角の小さい四角い札(2)へ
+                return rad + (2 - rad) * @import("ame_lib").flip.barAt(l, i);
+            }
+        }.r;
+
         // ---- ロゴ ----
         var y: f32 = T + 6;
         {
@@ -155,7 +168,12 @@ pub const Bar = struct {
                 self.logo_tex = 0;
                 self.logo_glyph = "";
                 self.logo_color = null;
-                if (app.cfg.logo == .seoritsu) self.logo_tex = loadSeoritsuLogo(app);
+                if (self.logo_ops_tex != 0) c.glDeleteTextures(1, &self.logo_ops_tex);
+                self.logo_ops_tex = 0;
+                if (app.cfg.logo == .seoritsu) {
+                    self.logo_tex = loadSeoritsuLogo(app, "seoritsu-logo-small.svg");
+                    self.logo_ops_tex = loadSeoritsuLogo(app, "seoritsu-logo-shukyo-small.svg");
+                }
                 if (self.logo_tex == 0) self.logo_tex = loadOsLogo();
                 if (self.logo_tex == 0) if (osLogoGlyph()) |g| {
                     self.logo_glyph = g.glyph;
@@ -166,8 +184,11 @@ pub const Bar = struct {
                 // OS のロゴ(/etc/os-release の LOGO=)。ホバーで少し大きく、背後に淡い光
                 const s: f32 = 26 + 4 * hv;
                 if (hv > 0.01) cv.shadow(cx - s / 2, y + 15 - s / 2, s, s, s / 2, 10, acc.alpha(0.5 * hv));
-                // 起動アニメの間は、大きいロゴが縮んで来てから現れる
-                cv.imageEx(self.logo_tex, cx - s / 2, y + 15 - s / 2, s, s, 0, .{ 0, 0, 1, 1 }, 0, 0, 1, intro.miniAlpha());
+                // 起動アニメの間は、大きいロゴが縮んで来てから現れる。
+                // 作戦空間へ裏返るときは、世界と一緒に地平線へたたまれ、線の瞬間に朱鏡の版へ替わって開く
+                const sy = s * fl.fold;
+                const tex = if (theme.opsOn() and self.logo_ops_tex != 0) self.logo_ops_tex else self.logo_tex;
+                cv.imageEx(tex, cx - s / 2, y + 15 - sy / 2, s, sy, 0, .{ 0, 0, 1, 1 }, 0, 0, 1, intro.miniAlpha());
             } else if (self.logo_glyph.len > 0) {
                 // OS のロゴの文字(FreeBSD など。Nerd Font の Font Logos)。ホバーで少し大きく、光る
                 const col = self.logo_color orelse Color.mix(acc, txt, 0.2);
@@ -219,7 +240,7 @@ pub const Bar = struct {
             const end = if (show_special) sy + SLOT + cnt[TAGS] * isl else sy;
             for (0..TAGS) |i| self.min_y[i] = row[i] + SLOT + cnt[i] * isl + isl / 2;
             self.min_y[TAGS] = if (show_special) end + isl / 2 else sy + SLOT / 2;
-            cv.rect(cx - 15, ws_y - 4, 30, end - ws_y + 8, 15, Color.hex(0xffffff).alpha(0.04));
+            cv.rect(cx - 15, ws_y - 4, 30, end - ws_y + 8, card(fl, 0, 15), Color.hex(0xffffff).alpha(0.04));
             const a_ = @min(self.lead.x, self.trail.x);
             const b_ = @max(self.lead.x, self.trail.x);
             const iw: f32 = 24 - @min(b_ - a_, 1.0) * 4 + self.squish.x * 3;
@@ -243,7 +264,10 @@ pub const Bar = struct {
                 const on = if (in_special or in_ops) 0 else std.math.clamp(1 - @abs(fi - self.lead.x), 0, 1);
                 const occ = self.occupied[i].x;
                 const urgent = (f.out.urgent_tags >> @intCast(i)) & 1 == 1;
-                if (hv > 0.01) cv.rect(cx - 12, ty + 2, 24, rh[i] - 4, 12, Color.hex(0xffffff).alpha(0.10 * hv));
+                if (hv > 0.01) cv.rect(cx - 12, ty + 2, 24, rh[i] - 4, card(fl, i, 12), Color.hex(0xffffff).alpha(0.10 * hv));
+                // 朱鏡: タグは角の小さい四角い札(上から 50ms ずつ変わる)
+                const ck = @import("ame_lib").flip.barAt(fl, i);
+                if (ck > 0.01) cv.rectBorder(cx - 12, ty + 2, 24, rh[i] - 4, 2, .{ .a = 0 }, sub.alpha(0.35 * ck), 1);
                 if (occ > 0.02 or on > 0.02) {
                     var lab: [1]u8 = .{'1' + @as(u8, @intCast(i))};
                     const col = if (urgent) theme.danger(app) else Color.mix(Color.mix(sub, txt, occ), dark, on);
@@ -256,11 +280,13 @@ pub const Bar = struct {
             {
                 const hi = self.addHit(.ops, 0, oy, SLOT);
                 const hv = self.hov(hi);
-                const warn = theme.danger(app);
+                // 朱鏡の間は ◈ が朱に明るく灯る(ほかは危険の色)
+                const warn = if (theme.opsOn()) acc else theme.danger(app);
+                const orad = card(fl, TAGS, 12);
                 if (in_ops) {
-                    cv.shadow(cx - 12, oy + 2, 24, SLOT - 4, 12, 9, warn.alpha(0.45));
-                    cv.rectGrad(cx - 12, oy + 2, 24, SLOT - 4, 12, warn.lighten(0.25), warn);
-                } else if (hv > 0.01) cv.rect(cx - 12, oy + 2, 24, SLOT - 4, 12, Color.hex(0xffffff).alpha(0.10 * hv));
+                    cv.shadow(cx - 12, oy + 2, 24, SLOT - 4, orad, if (theme.opsOn()) 14 else 9, warn.alpha(if (theme.opsOn()) 0.7 else 0.45));
+                    cv.rectGrad(cx - 12, oy + 2, 24, SLOT - 4, orad, warn.lighten(0.25), warn);
+                } else if (hv > 0.01) cv.rect(cx - 12, oy + 2, 24, SLOT - 4, orad, Color.hex(0xffffff).alpha(0.10 * hv));
                 _ = cv.text(cx, oy + SLOT / 2 + 6, 15, if (in_ops) dark else Color.mix(txt, warn, 0.35), "\u{F01E7}", .{ .alignment = .center });
                 // まだ見ていない速報がある
                 if (!in_ops and ops.alerting()) cv.rect(cx + 6, oy + 4, 6, 6, 3, warn);
@@ -311,12 +337,17 @@ pub const Bar = struct {
         const status = [_]struct { kind: HitKind, icon: []const u8, col: Color, show: bool }{
             .{ .kind = .battery, .icon = barmod.batteryIconPub(st.battery), .col = if (st.battery.charging) theme.accent(app) else if (st.battery.held()) Color.mix(txt, theme.accent(app), 0.5) else if (st.battery.percent <= 15) theme.danger(app) else txt, .show = st.battery.present },
             .{ .kind = .bluetooth, .icon = if (self.bt_on) "\u{F00AF}" else "\u{F00B2}", .col = if (self.bt_on) txt else sub, .show = true },
-            .{ .kind = .network, .icon = switch (st.net.kind) {
+            // 朱鏡の間は細い線の記号(Nerd Font の codicons・octicons)。電池と Bluetooth は細い版が無いのでそのまま
+            .{ .kind = .network, .icon = if (theme.opsOn()) switch (st.net.kind) {
+                .wifi => "\u{EAAD}",
+                .wired => "\u{EB2D}",
+                .none => "\u{F46E}",
+            } else switch (st.net.kind) {
                 .wifi => "\u{F0928}",
                 .wired => "\u{F0200}",
                 .none => "\u{F092D}",
             }, .col = if (st.net.kind == .none) sub else txt, .show = true },
-            .{ .kind = .volume, .icon = if (st.volume.muted) "\u{F075F}" else "\u{F057E}", .col = txt, .show = true },
+            .{ .kind = .volume, .icon = if (theme.opsOn()) (if (st.volume.muted) "\u{EB24}" else "\u{EB75}") else if (st.volume.muted) "\u{F075F}" else "\u{F057E}", .col = txt, .show = true },
         };
         // 状態アイコンをまとめる角丸の帯
         var n_status: f32 = 0;
@@ -342,9 +373,17 @@ pub const Bar = struct {
             const ms = std.fmt.bufPrint(&mb, "{d:0>2}", .{@as(u32, @intCast(tm.tm_min))}) catch "";
             const hi = self.addHit(.clock, 0, by - 44, 50);
             const hv = self.hov(hi);
-            if (hv > 0.01) cv.rect(cx - 15, by - 46, 30, 50, 15, acc.alpha(0.16 * hv));
-            _ = cv.text(cx, by - 25, 14, txt, hs, .{ .bold = true, .alignment = .center });
-            _ = cv.text(cx, by - 7, 14, Color.mix(txt, acc, 0.5), ms, .{ .bold = true, .alignment = .center });
+            if (hv > 0.01) cv.rect(cx - 15, by - 46, 30, 50, card(fl, TAGS + 1, 15), acc.alpha(0.16 * hv));
+            // 朱鏡: 等幅の時計を重ねて入れ替える(ワークスペースの札の後に)
+            const mk = @import("ame_lib").flip.barAt(fl, TAGS + 1);
+            for ([_]bool{ false, true }) |mono| {
+                const a = if (mono) mk else 1 - mk;
+                if (a < 0.01) continue;
+                cv.fonts.mono = mono;
+                _ = cv.text(cx, by - 25, 14, txt.alpha(a), hs, .{ .bold = true, .alignment = .center });
+                _ = cv.text(cx, by - 7, 14, Color.mix(txt, acc, 0.5).alpha(a), ms, .{ .bold = true, .alignment = .center });
+            }
+            cv.fonts.mono = false;
             by -= 60;
             self.bottom_y = by;
         }
@@ -695,10 +734,10 @@ fn osLogoGlyph() ?struct { glyph: []const u8, color: ?Color } {
 }
 
 /// SeoritsuOS の小さいロゴ(share/ame-shell/logo/seoritsu-logo-small.svg。28px 以下用の太い線)
-fn loadSeoritsuLogo(app: *App) c.GLuint {
+fn loadSeoritsuLogo(app: *App, name: []const u8) c.GLuint {
     const icons = @import("../gfx/icons.zig");
     var pb: [600]u8 = undefined;
-    const p = std.fmt.bufPrintZ(&pb, "{s}/logo/seoritsu-logo-small.svg", .{app.shareDir()}) catch return 0;
+    const p = std.fmt.bufPrintZ(&pb, "{s}/logo/{s}", .{ app.shareDir(), name }) catch return 0;
     const px = icons.decode(p, 96, 96, false) orelse return 0;
     defer std.c.free(px);
     return gfx.uploadImage(px, 96, 96);

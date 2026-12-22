@@ -357,6 +357,10 @@ pub fn build(b: *std.Build) void {
         const cursor_run = b.addRunArtifact(cursorgen);
         cursor_run.addArg(b.getInstallPath(.prefix, "share/icons/ame"));
         b.getInstallStep().dependOn(&cursor_run.step);
+        // 作戦空間「朱鏡」の照準(テーマ "ame-ops"。内蔵 WM が作戦空間の間だけ切り替える)
+        const ops_run = b.addRunArtifact(cursorgen);
+        ops_run.addArgs(&.{ b.getInstallPath(.prefix, "share/icons/ame-ops"), "--ops" });
+        b.getInstallStep().dependOn(&ops_run.step);
     }
 
     // --- 実行とテスト ---

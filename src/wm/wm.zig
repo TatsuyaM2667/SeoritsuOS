@@ -256,6 +256,8 @@ pub const Wm = struct {
     windows: std.ArrayList(*Window),
     outputs: std.ArrayList(*WOut),
     seats: std.ArrayList(*WSeat),
+    /// 作戦空間(朱鏡)の間は朱の照準のカーソル(テーマ "ame-ops")
+    ops_cursor: bool = false,
     keybinds: std.ArrayList(*KeyBind),
     ptrbinds: std.ArrayList(*PtrBind),
     queue: std.ArrayList(Action),
@@ -447,7 +449,7 @@ pub const Wm = struct {
         // カーソルのテーマ: River 0.5 は環境変数を読まず、WM が seat ごとに伝える(river_seat_v1 の版 2 から)
         for (self.seats.items) |st| if (st.cursor_pending) {
             st.cursor_pending = false;
-            setCursorTheme(st.obj);
+            setCursorTheme(st.obj, self.ops_cursor);
         };
         const s = self.seat();
 
@@ -1407,6 +1409,14 @@ pub const Wm = struct {
         if (moving) self.anim_timer.arm(8, 0);
     }
 
+    /// 作戦空間の配色に入った・出た: カーソルのテーマを切り替える(次の manage で seat ごとに伝える)
+    pub fn opsCursor(self: *Wm, on: bool) void {
+        if (self.ops_cursor == on) return;
+        self.ops_cursor = on;
+        for (self.seats.items) |st| st.cursor_pending = true;
+        self.kick();
+    }
+
     /// 壁紙・アルバムアートでアクセント色が変わった: 色が移り変わる間、枠線の色も毎フレーム追従させる
     pub fn themeChanged(self: *Wm) void {
         self.theme_fading = true;
@@ -1759,9 +1769,11 @@ fn mgrOutput(data: ?*anyopaque, _: ?*c.struct_river_window_manager_v1, obj: ?*c.
     self.outputs.append(o) catch {};
 }
 /// 環境変数のカーソルのテーマを River の seat に伝える(ame-session が XCURSOR_THEME=ame などを入れている)
-fn setCursorTheme(obj: *c.struct_river_seat_v1) void {
+fn setCursorTheme(obj: *c.struct_river_seat_v1, ops: bool) void {
     if (c.wl_proxy_get_version(@ptrCast(obj)) < 2) return;
-    const name = std.posix.getenv("XCURSOR_THEME") orelse return;
+    // 作戦空間の照準は、ame のカーソルを使っているときだけ(ほかのテーマの人の見た目は変えない)
+    const env = std.posix.getenv("XCURSOR_THEME") orelse return;
+    const name = if (ops and std.mem.eql(u8, env, "ame")) "ame-ops" else env;
     const size = std.fmt.parseInt(u32, std.posix.getenv("XCURSOR_SIZE") orelse "24", 10) catch 24;
     var tb: [128]u8 = undefined;
     const tz = std.fmt.bufPrintZ(&tb, "{s}", .{name}) catch return;

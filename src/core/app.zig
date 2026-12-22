@@ -76,6 +76,7 @@ pub const Output = struct {
         if (self.frame) |f| f.bar.tagsChanged(f);
         // オペレーションスペースに入った・出た: 曲のカード(壁紙のすぐ上の層)を隠す・戻す
         if (self.app.musicw) |m| m.update();
+        @import("../desktop/opsflip.zig").tagsChanged(self); // 水鏡の裏側へ裏返る
         watch_events.emit(.{ .event = "workspace", .output = self.name.get(), .workspace = watch_events.workspaceOf(self.focused_tags), .tags = self.focused_tags, .occupied = self.view_tags });
     }
 
@@ -398,6 +399,7 @@ pub const App = struct {
                 @import("../desktop/shot.zig").reap(self);
                 @import("../gfx/ripple.zig").reap(self);
                 @import("../desktop/intro.zig").reap(self);
+                @import("../desktop/opsflip.zig").reap(self);
                 @import("../wm/wobble.zig").reap(self);
                 @import("../wm/openfx.zig").reap(self);
             }
@@ -1006,6 +1008,7 @@ fn onGlobalRemove(data: ?*anyopaque, _: ?*c.struct_wl_registry, name: u32) callc
         @import("../desktop/shot.zig").outputRemoved(app, o);
         @import("../gfx/ripple.zig").outputRemoved(app, o);
         @import("../desktop/intro.zig").outputRemoved(o);
+        @import("../desktop/opsflip.zig").outputRemoved(o);
         @import("../wm/wobble.zig").outputRemoved(o);
         @import("../wm/openfx.zig").outputRemoved(o);
         @import("../desktop/character.zig").outputRemoved(o);

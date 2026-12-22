@@ -770,6 +770,11 @@ pub const Frame = struct {
             sh.hole = .{ hc[0] - sh.hole[2] / 2 * fin[1], hc[1] - sh.hole[3] / 2 * fin[1], sh.hole[2] * fin[1], sh.hole[3] * fin[1] };
             sh.alpha = fin[0];
         }
+        // 作戦空間「朱鏡」: 裏返ったあと角が締まって直角になり、四隅に朱の括弧(下で描く)
+        const opsflip = @import("../desktop/opsflip.zig");
+        const corner = opsflip.look().corner;
+        if (opsflip.moving()) animating = true;
+        sh.hole_r *= 1 - corner;
         const g = theme.glass(app);
         sh.tint = theme.tint(app);
         sh.tint.a = app.cfg.frame_opacity;
@@ -926,6 +931,21 @@ pub const Frame = struct {
         };
         cv.frameBg(&sh);
         self.drawn_once = true;
+        if (corner > 0.01) {
+            // 四隅の L 字の括弧(穴の角から内側へ)
+            const L = 22 * S_ * corner;
+            const th = 2 * S_;
+            const col = theme.accent(app).alpha(corner * sh.alpha);
+            const h = sh.hole;
+            for ([_][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 1 } }) |q| {
+                const x = h[0] + q[0] * h[2];
+                const y = h[1] + q[1] * h[3];
+                const sx: f32 = if (q[0] == 0) 1 else -1;
+                const sy: f32 = if (q[1] == 0) 1 else -1;
+                cv.rect(@min(x, x + sx * L), y + (if (sy < 0) -th else 0), L, th, 0, col);
+                cv.rect(x + (if (sx < 0) -th else 0), @min(y, y + sy * L), th, L, 0, col);
+            }
+        }
         cv.save();
         cv.scaleAbout(0, 0, S_);
         cv.opacity(sh.alpha); // 起動アニメの間は、バーとドロワーも枠と一緒に現れる

@@ -29,6 +29,23 @@ var media_to: ?Color = null;
 var media_t0: u64 = 0;
 var media_fading_out: bool = false;
 
+// ---- 作戦空間「朱鏡」(水鏡の裏側。src/desktop/opsflip.zig が裏返りの中点で切り替える)----
+// いちばん強い上書き: この間は壁紙・アルバムアートからの自動の配色を使わない
+pub const ops_scheme = Scheme{
+    .accent = Color.hex(0xf2553a), // 朱
+    .tint = Color.hex(0x0b0c10), // 枠・バー
+    .text = Color.hex(0xf3eee6),
+    .subtext = Color.hex(0xa59f95),
+};
+/// 金(映り込み・二番目の強調)
+pub const ops_gold = Color.hex(0xe0b85a);
+/// 墨(地)
+pub const ops_ink = Color.hex(0x07080c);
+
+pub fn opsOn() bool {
+    return @import("../desktop/opsflip.zig").palette();
+}
+
 fn cfgScheme(app: *App) Scheme {
     return .{ .accent = Color.hex(app.cfg.accent), .tint = Color.hex(app.cfg.tint), .text = Color.hex(app.cfg.text), .subtext = Color.hex(app.cfg.subtext) };
 }
@@ -44,6 +61,7 @@ fn ease(t: f32) f32 {
 
 /// 今の基本配色(壁紙由来、無ければ設定値)
 fn base(app: *App) Scheme {
+    if (opsOn()) return ops_scheme;
     const to = if (app.cfg.auto_color) (scheme_to orelse cfgScheme(app)) else cfgScheme(app);
     const t = progress(scheme_t0);
     if (t >= 1 or scheme_from == null) return to;
@@ -81,6 +99,7 @@ pub fn setAccent(app: *App, col: ?Color) void {
 
 pub fn accent(app: *App) Color {
     const b = base(app).accent;
+    if (opsOn()) return b;
     const t = progress(media_t0);
     if (media_to == null) return b;
     if (media_fading_out) {
@@ -99,6 +118,8 @@ const ERROR_MS: f32 = 1400;
 
 /// エラー・危険な操作・電池残量わずか などの赤
 pub fn danger(app: *App) Color {
+    // 朱の世界では赤が目立たないので白
+    if (opsOn()) return ops_scheme.text;
     // テーマの色合いに少しだけ寄せた、はっきりした赤
     return Color.mix(Color.hex(0xff4d6a), accent(app), 0.12);
 }

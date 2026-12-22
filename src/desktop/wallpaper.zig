@@ -16,6 +16,7 @@ const pixels = @import("ame_lib").pixels;
 const theme = @import("../gfx/theme.zig");
 const character = @import("character.zig");
 const ops = @import("ops.zig");
+const opsflip = @import("opsflip.zig");
 const scene = @import("scene.zig");
 const appmod = @import("../core/app.zig");
 const App = appmod.App;
@@ -131,6 +132,8 @@ pub const Wallpaper = struct {
 
     fn wallAnimated(self: *Wallpaper) bool {
         // 動画は mpv から「新しいコマ」の通知が来たときだけ描くので、タイマーは使わない
+        // 作戦空間(朱鏡)の間は、ふだんの壁紙に関係なく水鏡の裏側の世界(灯が揺れる)
+        if (opsflip.palette() or opsflip.moving()) return !self.covered;
         return self.app.cfg.wall_animate and self.mode != .image and self.mode != .video and !self.covered;
     }
 
@@ -543,11 +546,17 @@ pub const Wallpaper = struct {
             self.first_frames >= 2 and pw == self.last_pw and ph == self.last_ph;
         self.last_pw = pw;
         self.last_ph = ph;
+        // 作戦空間「朱鏡」: 地平線を軸に裏返り、映り込みの側の世界(src/desktop/opsflip.zig)
+        const fl = opsflip.look();
+        const pal = opsflip.palette();
         if (!wall_still) self.out.backdrop.render(&app.gpu, pw, ph, .{
             .time = self.scene_time,
-            .mode = shader_mode(self.mode),
+            .mode = if (pal) @intFromEnum(cfgmod.WallMode.world) else shader_mode(self.mode),
             .prev_mode = shader_mode(self.prev_mode),
-            .mix = self.trans.x,
+            .mix = if (pal) 1 else self.trans.x,
+            .fold = fl.fold,
+            .glow = fl.glow,
+            .ops = pal,
             .trans = self.fx,
             .origin = self.fx_origin,
             .img = self.img.tex,
@@ -610,11 +619,12 @@ pub const Wallpaper = struct {
             @import("sddmshare.zig").saveFramebuffer(bd.blurred_fbo, bd.blurred_w, bd.blurred_h, theme.accent(app), false);
             @import("sddmshare.zig").saveWallpaper(bd.scene.fbo, bd.scene.w, bd.scene.h, @tagName(self.mode));
         }
-        if (transitioning or self.first_frames < 2) {
+        const flipping = opsflip.moving();
+        if (transitioning or self.first_frames < 2 or flipping) {
             app.backdropChanged(self.out);
-            self.first_frames += 1;
+            if (self.first_frames < 2) self.first_frames += 1;
         }
-        return transitioning;
+        return transitioning or flipping;
     }
 };
 
