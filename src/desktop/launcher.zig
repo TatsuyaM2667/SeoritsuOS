@@ -130,12 +130,11 @@ fn danceMeta(dir: []const u8) ?*DanceMeta {
     return if (m.title != null or m.px != null) m else null;
 }
 
-const Action = enum { ai_chat, wallpaper, character, pomodoro, dance, clipboard, update, lock, face_enroll, hand_poses, hand_windows, hand_poses_only, logout, sleep, reboot, poweroff };
+const Action = enum { ai_chat, wallpaper, character, dance, clipboard, update, lock, face_enroll, hand_poses, hand_windows, hand_poses_only, logout, sleep, reboot, poweroff };
 const actions = [_]struct { a: Action, icon: []const u8, name: []const u8, desc: []const u8, keys: []const u8 }{
     .{ .a = .ai_chat, .icon = "\u{F0674}", .name = "AI チャット", .desc = "右から出るパネルで AI と話す(OpenAI・Claude・Gemini・DeepSeek・OpenRouter など。Super+C)", .keys = "ai chat gpt claude gemini mistral deepseek openrouter kimi chatto" },
     .{ .a = .wallpaper, .icon = "\u{F0E09}", .name = "壁紙", .desc = "壁紙を選ぶ", .keys = "wallpaper kabegami" },
     .{ .a = .character, .icon = "\u{F0004}", .name = "キャラクター", .desc = "3D のキャラクターを選ぶ・追加する・性格(動き方)を変える", .keys = "character kyarakuta 3d pmx mmd model hisho" },
-    .{ .a = .pomodoro, .icon = "\u{F13AB}", .name = "一緒に作業", .desc = "キャラクターと一緒に作業する(ポモドーロ)。もう一度選ぶと終わる", .keys = "pomodoro issho sagyou timer focus" },
     .{ .a = .dance, .icon = "\u{F075A}", .name = "ダンス", .desc = "曲に合わせてキャラクターを踊らせる(VMD と曲の入ったフォルダを選ぶ。>ダンス)", .keys = "dance dansu odoru vmd mmd motion music" },
     .{ .a = .clipboard, .icon = "\u{F014D}", .name = "クリップボードの履歴", .desc = "前にコピーした文字を選んで、もう一度コピーする(>クリップ)", .keys = "clipboard history kurippu rireki copy" },
     .{ .a = .update, .icon = "\u{F06B0}", .name = "アップデート", .desc = "パッケージと ame-shell を更新する(ame-update)", .keys = "update upgrade appudeto koushin" },
@@ -898,12 +897,6 @@ pub const Launcher = struct {
                     self.app.charpick.open();
                     return;
                 }
-                if (a == .pomodoro) {
-                    self.close();
-                    const ch = @import("character.zig");
-                    ch.pomodoro(self.app, !ch.pomodoroOn());
-                    return;
-                }
                 if (a != .ai_chat and a != .character and a != .lock and a != .face_enroll and a != .hand_poses and a != .hand_windows and a != .hand_poses_only and self.armed != a) {
                     // 取り返しのつかない操作は 2 回目の Enter で実行
                     self.armed = a;
@@ -932,7 +925,7 @@ pub const Launcher = struct {
                     .poweroff => if (!@import("character.zig").farewell(self.app, .poweroff)) sys.power(.poweroff),
                     // 端末で ame-update を実行(root のパスワードを聞かれることがあるので端末の中で)
                     .update => sys.spawnDetached("ame-terminal --title ame-update -e sh -c 'ame-update; echo; printf \"Enter で閉じます \"; read x'"),
-                    .wallpaper, .character, .pomodoro, .dance, .clipboard => {},
+                    .wallpaper, .character, .dance, .clipboard => {},
                 }
                 return;
             },
