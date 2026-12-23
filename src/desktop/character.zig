@@ -1133,7 +1133,7 @@ fn gesturePose(g: Gesture, base: Pose, d: f32) Pose {
             // 横の窓(ファイルマネージャー・エディタ)を操作する: 窓の方へ体を向け、右手を前へ伸ばして触れる。
             // エディタはペンを持って書く(手首を小さく動かす)。窓が閉じたら手を下ろす
             const on = ease(d / 0.5) * (1 - ease((d - st.gest_dur + 0.6) / 0.6));
-            if (drumOk() and stage.kind() == .terminal) { // 筒: 腕は drumPose が決める。ここは少し前へ傾くだけ
+            if (drumStage()) { // 筒: 腕は drumPose が決める。ここは少し前へ傾くだけ
                 p.upper[0] -= 0.05 * on;
                 return p;
             }
@@ -2486,11 +2486,16 @@ fn drumOk() bool {
     return true;
 }
 
-/// 筒を出すか: 端末の窓が出るとき(OS の見回り・AI の作業)と、長いコマンドを走らせている間
+/// いまの操作を、横の窓ではなく筒で見せるか(端末と、小さなファイルマネージャー)
+fn drumStage() bool {
+    return drumOk() and (stage.kind() == .terminal or stage.isMini());
+}
+
+/// 筒を出すか: 端末の窓が出るとき(OS の見回り・AI の作業)・ファイルの操作と、長いコマンドを走らせている間
 fn drumWanted() bool {
     if (st != &st_main or dancing() or !drumOk()) return false;
     if (st.desk != null) return st.mode == .task and st.task.active;
-    return stage.active(st.time) and stage.kind() == .terminal;
+    return stage.active(st.time) and drumStage();
 }
 
 /// 体に対する筒の置き方(モデルの座標): 指先がゆとりをもって届く半径・胸の高さ
@@ -2914,7 +2919,7 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         // 攻撃は画面の真ん中(通知・エラーの出る側)へ体を向けて、そちらへ打つ(こちらへ向けて打たないように)
         if (st.gest == .strike) face = if (st.walk_x < (xmin + xmax) / 2 - H * 0.03) -1.2 else 1.2;
         // 横の窓(ファイルマネージャー・エディタ)を操作する間は、窓の方へ体を向ける(顔は見えるくらいに)
-        if (st.gest == .operate) face = if (drumOk() and stage.kind() == .terminal) 0 else -0.85 * st.stage_side;
+        if (st.gest == .operate) face = if (drumStage()) 0 else -0.85 * st.stage_side;
         const before = st.facing;
         turnTo(&st.facing, &st.turn.facing, face, if (st.own_glide) 1.4 else 2, dt);
         if (!st.own_glide) st.phase += @abs(st.facing - before) * 2.0;
@@ -3431,7 +3436,11 @@ fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, mode
     c.glDepthFunc(c.GL_LEQUAL);
     c.glEnable(c.GL_BLEND);
     c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
-    if (desk_props) drawProps(0, vp, model, cam.eye);
+    if (desk_props) { // 薄れている間は奥行きを書かない(消えかけのピアノが、体に穴をあけて見えるので)
+        if (st.chair < 0.9) c.glDepthMask(c.GL_FALSE);
+        drawProps(0, vp, model, cam.eye);
+        c.glDepthMask(c.GL_TRUE);
+    }
     drawFx(0, vp, cam.eye);
     if (cyl) |pl| drum.draw(true, vp, cam.eye, pl, theme.accent(app), .{ @floatFromInt(fw), @floatFromInt(fh) });
     c.glUseProgram(st.prog);
@@ -3598,7 +3607,7 @@ pub fn draw(app: *App, out: *Output, pw: c_int, ph: c_int, ptr: ?[2]f32, cv: ?*g
         st.hit_out = out;
     }
     // 横の窓(擬似的なファイルマネージャー・エディタ): 体の横、画面の真ん中の側に。右手の指先から光の線を引く
-    if (cv) |canvas| if (stage.active(st.time) and !dancing() and !(drumOk() and stage.kind() == .terminal)) {
+    if (cv) |canvas| if (stage.active(st.time) and !dancing() and !drumStage()) {
         const W = @as(f32, @floatFromInt(pw)) / sc;
         const Hs = @as(f32, @floatFromInt(ph)) / sc;
         const cx = st.hit[0] + st.hit[2] / 2;
@@ -3836,7 +3845,7 @@ pub fn act(app: *App, cwd: ?[]const u8, line: []const u8) void {
     st.app = app;
     if (!hasModel(app) or st.loaded == null or st.desk != null) return;
     if (st.gest == .strike or st.gest == .peek or motionOn()) return; // 打ち払う・覗き込む・踊る途中は邪魔しない(ピアノは片付けて窓へ)
-    if (!stage.begin(ach.shellact.classify(line), cwd orelse return, line, st.time)) return;
+    if (!stage.begin(ach.shellact.classify(line), cwd orelse return, line, st.time, drumOk() and st == &st_main)) return;
     st.walking = false;
     st.stride = 0;
     startGesture(.operate, st.time);

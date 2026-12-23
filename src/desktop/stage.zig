@@ -3,6 +3,7 @@
 //     ファイル(cd・ls・rm・mv・cp・mkdir・git): フォルダを引き出して開き、ページをめくって中身を探す。
 //       cd は行き先に触れてフォルダを閉じ、行き先のフォルダを引き出す / rm は名前に線を引いて消す /
 //       mv・cp は項目を持ち上げて運ぶ / mkdir・touch は新しい名前を書き込む / git commit・push はページが光って送られる
+//       (指の骨のあるモデルでは、この窓の代わりに筒のパネルの小さなファイルマネージャー: mini、filer.zig、lib/filer.zig)
 //     エディタ(vim など): そのファイルを紙に開き、ペンで 1 行ずつ書き直す。閉じたら読み直し、変わった行を光らせる
 //     端末: 実行するコマンドをペンで書き、出力が下に出る(AI のツール呼び出し・キャラクター自身が OS を見回るコマンド)
 //   カーネル: /proc の数(文脈の切り替え・割り込み・プロセスの生成の 1 秒あたり、負荷、メモリ)と、起動したプロセス
@@ -15,6 +16,7 @@ const theme = @import("../gfx/theme.zig");
 const anim = @import("../gfx/anim.zig");
 const App = @import("../core/app.zig").App;
 const lib = @import("ame-character");
+const filer = @import("ame_lib").filer;
 const Color = anim.Color;
 
 const MAX = 24;
@@ -185,6 +187,9 @@ const State = struct {
     args: [4][NAME]u8 = undefined,
     arg_lens: [4]u8 = undefined,
     nargs: usize = 0,
+    /// 筒の「ファイル」のパネルで見せる(横の窓は描かない)
+    mini: bool = false,
+    plan: filer.Plan = .{},
     /// エディタ: ファイルの場所・前と後の中身
     file: [512]u8 = undefined,
     file_len: usize = 0,
@@ -215,7 +220,7 @@ pub fn active(t: f32) bool {
     if (!s.on) return false;
     if (s.monitor and s.closing_t == 0 and t > @max(s.monitor_end, s.free_t) + 1.2) s.closing_t = t; // 見回りを終えた
     // 終わったあとも、端末で作業している間は開いたまま(閉じるのは close: 端末・エディタ以外の窓へ移ったとき)
-    if (s.kind != .terminal and s.end_t > 0 and s.closing_t == 0 and t - s.end_t > AFTER) s.closing_t = t; // 終わって少ししたら片付ける(OS の見回りに戻る)
+    if (s.kind != .terminal and s.end_t > 0 and s.closing_t == 0 and t - s.end_t > after()) s.closing_t = t; // 終わって少ししたら片付ける(OS の見回りに戻る)
     if (s.closing_t > 0 and t - s.closing_t > 0.4) s.on = false;
     if (s.end_t == 0 and s.kind == .files and t - s.t0 > 8) s.on = false; // 終わりを送らない古いシェル
     if (!(s.kind != .files and s.end_t == 0) and t - @max(s.t0, s.end_t) > KEEP) s.on = false; // エディタを開いている間は別。何も打たないまま長くたった(窓の切り替えが分からない River 0.3 など)
@@ -315,7 +320,9 @@ pub fn openedAt() f32 {
 }
 
 /// コマンドが終わってから、窓を出しておく長さ(秒)
-const AFTER = 8;
+fn after() f32 {
+    return if (s.mini) 2.2 else 8;
+}
 
 /// 何も打たないまま開いておく長さ(秒)
 const KEEP = 30 * 60;
@@ -337,7 +344,7 @@ fn pulse(d: f32, at: f32) f32 {
 }
 
 fn lingerAfterEnd() f32 {
-    return if (s.kind == .editor) 3.2 else 2.8;
+    return if (s.mini) after() - 0.65 else if (s.kind == .editor) 3.2 else 2.8; // 手を下ろし終えたら、筒の作業へ
 }
 
 /// フォルダを開いてから、目当ての項目のページまでめくり、ペンで触れるまで(秒)
@@ -365,9 +372,63 @@ fn wantPage(L: *const Listing) usize {
     return if (s.op == .list) pages(L) - 1 else 0;
 }
 
-/// 演技を始める(コマンドの前)。cwd: 端末の今のフォルダ
-pub fn begin(op: lib.shellact.Act, cwd: []const u8, line: []const u8, t: f32) bool {
+/// 小さなファイルマネージャーの今の様子。d: 開いてからの秒、e: コマンドの結果が出てからの秒(まだなら −1)
+pub const Mini = struct { plan: *const filer.Plan, d: f32, e: f32, ok: bool, cwd: []const u8, next: []const u8, label: []const u8 };
+
+/// 小さなファイルマネージャーを出していれば、その様子
+pub fn mini(t: f32) ?Mini {
+    if (!isMini() or !active(t) or s.closing_t > 0) return null;
+    return .{
+        .plan = &s.plan,
+        .d = t - s.t0,
+        .e = if (s.end_t > 0 and t >= s.end_t) t - s.end_t else -1,
+        .ok = s.ok,
+        .cwd = s.cur.path(),
+        .next = s.next.path(),
+        .label = if (s.op == .create) (if (s.plan.held.dir) "mkdir" else "touch") else opLabel(),
+    };
+}
+
+pub fn isMini() bool {
+    return s.on and s.mini;
+}
+
+/// 端末の今のフォルダ(ふだん筒の「ファイル」に映すもの)。何も打っていなければホーム
+var folder: Listing = .{};
+
+pub fn folderPath() []const u8 {
+    if (folder.dir_len == 0) folder.load(std.posix.getenv("HOME") orelse "/");
+    return folder.path();
+}
+
+pub fn folderItems(out: []filer.Item) []filer.Item {
+    return itemsOf(&folder, out);
+}
+
+/// cd の行き先の中身
+pub fn miniNext(out: []filer.Item) []filer.Item {
+    return itemsOf(&s.next, out);
+}
+
+fn itemsOf(L: *const Listing, out: []filer.Item) []filer.Item {
+    const n = @min(L.n, out.len);
+    for (out[0..n], 0..) |*x, i| x.* = filer.Item.init(L.name(i), L.is_dir[i]);
+    return out[0..n];
+}
+
+/// 引数がフォルダか(開いて中は見ない)
+fn isDir(cwd: []const u8, p: []const u8) bool {
+    if (p.len == 0) return false;
+    var d = std.fs.openDirAbsolute(cwd, .{}) catch return false;
+    defer d.close();
+    const st = d.statFile(p) catch return false;
+    return st.kind == .directory;
+}
+
+/// 演技を始める(コマンドの前)。cwd: 端末の今のフォルダ。small: 筒の「ファイル」のパネルで見せる(git の送信とエディタは横の窓)
+pub fn begin(op: lib.shellact.Act, cwd: []const u8, line: []const u8, t: f32, small: bool) bool {
     if (op == .none or cwd.len == 0 or cwd[0] != '/') return false;
+    const was_open = isMini() and s.closing_t == 0;
     s = .{ .on = true, .op = op, .t0 = t, .kind = if (op == .write) .editor else .files };
     // 引数: 2 語目から(- で始まるもの・git の副コマンドは飛ばす)
     var it = std.mem.tokenizeAny(u8, line, " \t");
@@ -404,6 +465,13 @@ pub fn begin(op: lib.shellact.Act, cwd: []const u8, line: []const u8, t: f32) bo
         s.before.load(s.file[0..s.file_len]);
         s.after = s.before;
     } else s.cur.load(cwd);
+    if (small) if (std.meta.stringToEnum(filer.Op, @tagName(op))) |o| {
+        const args = filer.parse(line);
+        var buf: [MAX]filer.Item = undefined;
+        s.plan = filer.plan(o, args, itemsOf(&s.cur, &buf), isDir(cwd, args.first), isDir(cwd, args.last));
+        s.mini = true;
+        if (was_open) s.t0 = t - filer.OPEN - 0.2; // 続けて打った: 開いたまま次の操作へ
+    };
     // 終わりが先に届いていた(0.7 秒以内)
     if (t - early.t < 0.7) {
         early.t = -100;
@@ -432,7 +500,7 @@ pub fn end(cwd: ?[]const u8, ok: bool, t: f32) void {
         early.t = t;
         return;
     }
-    s.end_t = @max(t, s.t0 + touchTime() + 0.5); // 触れてから切り替える
+    s.end_t = @max(t, s.t0 + if (s.mini) filer.releaseAt(&s.plan) + 0.05 else touchTime() + 0.5); // 触れてから切り替える
     s.ok = ok;
     if (s.kind == .editor) {
         s.after.load(s.file[0..s.file_len]);
@@ -441,6 +509,7 @@ pub fn end(cwd: ?[]const u8, ok: bool, t: f32) void {
     const d = cwd orelse s.cur.path();
     if (d.len == 0 or d[0] != '/') return;
     s.next.load(d);
+    folder = s.next;
     s.has_next = true;
 }
 
@@ -892,7 +961,7 @@ test "フォルダを読み、cd の行き先へ切り替え、エディタで�
     try tmp.dir.writeFile(.{ .sub_path = ".hidden", .data = "" });
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     const root = try tmp.dir.realpath(".", &pb);
-    try tt.expect(begin(.open, root, "cd src", 0));
+    try tt.expect(begin(.open, root, "cd src", 0, false));
     try tt.expectEqual(@as(usize, 2), s.cur.n); // 隠しファイルは出さない
     try tt.expectEqualStrings("src", s.cur.name(0)); // フォルダが先
     try tt.expect(isArg("src"));
@@ -901,12 +970,12 @@ test "フォルダを読み、cd の行き先へ切り替え、エディタで�
     end(sub, true, 1);
     try tt.expect(s.has_next and s.next.n == 0);
     // エディタ: 2 行目を書き直す
-    try tt.expect(begin(.write, root, "nvim b.txt", 0));
+    try tt.expect(begin(.write, root, "nvim b.txt", 0, false));
     try tt.expectEqual(@as(usize, 3), s.before.n);
     try tmp.dir.writeFile(.{ .sub_path = "b.txt", .data = "one\nTWO\n" });
     end(null, true, 5);
     try tt.expectEqual(@as(usize, 1), changedCount());
-    try tt.expect(!begin(.write, "relative", "vim x", 0)); // 端末の場所が分からないときはしない
+    try tt.expect(!begin(.write, "relative", "vim x", 0, false)); // 端末の場所が分からないときはしない
 }
 
 /// Claude Code の PreToolUse の JSON から、端末に書く 1 行(Bash はコマンド、ほかは「道具 対象」)。

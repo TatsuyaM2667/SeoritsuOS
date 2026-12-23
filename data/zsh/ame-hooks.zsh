@@ -1,4 +1,4 @@
-# ame-shell のキャラクターに、端末で打ったコマンドを知らせる(cd・rm などで横にファイルマネージャーを開いて操作する・長いコマンドの間は手前で作業する)。
+# ame-shell のキャラクターに、端末で打ったコマンドを知らせる(cd・mv・rm などで筒の「ファイル」のパネルを指で操作する・長いコマンドの間は手前で作業する)。
 # 自分の ~/.zshrc を使う端末(kuraokami など)では、~/.zshrc に次の 1 行を足す:
 #   [[ -r /usr/local/share/ame-shell/zsh/ame-hooks.zsh ]] && source /usr/local/share/ame-shell/zsh/ame-hooks.zsh
 (( ${+_ame_hooks} )) && return  # 2 回読んでも 1 回だけ

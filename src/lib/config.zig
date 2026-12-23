@@ -175,7 +175,7 @@ pub const Config = struct {
     char_model: Str = .{},
     /// キャラクターのいるワークスペース(1〜9。0 で使わない・CHAR_ALL = どのワークスペースにもついてくる)
     char_workspace: u8 = CHAR_ALL,
-    char_side: CharSide = .right,
+    char_side: CharSide = .center,
     /// 大きさの倍率(1 で全身が画面の高さの 9 割)
     char_scale: f32 = 0.75,
     /// 画面の中を歩き回る
@@ -555,7 +555,7 @@ fn apply(cfg: *Config, sec: []const u8, key: []const u8, val: []const u8, diag: 
                 cfg.char_workspace = @intFromFloat(std.math.clamp(n, 0, 9));
             } else ok = false;
         } else if (eq(u8, key, "side")) {
-            cfg.char_side = if (eq(u8, val, "left")) .left else if (eq(u8, val, "center")) .center else .right;
+            cfg.char_side = if (eq(u8, val, "left")) .left else if (eq(u8, val, "right")) .right else .center;
         } else if (eq(u8, key, "scale")) {
             if (num(val)) |n| cfg.char_scale = std.math.clamp(n, 0.3, 3) else ok = false;
         } else if (eq(u8, key, "look")) {

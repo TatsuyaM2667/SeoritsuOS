@@ -1,10 +1,11 @@
-// OS の中で動いている処理を、キャラクターを囲む筒で見せる: 8 枚の曲がったパネル(CPU・プロセス・メモリ・ディスク・通信・ビルド・
+// OS の中で動いている処理を、キャラクターを囲む筒で見せる: 9 枚の曲がったパネル(CPU・プロセス・メモリ・ファイル・ディスク・通信・ビルド・
 // シェル・カーネル)と、筒の内側の琴の糸(1 本 = 使っているタグ)。キャラクターが指で回し・押し・めくり、糸をはじく
 // (手の動きは lib/drum.zig、起きたことから次の動きを決めるのは lib/cue.zig、腕と指の骨は character.zig)。
 //   * 出来事: 見えている間だけ。タグは前のコマとの差、窓は WM から、プロセスは 1 秒ごとの一覧の差、負荷は 5 秒の平均
 //   * 値: 見えている間だけ、1 秒ごとに読む(プロセスの CPU 時間は、1 コマに 40 個ずつに分けて)
 //   * 鍵盤: ときどき両手で、OS の値を読むコマンドを打つ(sys.probes。結果も本物で、シェルのパネルにも残る)
-//   * 絵: 12 マス(8 枚 + めくった裏の詳しい 1 枚 + ひらいた窓の札 + 糸の番号 + 鍵盤)のテクスチャに、値が変わったときだけ描く。それを曲がった面に貼る
+//   * ファイル: 端末で cd・mv・mkdir などを打つと、「ファイル」のパネルが正面に来て、指でタップ・ドラッグして操作する(filer.zig)
+//   * 絵: 13 マス(9 枚 + めくった裏の詳しい 1 枚 + ひらいた窓の札 + 糸の番号 + 鍵盤)のテクスチャに、値が変わったときだけ描く。それを曲がった面に貼る
 //   * 重なり: 奥の面 → 体 → 手前の面 の順に描く(半透明でも並べ替えがいらない)
 const std = @import("std");
 const c = @import("../c.zig");
@@ -17,16 +18,19 @@ const stage = @import("stage.zig");
 const lib = @import("ame_lib").drum;
 const cue = @import("ame_lib").cue;
 const rails = @import("rails.zig");
+const files = @import("ame_lib").filer;
+const filer = @import("filer.zig");
 const Color = anim.Color;
 
 const CW = 320;
 const CH = 240;
 const GRID = 4;
-const ROWS = 3;
+const ROWS = 4;
 /// 札と、糸の番号のマス
 const CARD = lib.N + 1;
 const NUMS = lib.N + 2;
 const KEYS = lib.N + 3;
+const FILES = @intFromEnum(lib.Panel.files);
 /// 札が出ている秒
 const CARD_T: f32 = 4.2;
 /// 新しいプロセスを「重い」とみなす CPU の使用率(%)
@@ -91,6 +95,17 @@ const State = struct {
     typed: usize = 0,
     probe_i: usize = 0,
     keys_dirty: bool = false,
+    /// 小さなファイルマネージャー: 今の様子・使う手と、なめらかに追う指先
+    fm: ?stage.Mini = null,
+    fm_side: f32 = -1,
+    fm_goal: [3]f32 = .{ 0, 0, -0.86 },
+    fm_reach: f32 = 0,
+    fm_was: bool = false,
+    fm_frame: files.Frame = undefined,
+    /// 途中でやめた手(腕をすっと戻す)
+    rest: lib.Hand = .{},
+    rest_side: f32 = 0,
+    rest_t: f32 = -100,
     load5: [5]f32 = .{0} ** 5,
     load_n: usize = 0,
     /// 押し込み(パネルごと)・めくり(0 = 表 … 1 = 裏)と、めくっているパネル
@@ -155,6 +170,7 @@ pub fn weight() f32 {
 /// いまの手(操作していなければ null)。side: 右手 −1・左手 +1
 pub const Now = struct { side: f32, hand: lib.Hand };
 pub fn hand() ?Now {
+    if (s.fm_reach > 0.001) return .{ .side = s.fm_side, .hand = fmHand() };
     const op = s.op orelse return null;
     const fixed = lib.handOf(op) orelse s.side;
     const side: f32 = if (fixed == 0) -1 else fixed;
@@ -165,6 +181,15 @@ pub fn hand() ?Now {
 
 /// その側の手(使っていなければ null)
 pub fn handOf(side: f32) ?lib.Hand {
+    if (s.fm_reach > 0.001 and side == s.fm_side) return fmHand();
+    if (side == s.rest_side and s.t - s.rest_t < 0.35) {
+        var r = s.rest;
+        const k = 1 - lib.ease((s.t - s.rest_t) / 0.35);
+        r.reach *= k;
+        r.shoulder *= k;
+        r.contact = false;
+        return r;
+    }
     const op = s.op orelse return null;
     const fixed = lib.handOf(op) orelse s.side;
     if (fixed != 0 and fixed != side) return null;
@@ -177,6 +202,78 @@ pub fn handOf(side: f32) ?lib.Hand {
         h.th = std.math.atan2(g[0], -g[2]);
     }
     return h;
+}
+
+/// 小さなファイルマネージャーを触っている手
+fn fmHand() lib.Hand {
+    const g = s.fm_goal;
+    return .{
+        .reach = s.fm_reach,
+        .shoulder = s.fm_reach,
+        .look = s.fm_reach,
+        .th = std.math.atan2(g[0], -g[2]),
+        .contact = s.fm != null and s.fm_frame.touch,
+        .shape = if (s.fm != null and s.fm_frame.held) .pinch else .point,
+        .goal = g,
+        .dir = .{ 0, 0.05, -1 },
+        .pitch = -0.28 + 0.3 * g[1],
+    };
+}
+
+/// 「ファイル」のパネルの、正面からのずれ(回ってくる途中は、正面の近くで待つ)
+fn fmTurn() f32 {
+    return std.math.clamp(s.spin.angle(FILES), -0.25, 0.25);
+}
+
+/// 絵の座標 → 指先の行き先(筒の半径を 1、真ん中を原点に)。lift: 面からの離れ 0 … 1
+fn fmPoint(at: [2]f32, lift: f32) [3]f32 {
+    const th = (at[0] / files.W - 0.5) * width() + fmTurn();
+    const r = 0.99 - 0.13 * lift;
+    return .{ r * @sin(th), (0.5 - at[1] / files.H) * height(1), -r * @cos(th) };
+}
+
+/// 指先の、絵の座標
+fn fmFinger() [2]f32 {
+    const g = s.fm_goal;
+    return .{ ((std.math.atan2(g[0], -g[2]) - fmTurn()) / width() + 0.5) * files.W, (0.5 - g[1] / height(1)) * files.H };
+}
+
+/// 小さなファイルマネージャーの 1 コマ
+fn fmStep(dt: f32, t: f32) void {
+    s.fm = stage.mini(t);
+    var up = false;
+    if (s.fm) |m| {
+        const f = files.frame(m.plan, m.d);
+        s.fm_frame = f;
+        const side = m.plan.side();
+        if (s.op != null or side != s.fm_side) {
+            // していた動きをやめる: 使う手はそこから続け、もう片方は下ろす
+            var from: ?lib.Hand = null;
+            for ([_]f32{ -1, 1 }) |k| if (handOf(k)) |h0| {
+                var h = h0;
+                if (h.goal == null) h.goal = .{ 0.98 * @sin(h.th), 0, -0.98 * @cos(h.th) };
+                if (k == side) from = h else {
+                    s.rest = h;
+                    s.rest_side = k;
+                    s.rest_t = t;
+                }
+            };
+            s.op = null;
+            s.fm_side = side;
+            s.fm_reach = if (from) |h| h.reach else 0;
+            if (from) |h| s.fm_goal = h.goal.?;
+        }
+        up = f.hand and !s.quiet;
+        const to = fmPoint(f.at, f.lift);
+        const k = if (s.fm_reach < 0.02) 1 else 1 - @exp(-dt * 18);
+        for (&s.fm_goal, to) |*g, x| g.* += (x - g.*) * k;
+        // 筒を回して、「ファイル」を正面へ。めくってあれば表に戻す
+        s.spin.a -= s.spin.angle(FILES) * (1 - @exp(-dt * 7 * lib.ease(m.d / 0.3 + 0.1)));
+        s.spin.v = 0;
+        s.turned = @max(0, s.turned - dt * 2.5);
+    } else if (s.fm_was) s.dirty = true;
+    s.fm_was = s.fm != null;
+    s.fm_reach += (@as(f32, if (up) 1 else 0) - s.fm_reach) * (1 - @exp(-dt * @as(f32, if (up) 9 else 7)));
 }
 
 /// 糸のどこに触るか(左右 −1 … 1)
@@ -320,6 +417,7 @@ pub fn step(in: In) void {
     scan();
     strings(in);
     rails.step(s.core[0..s.ncore], dt, t, in.quiet);
+    fmStep(dt, t);
 
     if (s.op) |op| {
         const d = t - s.op_t;
@@ -351,7 +449,7 @@ pub fn step(in: In) void {
         }
     }
     if (on and s.vis >= 1) {
-        const busy = s.op != null;
+        const busy = s.op != null or s.fm != null or s.fm_reach > 0.02;
         if (s.cues.next(busy, t)) |q| {
             s.now = q;
             if (in.quiet) hit(q.op) else begin(q.op);
@@ -365,7 +463,7 @@ pub fn step(in: In) void {
         };
     }
     const holding = if (s.op == .spin) s.was_contact else false;
-    if (!holding) s.spin.step(dt);
+    if (!holding and s.fm == null) s.spin.step(dt);
     if (s.op == .spin and s.turned > 0) s.turned = @max(0, s.turned - dt * 2); // 裏のまま回したら、表へ戻す
     for (&s.press, 0..) |*p, i| {
         const to: f32 = if ((s.op == .press or s.op == .tap) and s.was_contact and i == s.sel and (s.op == .press or @mod(s.tap + 0.1, 0.5) < 0.2)) 1 else 0;
@@ -409,7 +507,7 @@ fn width() f32 {
     return lib.STEP * 0.92;
 }
 
-/// 見えなくなった: 絵のテクスチャ(4MB)を返す。値は次に出たときに読み直す
+/// 見えなくなった: 絵のテクスチャ(5MB)を返す。値は次に出たときに読み直す
 fn hide() void {
     if (s.atlas.tex != 0) {
         c.glDeleteFramebuffers(1, &s.atlas.fbo);
@@ -428,6 +526,8 @@ fn hide() void {
     s.npid = 0;
     s.cur = 0;
     s.forced = null;
+    s.fm = null;
+    s.fm_reach = 0;
     s.card.t = -100;
     s.load_n = 0;
     for (&s.strings) |*x| x.* = .{};
@@ -562,8 +662,9 @@ fn insert(list: []Proc, n: *usize, p: Proc) void {
 
 /// 中身の絵を描き直す(値が変わったときだけ)。体を描く前に呼ぶ
 pub fn prepare(app: *App, task: Task) void {
-    if (!visible() or (!s.dirty and !s.keys_dirty and s.atlas.tex != 0)) return;
-    const only = !s.dirty and s.atlas.tex != 0; // 1 字打つごとには、鍵盤のマスだけ
+    if (!visible() or (!s.dirty and !s.keys_dirty and s.fm == null and s.atlas.tex != 0)) return;
+    // 1 字打つごと・ファイルを運ぶ間は、そのマスだけ
+    const only: ?usize = if (s.dirty or s.atlas.tex == 0 or (s.keys_dirty and s.fm != null)) null else if (s.fm != null) FILES else KEYS;
     s.dirty = false;
     s.keys_dirty = false;
     s.atlas.ensure(CW * GRID, CH * ROWS);
@@ -580,25 +681,27 @@ pub fn prepare(app: *App, task: Task) void {
     c.glViewport(0, 0, s.atlas.w, s.atlas.h);
     c.glDisable(c.GL_DEPTH_TEST);
     c.glClearColor(0, 0, 0, 0);
-    if (only) {
+    if (only) |k| {
         c.glEnable(c.GL_SCISSOR_TEST);
-        c.glScissor(KEYS % GRID * CW, (ROWS - 1 - KEYS / GRID) * CH, CW, CH);
+        c.glScissor(@intCast(k % GRID * CW), @intCast((ROWS - 1 - k / GRID) * CH), CW, CH);
     }
     c.glClear(c.GL_COLOR_BUFFER_BIT);
     c.glDisable(c.GL_SCISSOR_TEST);
-    for (if (only) KEYS else 0..KEYS + 1) |i| {
+    for (only orelse 0..if (only) |k| k + 1 else KEYS + 1) |i| {
         cv.save();
         cv.translate(@floatFromInt(i % GRID * CW), @floatFromInt(i / GRID * CH));
         cv.setClip(0, 0, CW, CH);
         switch (i) {
             CARD => card(app, cv),
             KEYS => keys(app, cv),
+            FILES => if (s.fm) |m| filer.draw(app, cv, m, if (s.quiet) null else fmFinger()) else filer.rest(app, cv, false),
+            lib.N => if (s.detail == FILES) filer.rest(app, cv, true) else cell(app, cv, @enumFromInt(s.detail), true, task),
             NUMS => for (0..lib.STRINGS) |k| {
                 var b: [2]u8 = undefined;
                 const n = std.fmt.bufPrint(&b, "{d}", .{k + 1}) catch "";
                 _ = cv.text(@as(f32, @floatFromInt(k % 3)) * CW / 3 + CW / 6, @as(f32, @floatFromInt(k / 3)) * CH / 3 + 56, 44, theme.text(app), n, .{ .alignment = .center, .bold = true });
             },
-            else => cell(app, cv, @enumFromInt(if (i < lib.N) i else s.detail), i == lib.N, task),
+            else => cell(app, cv, @enumFromInt(i), false, task),
         }
         cv.setClip(0, 0, 0, 0);
         cv.restore();
@@ -669,6 +772,7 @@ fn cell(app: *App, cv: *gfx.Canvas, p: lib.Panel, detail: bool, task: Task) void
         .build => "ビルド",
         .shell => "シェル",
         .kernel => "カーネル",
+        .files => unreachable, // filer.zig
     };
     cv.rect(16, 20, 4, 20, 2, acc);
     _ = cv.text(28, 38, 20, fg, title, .{ .bold = true });
@@ -679,7 +783,7 @@ fn cell(app: *App, cv: *gfx.Canvas, p: lib.Panel, detail: bool, task: Task) void
         .disk => if (s.disk_was == null) "—" else bytes(&b, s.rd.last() + s.wr.last()),
         .net => if (s.net_was == null) "—" else bytes(&b, s.rx.last() + s.tx.last()),
         .build => if (task.active) std.fmt.bufPrint(&b, "{d}:{d:0>2}", .{ task.secs / 60, task.secs % 60 }) catch "" else "",
-        .shell => "",
+        .shell, .files => "",
         .kernel => std.fmt.bufPrint(&b, "{d:.2}", .{s.k.load[0]}) catch "",
     };
     _ = cv.text(CW - 16, 40, 26, acc, big, .{ .alignment = .right, .bold = true });
@@ -702,6 +806,7 @@ fn cell(app: *App, cv: *gfx.Canvas, p: lib.Panel, detail: bool, task: Task) void
             return;
         },
         .proc => return procs(cv, s.top[0..s.ntop], 62, 17, 13, fg, acc),
+        .files => {},
         .shell, .kernel => return stage.drawLines(cv, if (p == .shell) .shell else .kern, body, 11.5, fg, acc, s.t),
         .build => {},
     };
@@ -754,6 +859,7 @@ fn cell(app: *App, cv: *gfx.Canvas, p: lib.Panel, detail: bool, task: Task) void
             }
             procs(cv, s.building[0..s.nbuild], 122, 25, 15, fg, second);
         },
+        .files => {}, // filer.zig が描く
         .shell => stage.drawLines(cv, .shell, body, 14, fg, acc, s.t),
         .kernel => {
             const rows = [_]struct { []const u8, f32 }{ .{ "切り替え", s.ctxt }, .{ "割り込み", s.intr }, .{ "プロセス生成", s.forks } };
@@ -874,6 +980,11 @@ pub fn draw(back: bool, vp: [16]f32, eye: [3]f32, pl: Place, acc: Color, view: [
         var rip: [6 * 3]f32 = .{ 0, 0, 100 } ** 6;
         for (s.ripples, 0..) |rp, k| if (rp.panel == i) {
             rip[k * 3 ..][0..3].* = .{ rp.u, rp.v, s.t - rp.t };
+        };
+        // ファイルを運ぶ間は、手が近くても字とアイコンをあまり薄くしない
+        c.glUniform2f(loc(P, "u_touch"), h_now.reach * @as(f32, if (i == FILES and s.fm != null) 0.45 else 1), if (h_now.contact) 1 else 0);
+        if (i == FILES) if (s.fm) |m| for (files.touches(m.plan, m.d), 0..) |q, k| if (q) |x| {
+            rip[k * 3 ..][0..3].* = .{ x.at[0] / files.W - 0.5, x.at[1] / files.H, x.age * 1.6 };
         };
         c.glUniform3fv(loc(P, "u_rip"), 6, &rip);
         c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, (SEG + 1) * 2);
@@ -1029,7 +1140,7 @@ const str_vs =
     \\    float h = 0.075 * u_mid.w * u_vp[1][1];
     \\    gl_Position.xy += vec2((a.x * 1.33 - 0.6) * h * u_view.y / u_view.x, a.y * h);
     \\    vec2 c = vec2(float(i % 3), float(i / 3));
-    \\    v_q = vec2((2.0 + (c.x + a.x + 0.5) / 3.0) / 4.0, 1.0 - (2.0 + (c.y + 0.5 - a.y) / 3.0) / 3.0);
+    \\    v_q = vec2((3.0 + (c.x + a.x + 0.5) / 3.0) / 4.0, 1.0 - (2.0 + (c.y + 0.5 - a.y) / 3.0) / 4.0);
     \\    return;
     \\  }
     \\  float u = a.x * 2.0;
@@ -1112,7 +1223,7 @@ const fs =
     \\  vec2 q = clamp(px - push, -SZ * 0.5, SZ * 0.5);
     \\  vec2 uv = q / SZ + 0.5;
     \\  // 絵は上が 1(描く先の縦の向き)。マスは上の段から並ぶ
-    \\  vec4 t = texture(u_tex, vec2((u_cell.x + uv.x) / 4.0, 1.0 - (u_cell.y + 1.0 - uv.y) / 3.0));
+    \\  vec4 t = texture(u_tex, vec2((u_cell.x + uv.x) / 4.0, 1.0 - (u_cell.y + 1.0 - uv.y) / 4.0));
     \\  // 角: 星の海は丸く、朱鏡は四角く
     \\  float rad = mix(16.0, 0.0, u_ops);
     \\  vec2 k = abs(px) - (SZ * 0.5 - rad - 1.0);

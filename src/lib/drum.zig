@@ -1,11 +1,11 @@
-// キャラクターを囲む筒(8 枚の曲がったパネル)の計算と、OS の値の読み取り。画面にも OS にも触れない。
+// キャラクターを囲む筒(9 枚の曲がったパネル)の計算と、OS の値の読み取り。画面にも OS にも触れない。
 // 角度 θ は体の軸のまわり。0 = 正面(カメラの側、−Z)、+ で画面の右(+X)へ。
 const std = @import("std");
 
-pub const N = 8;
+pub const N = 9;
 pub const STEP: f32 = std.math.tau / @as(f32, N);
 
-pub const Panel = enum(u3) { cpu, proc, mem, disk, net, build, shell, kernel };
+pub const Panel = enum(u4) { cpu, proc, mem, files, disk, net, build, shell, kernel };
 
 /// 筒の回り: 指が触れている間は指と一緒に、離すと勢いで滑り、近いパネルが正面に来て止まる
 pub const Spin = struct {
