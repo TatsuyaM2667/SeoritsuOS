@@ -188,8 +188,6 @@ pub const Config = struct {
     char_chatter: bool = true,
     char_interact: bool = true,
     char_ai: bool = true,
-    /// 音楽が鳴っている間、グランドピアノを弾く
-    char_piano: bool = true,
     /// 揺れ物(髪・ベール・スカート)を物理で揺らし、脚や体に埋まらないように押し出す
     char_sway: bool = true,
 };
@@ -564,11 +562,9 @@ fn apply(cfg: *Config, sec: []const u8, key: []const u8, val: []const u8, diag: 
             cfg.char_walk = boolean(val) orelse true;
         } else if (eq(u8, key, "companion")) {
             cfg.char_companion = boolean(val) orelse true;
-        } else if (eq(u8, key, "piano")) {
-            cfg.char_piano = boolean(val) orelse true;
         } else if (eq(u8, key, "ripple")) {
             cfg.char_ripple = boolean(val) orelse true;
-        } else if (eq(u8, key, "follow") or eq(u8, key, "pomodoro")) {
+        } else if (eq(u8, key, "follow") or eq(u8, key, "pomodoro") or eq(u8, key, "piano")) {
             // なくなった機能(前の見本の設定に入っていたので、書いてあっても読み飛ばす)
         } else if (eq(u8, key, "chatter")) {
             cfg.char_chatter = boolean(val) orelse true;
@@ -637,10 +633,10 @@ test "ガラスの質感" {
     try std.testing.expectEqual(@as(f32, 0), parse("theme {\n  glass bogus\n}\n", .{}, &d).glass_frost);
 }
 
-test "キャラクターの機能の切り替え(なくなった follow・pomodoro は読み飛ばす)" {
+test "キャラクターの機能の切り替え(なくなった follow・pomodoro・piano は読み飛ばす)" {
     var d = Diag{};
     const cfg = parse("character {\n  companion off\n  ripple off\n  follow off\n  piano off\n  pomodoro 50/10\n}\n", .{}, &d);
-    try std.testing.expect(!cfg.char_companion and !cfg.char_ripple and !cfg.char_piano and cfg.char_ai);
+    try std.testing.expect(!cfg.char_companion and !cfg.char_ripple and cfg.char_ai);
     try std.testing.expect(cfg.char_sway and !parse("character {\n  sway off\n}\n", .{}, &d).char_sway);
     try std.testing.expectEqual(@as(usize, 0), d.len);
 }

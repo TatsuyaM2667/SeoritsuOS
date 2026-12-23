@@ -12,7 +12,6 @@ pub const secretstore = @import("secretstore.zig");
 pub const paths = @import("paths.zig");
 pub const pixels = @import("pixels.zig");
 pub const dwindle = @import("dwindle.zig");
-pub const stl = @import("stl.zig");
 pub const id3 = @import("id3.zig");
 pub const vmdcam = @import("vmdcam.zig");
 pub const vmdik = @import("vmdik.zig");
@@ -46,7 +45,6 @@ test {
     _ = paths;
     _ = pixels;
     _ = dwindle;
-    _ = stl;
     _ = id3;
     _ = vmdcam;
     _ = vmdik;

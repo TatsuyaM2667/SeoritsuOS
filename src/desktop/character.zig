@@ -587,14 +587,12 @@ const State = struct {
     fx: std.ArrayListUnmanaged(f32) = .{},
     fx_vao: c.GLuint = 0,
     fx_vbo: c.GLuint = 0,
-    /// 椅子の濃さ(作業・腰かけるしぐさ・ピアノ)
+    /// 椅子の濃さ(ソファ・腰かけるしぐさ)
     chair: f32 = 0,
-    // 表情: 微笑み(0 … 1)・目を閉じる(ピアノを弾く間など)
+    // 表情: 微笑み(0 … 1)・目を閉じる(まどろむ間など)
     smile: f32 = 0,
     eyes: f32 = 0,
-    // 音楽が鳴っている間、グランドピアノを弾く(強さ 0 … 1)・向く側。遠くを眺めて振り返るしぐさの向く側
-    piano: f32 = 0,
-    piano_dir: f32 = 1,
+    /// 遠くを眺めて振り返るしぐさの向く側
     gaze_dir: f32 = 1,
     /// 浮くしぐさを始めたときの体の向き
     float_from: f32 = 0,
@@ -602,14 +600,6 @@ const State = struct {
     peek_pending: bool = false,
     /// 浮いて滑る(足を着かず、足元に水の輪)。キャラクターのフォルダの ame-character.conf に「glide」の行があるときだけ
     own_glide: bool = false,
-    // ピアノの形(~/.local/share/ame-shell/props/piano.stl があれば。無ければ箱で組む): 読んだか・頂点の数・外枠・置き方
-    stl_tried: bool = false,
-    stl_vao: c.GLuint = 0,
-    stl_vbo: c.GLuint = 0,
-    stl_n: c.GLint = 0,
-    stl_lo: [3]f32 = .{ 0, 0, 0 },
-    stl_hi: [3]f32 = .{ 0, 0, 0 },
-    stl_place: ?Mat = null,
     fx_ranges: [2][2]c.GLint = .{ .{ 0, 0 }, .{ 0, 0 } },
     /// 足音の水紋: 置いた所(ワールド)と時刻・足が床に着いているか・最後に調べた時刻
     steps: [12][4]f32 = [_][4]f32{.{ 0, 0, 0, -100 }} ** 12,
@@ -951,10 +941,6 @@ fn unload(app: *App) void {
         c.glDeleteProgram(st.prop_prog);
         c.glDeleteVertexArrays(1, &st.prop_vao);
         c.glDeleteBuffers(1, &st.prop_vbo);
-    }
-    if (st.stl_vao != 0) {
-        c.glDeleteVertexArrays(1, &st.stl_vao);
-        c.glDeleteBuffers(1, &st.stl_vbo);
     }
     st.props.verts.deinit(ca);
     if (st.fx_vao != 0) {
@@ -1332,27 +1318,6 @@ fn gazeBack(d: f32) f32 {
     return ease((d - 4.5) / 1.3) * ease((st.gest_dur - 1.4 - d) / 1.0);
 }
 
-/// グランドピアノを弾く姿勢: 腰かけて、両手は鍵盤の上を左右へ流れ、指で打つ。上体は旋律に乗ってゆるやかに揺れる
-fn pianoPose(base: Pose, t: f32) Pose {
-    var p = base;
-    p.hip = .{ 0, -st.thigh * 0.93, 0 };
-    p.lower = .{ 0, 0, 0 };
-    p.upper = .{ -0.05 + @sin(t * 0.9) * 0.03, @sin(t * 0.45) * 0.06, @sin(t * 0.7) * 0.03 };
-    inline for (0..2) |k| {
-        const ph: f32 = if (k == 0) 0 else 2.3;
-        p.leg[k] = .{ 1.5, if (k == 0) 0.05 else -0.05 };
-        p.knee[k] = 1.45;
-        p.ankle[k] = 0;
-        const sweep = @sin(t * 0.55 + ph) * 0.1 + @sin(t * 1.7 + ph * 2) * 0.04;
-        p.arm[k] = .{ 0.35, 0.3 + sweep, 0.98 }; // 鍵盤は胸に近い高さ: 前腕をほぼ水平に
-        p.elbow[k] = .{ 1.5, -0.1 };
-        p.wrist[k] = .{ -0.12 + @abs(@sin(t * 7 + ph)) * 0.1, 0 };
-    }
-    p.ankle[1] = 0.12 * @max(0, @sin(t * 0.8)); // 右足でペダル
-    p.head = .{ -0.28 + @sin(t * 0.9 - 0.5) * 0.05, @sin(t * 0.45) * 0.1, 0.08 + @sin(t * 0.33) * 0.05 };
-    return p;
-}
-
 /// 浮かぶソファでくつろぐ姿勢(筒を操作する間): 深くもたれ、脚を組んで、ゆっくり漂う。腕は drumPose が決める(左手は頬杖・右手はひざの上)
 const SOFA_LEAN: f32 = 0.32;
 const SOFA_TILT: f32 = 0.2; // 筒の傾き。体と同じだけ傾けると、正面のパネルが顔にかかる
@@ -1376,12 +1341,6 @@ fn sofaPose(base: Pose, t: f32) Pose {
 fn sofaOk() bool {
     for (st.bn.legs ++ st.bn.knees) |b| if (b == null) return false;
     return true;
-}
-
-/// 音楽が鳴っていて、ピアノを弾いてよいか
-fn pianoWanted() bool {
-    const app = st.app orelse return false;
-    return app.cfg.char_piano and app.media.status == .playing and !dancing(); // 踊っている間は出さない
 }
 
 /// 歩く・立つの基本の姿勢
@@ -1993,7 +1952,6 @@ fn play(app: *App, p: []const u8, dir: ?[]const u8) ?[]const u8 {
     st.stride = 0;
     st.gest = .none;
     st.peek_pending = false;
-    st.piano = 0; // 踊る間はピアノを片付ける
     sync(app);
     return null;
 }
@@ -2452,15 +2410,14 @@ fn console(t: f32, r: std.Random) void {
         }
     }
     if (st.gest == .none and !st.walking and (t > st.mon_at or (drumOk() and st == &st_main)) and !stage.active(t) and !motionOn() and sys.probes.len > 0) {
-        // 筒のあるモデルは、立っている間ずっと作業を続ける(音楽が鳴ればピアノへ)
+        // 筒のあるモデルは、立っている間ずっと作業を続ける
         const always = drumOk() and st == &st_main;
-        if (always and pianoWanted()) return;
         stage.monitor("kernel", if (always) 600 else 14 + r.float(f32) * 8, t);
         st.mon_i = r.uintLessThan(usize, sys.probes.len);
         st.kern_t = 0;
         startGesture(.operate, t);
         st.mon_at = t + 35 + r.float(f32) * 40;
-    } else if (stage.monitoring() and drum.visible() and pianoWanted()) stage.close(t);
+    }
 }
 
 /// カーネルの数を読み、前の値との差(1 秒あたり)をカーネルの窓へ。新しく動き出したプロセス・終わったプロセスも
@@ -2935,25 +2892,16 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         if (d > 0.3 and d < 1.4 and now >= st.slump_until_ms) st.nod = @sin((d - 0.3) / 1.1 * std.math.pi) * 0.28;
     }
 
-    // 音楽が鳴っていれば、歩き終え・しぐさを終えたところでピアノを出して弾く(向きは画面の中ほどへ)
-    const want_piano = !desk and pianoWanted();
-    if (want_piano) st.walking = false; // 浮いて滑る移動は数十秒かかるので、その場で止まる
     const lounge = st == &st_main and drum.visible() and sofaOk();
-    const piano_on = want_piano and st.gest == .none and !lounge; // 筒をしまって、ソファから立ってから弾く
-    // 本体は近い方の画面の端へ伸ばす(全体は映らなくてよい)
-    if (piano_on and st.piano < 0.01) st.piano_dir = if (st.walk_x < (xmin + xmax) / 2) 1 else -1;
-    approach(&st.piano, if (piano_on) 1 else 0, 1.6, dt);
-    const playing = st.piano > 0.05;
-    // 弾いている間はほとんど目を閉じ(ときどき開けて手元を見る)、浮いてもたれている間は目を伏せる
     // 目を伏せる: 浮いてもたれる間・胸に手を当てて感じ取る間
     const float_eyes = if (st.gest == .float) floatRecline(t - st.gest_t) * 0.7 else if (st.gest == .feel) 0.9 * gestureWeight(t) else 0;
     // ソファでは半分まどろみ、手を動かす間だけ目をあける
     const doze: f32 = if (lounge) (0.55 - 0.4 * (if (drum.hand()) |n| n.look else 0)) * drum.weight() else 0;
-    approach(&st.eyes, @max(float_eyes, doze, if (piano_on and @sin(t * 0.21) < 0.55) 0.85 * st.piano else 0), 3, dt);
+    approach(&st.eyes, @max(float_eyes, doze), 3, dt);
 
     // ---- 移動 ----
     if (desk) st.walking = false;
-    if (!st.walking and can_walk and !desk and !want_piano and !playing and st.gest == .none and t > st.idle_until and !stage.active(t)) { // 横の窓を開いている間は、その場にいる
+    if (!st.walking and can_walk and !desk and st.gest == .none and t > st.idle_until and !stage.active(t)) { // 横の窓を開いている間は、その場にいる
         // 画面の横幅の 2 割以上離れた所へ
         var tx = xmin + r.float(f32) * (xmax - xmin);
         if (@abs(tx - st.walk_x) < (xmax - xmin) * 0.2) tx = if (st.walk_x > (xmin + xmax) / 2) xmin + (xmax - xmin) * 0.15 else xmax - (xmax - xmin) * 0.15;
@@ -3013,9 +2961,8 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         if (!desk) if (look) |l| if (@abs(l[0]) > 0.4) {
             face = std.math.clamp(l[0] * 0.7, -0.5, 0.5);
         };
-        // 遠くを眺める間は背を向ける。ピアノは横顔で(本体が奥へ伸びる。参考: 鍵盤に向かう横顔)
+        // 遠くを眺める間は背を向ける
         if (st.gest == .gaze and t - st.gest_t < st.gest_dur - 1.2) face = st.gaze_dir * 2.3;
-        if (piano_on or playing) face = st.piano_dir * 1.75;
         if (st.gest == .peek) face = 0; // 覗き込むときは、まっすぐこちらへ
         // 攻撃は画面の真ん中(通知・エラーの出る側)へ体を向けて、そちらへ打つ(こちらへ向けて打たないように)
         if (st.gest == .strike) face = if (st.walk_x < (xmin + xmax) / 2 - H * 0.03) -1.2 else 1.2;
@@ -3081,7 +3028,7 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         }
     };
     // 覗き込む(しぐさで選ばれた・戻ってきたユーザーを迎える・ame-ctl から): 画面の真ん中へ歩いてから
-    if (st.peek_pending and !desk and !want_piano and !playing and (st.gest == .none or st.gest == .peek)) {
+    if (st.peek_pending and !desk and (st.gest == .none or st.gest == .peek)) {
         const mid = (xmin + xmax) / 2;
         if (st.gest == .peek) {
             st.peek_pending = false;
@@ -3101,7 +3048,7 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
             startGesture(.peek, t);
         }
     }
-    if (st.gest == .none and !desk and !want_piano and !playing and !st.walking and st.stride < 0.05 and st.glide < 0.05 and t > st.gest_at and !drum.visible()) {
+    if (st.gest == .none and !desk and !st.walking and st.stride < 0.05 and st.glide < 0.05 and t > st.gest_at and !drum.visible()) {
         const g = pickGesture(r.float(f32));
         if (g == .peek) st.peek_pending = true else startGesture(g, t); // 覗き込むのは、真ん中へ歩いてから
     }
@@ -3121,9 +3068,6 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         tp = -0.35 + 0.04 * @sin(t * 1.3);
     } else if (done_ms != 0 or now < st.poke_until_ms or front == .talk or st.ai.state == .ask) {
         ty = 0; // こちらを向く
-        tp = 0;
-    } else if (playing) {
-        ty = 0; // 視線は弾く姿勢にまかせる
         tp = 0;
     } else if (st.stride > 0.3) {
         ty = 0;
@@ -3151,10 +3095,9 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
     turnTo(&st.yaw, &st.turn.yaw, std.math.clamp(ty, -0.65, 0.65), 3.5, dt);
     turnTo(&st.pitch, &st.turn.pitch, std.math.clamp(tp, -0.4, 0.4), 3.5, dt);
 
-    // ---- 姿勢: 基本(歩く・立つ・浮く)→ しぐさ → ピアノ・筒 の順に混ぜる ----
+    // ---- 姿勢: 基本(歩く・立つ・浮く)→ しぐさ → 筒 の順に混ぜる ----
     var p = basePose(t);
     if (st.gest != .none) p = mix(p, gesturePose(st.gest, p, t - st.gest_t), gw);
-    if (st.piano > 0.001) p = mix(p, pianoPose(p, t), ease(st.piano));
     if (st == &st_main and drum.visible()) if (sofaOk()) {
         p = mix(p, sofaPose(p, t), drum.weight());
     } else { // 座れないモデル: 立ったまま、操作の合間も両手を腰の前に控えておく
@@ -3451,9 +3394,9 @@ fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, mode
     pose(m, st.time);
     const t_start = std.time.nanoTimestamp();
     defer fx_cost = fx_cost * 0.95 + @as(f32, @floatFromInt(std.time.nanoTimestamp() - t_start)) / 1e6 * 0.05;
-    // 椅子は座っている間だけ(腰かけるしぐさ・ピアノ)
+    // 椅子は座っている間だけ(筒を操作するソファ・腰かけるしぐさ)
     const sofa = if (st == &st_main and drum.visible() and sofaOk()) std.math.pow(f32, drum.weight(), 3) else 0;
-    st.chair = @max(std.math.pow(f32, st.piano, 3), sofa, if (st.gest == .sit) std.math.pow(f32, gestureWeight(st.time), 3) else 0); // 腰が下りきる頃に濃くなる
+    st.chair = @max(sofa, if (st.gest == .sit) std.math.pow(f32, gestureWeight(st.time), 3) else 0); // 腰が下りきる頃に濃くなる
     const desk_props = st.chair > 0.01 and buildProps();
     const fxb = buildFx(app, key, model, cam.eye);
     var blo = st.lo;
@@ -3555,7 +3498,7 @@ fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, mode
     c.glDepthFunc(c.GL_LEQUAL);
     c.glEnable(c.GL_BLEND);
     c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
-    if (desk_props) { // 薄れている間は奥行きを書かない(消えかけのピアノが、体に穴をあけて見えるので)
+    if (desk_props) { // 薄れている間は奥行きを書かない(消えかけの椅子が、体に穴をあけて見えるので)
         if (st.chair < 0.9) c.glDepthMask(c.GL_FALSE);
         drawProps(0, vp, model, cam.eye);
         c.glDepthMask(c.GL_TRUE);
@@ -3783,7 +3726,7 @@ pub fn draw(app: *App, out: *Output, pw: c_int, ph: c_int, ptr: ?[2]f32, cv: ?*g
         _ = canvas.text(bx + bw / 2, by + 26, 15, theme.text(app), "\u{F04DB}  踊るのをやめる", .{ .alignment = .center, .bold = true });
     };
     // キャラクターを選ぶ画面のサムネイル: 正面を向いて静かに立っているときに 1 回だけ
-    if (!st.thumb_done and !cam.full and st.motion == null and st.time > 3 and st.stride < 0.01 and st.gest == .none and @abs(st.facing) < 0.5 and st.piano < 0.01) captureThumb(out);
+    if (!st.thumb_done and !cam.full and st.motion == null and st.time > 3 and st.stride < 0.01 and st.gest == .none and @abs(st.facing) < 0.5) captureThumb(out);
     return true;
 }
 
@@ -3963,7 +3906,7 @@ fn copyLabel(dst: []u8, src: []const u8) usize {
 pub fn act(app: *App, cwd: ?[]const u8, line: []const u8) void {
     st.app = app;
     if (!hasModel(app) or st.loaded == null or st.desk != null) return;
-    if (st.gest == .strike or st.gest == .peek or motionOn()) return; // 打ち払う・覗き込む・踊る途中は邪魔しない(ピアノは片付けて窓へ)
+    if (st.gest == .strike or st.gest == .peek or motionOn()) return; // 打ち払う・覗き込む・踊る途中は邪魔しない
     if (!stage.begin(ach.shellact.classify(line), cwd orelse return, line, st.time, drumOk() and st == &st_main)) return;
     st.walking = false;
     st.stride = 0;
@@ -4683,7 +4626,7 @@ fn captureThumb(key: *const anyopaque) void {
 }
 
 // ---------------------------------------------------------------------------
-// 椅子とピアノ。体の大きさ・座った姿勢の骨の位置から置く場所を決める
+// 椅子とソファ。体の大きさ・座った姿勢の骨の位置から置く場所を決める
 // ---------------------------------------------------------------------------
 
 const prop_vs =
@@ -4711,10 +4654,10 @@ const prop_fs =
     \\}
 ;
 
-/// 箱の 3 つの組(椅子やピアノの本体・光る縁・白鍵)。頂点は (位置, 法線)
+/// 箱の 2 つの組(椅子・ソファの本体と、光る縁)。頂点は (位置, 法線)
 const Props = struct {
     verts: std.ArrayListUnmanaged(f32) = .{},
-    ranges: [3][2]c.GLint = .{ .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 } },
+    ranges: [2][2]c.GLint = .{ .{ 0, 0 }, .{ 0, 0 } },
     lo: [3]f32 = .{ 0, 0, 0 },
     hi: [3]f32 = .{ 0, 0, 0 },
 };
@@ -4750,12 +4693,11 @@ fn avg2(a: [2]?usize) ?[3]f32 {
     return .{ (p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2, (p0[2] + p1[2]) / 2 };
 }
 
-/// 座った姿勢(pose の後)の骨の位置から、椅子かピアノを組み立てる
+/// 座った姿勢(pose の後)の骨の位置から、椅子かソファを組み立てる
 fn buildProps() bool {
     const H = st.hi[1] - st.lo[1];
     const hip = avg2(st.bn.legs) orelse return false;
     const knee = avg2(st.bn.knees) orelse return false;
-    const wrist = avg2(st.bn.wrists) orelse return false;
     const floor = st.lo[1];
     var p = &st.props;
     p.verts.clearRetainingCapacity();
@@ -4763,11 +4705,6 @@ fn buildProps() bool {
     p.hi = .{ -1e9, -1e9, -1e9 };
     // 座り終えたときの高さより上には上げない(腰を下ろしている途中で、座面が太ももを横切らないように)
     const seat = @min(hip[1] - H * 0.035, floor + H * st.knee_h);
-    st.stl_place = null;
-    if (st.piano > 0) {
-        if (pianoMesh()) placePiano(p, H, hip, knee, wrist, floor, seat) else buildPiano(p, H, hip, knee, wrist, floor, seat);
-        return true;
-    }
     if (st == &st_main and drum.visible()) {
         buildSofa(p, H, hip, knee);
         return true;
@@ -4781,7 +4718,7 @@ fn buildProps() bool {
     addBox(p, .{ -H * 0.012, floor + H * 0.015, zc - H * 0.012 }, .{ H * 0.012, seat - H * 0.025, zc + H * 0.012 });
     addBox(p, .{ -H * 0.12, floor, zc - H * 0.12 }, .{ H * 0.12, floor + H * 0.015, zc + H * 0.12 });
     const n0: c.GLint = @intCast(p.verts.items.len / 6);
-    p.ranges = .{ .{ 0, n0 }, .{ n0, 0 }, .{ n0, 0 } };
+    p.ranges = .{ .{ 0, n0 }, .{ n0, 0 } };
     return true;
 }
 
@@ -4827,164 +4764,13 @@ fn buildSofa(p: *Props, H: f32, hip: [3]f32, knee: [3]f32) void {
     for ([_]f32{ -W, W - e }) |x| addBox(p, .{ x, seat, zb - e }, .{ x + e, back, zb });
     slant(p, n1, seat, lean);
     const b: c.GLint = @intCast(p.verts.items.len / 6);
-    p.ranges = .{ .{ 0, a }, .{ a, b - a }, .{ b, 0 } };
+    p.ranges = .{ .{ 0, a }, .{ a, b - a } };
 }
 
-/// 4 隅を持つ薄い板(両面から見える。ピアノの開いた屋根)
-fn addQuad(p: *Props, q: [4][3]f32) void {
-    const u = [3]f32{ q[1][0] - q[0][0], q[1][1] - q[0][1], q[1][2] - q[0][2] };
-    const v = [3]f32{ q[3][0] - q[0][0], q[3][1] - q[0][1], q[3][2] - q[0][2] };
-    const n = norm(cross(u, v));
-    for ([_]usize{ 0, 1, 2, 0, 2, 3 }) |k| {
-        p.verts.appendSlice(ca, &q[k]) catch return;
-        p.verts.appendSlice(ca, &n) catch return;
-    }
-    for (q) |pt| for (0..3) |k| {
-        p.lo[k] = @min(p.lo[k], pt[k]);
-        p.hi[k] = @max(p.hi[k], pt[k]);
-    };
-}
-
-/// ピアノの形を一度だけ読んで GPU へ送る(無い・読めなければ false で、箱のピアノにする)
-/// shortcut: 初めて弾くときにメインのスレッドで読む(1 MB ほどで数 ms)。大きな形を使うなら読み込みのスレッドへ
-fn pianoMesh() bool {
-    if (st.stl_tried) return st.stl_n > 0;
-    st.stl_tried = true;
-    var pb: [512]u8 = undefined;
-    const path = lib.paths.dataFile(&pb, "props/piano.stl") orelse return false;
-    const data = std.fs.cwd().readFileAlloc(ca, path, 64 << 20) catch return false;
-    defer ca.free(data);
-    var m = lib.stl.parse(ca, data) catch |e| {
-        log.warn("{s}: {s}", .{ path, @errorName(e) });
-        return false;
-    };
-    defer m.deinit(ca);
-    c.glGenVertexArrays(1, &st.stl_vao);
-    c.glGenBuffers(1, &st.stl_vbo);
-    c.glBindVertexArray(st.stl_vao);
-    c.glBindBuffer(c.GL_ARRAY_BUFFER, st.stl_vbo);
-    c.glBufferData(c.GL_ARRAY_BUFFER, @intCast(m.verts.len * 4), m.verts.ptr, c.GL_STATIC_DRAW);
-    c.glEnableVertexAttribArray(0);
-    c.glVertexAttribPointer(0, 3, c.GL_FLOAT, c.GL_FALSE, 24, null);
-    c.glEnableVertexAttribArray(1);
-    c.glVertexAttribPointer(1, 3, c.GL_FLOAT, c.GL_FALSE, 24, @ptrFromInt(12));
-    c.glBindVertexArray(0);
-    st.stl_n = @intCast(m.verts.len / 6);
-    st.stl_lo = m.lo;
-    st.stl_hi = m.hi;
-    return true;
-}
-
-/// 腰かけを組み、ピアノの形(STL)を鍵盤が手首の下に来るように置く。
-/// STL は Z が上・+X の端に鍵盤(KEY: 鍵盤の手前の縁の X, 鍵盤の中心の Y, 白鍵の上面の Z)。STL の +X → 弾く人の方(+Z)、Y → X、Z → Y
-fn placePiano(p: *Props, H: f32, hip: [3]f32, knee: [3]f32, wrist: [3]f32, floor: f32, seat: f32) void {
-    const zb = hip[2] + H * 0.08;
-    const zf = knee[2] + H * 0.02;
-    addBox(p, .{ -H * 0.17, seat - H * 0.03, zf }, .{ H * 0.17, seat, zb });
-    for ([_]f32{ -H * 0.16, H * 0.14 }) |x| for ([_]f32{ zf + H * 0.005, zb - H * 0.025 }) |z|
-        addBox(p, .{ x, floor, z }, .{ x + H * 0.02, seat - H * 0.03, z + H * 0.02 });
-    const n0: c.GLint = @intCast(p.verts.items.len / 6);
-    p.ranges = .{ .{ 0, n0 }, .{ n0, 0 }, .{ n0, 0 } };
-    const KEY = [3]f32{ 491, 212, 105 };
-    const ky = wrist[1] - H * 0.015;
-    const kn = wrist[2] + H * 0.015;
-    const s = (ky - floor) / (KEY[2] - st.stl_lo[2]);
-    const pl = Mat{ 0, 0, s, 0, s, 0, 0, 0, 0, s, 0, 0, -KEY[1] * s, floor - st.stl_lo[2] * s, kn - KEY[0] * s, 1 };
-    st.stl_place = pl;
-    for (0..8) |ci| {
-        const q = xform(pl, .{ if (ci & 1 != 0) st.stl_hi[0] else st.stl_lo[0], if (ci & 2 != 0) st.stl_hi[1] else st.stl_lo[1], if (ci & 4 != 0) st.stl_hi[2] else st.stl_lo[2] });
-        for (0..3) |k| {
-            p.lo[k] = @min(p.lo[k], q[k]);
-            p.hi[k] = @max(p.hi[k], q[k]);
-        }
-    }
-}
-
-/// 腰かけとグランドピアノ。鍵盤は手首の下、本体は弾く人の前(−Z)へ伸び、高音側(−X)が丸く細る。
-/// 屋根は低音側(+X)の縁を蝶番にして開く。組: 0 = 黒い本体・黒鍵、1 = 光る縁、2 = 白鍵
-fn buildPiano(p: *Props, H: f32, hip: [3]f32, knee: [3]f32, wrist: [3]f32, floor: f32, seat: f32) void {
-    // 腰かけ(背もたれ無し)と 4 本の脚
-    const zb = hip[2] + H * 0.08;
-    const zf = knee[2] + H * 0.02;
-    addBox(p, .{ -H * 0.17, seat - H * 0.03, zf }, .{ H * 0.17, seat, zb });
-    for ([_]f32{ -H * 0.16, H * 0.14 }) |x| for ([_]f32{ zf + H * 0.005, zb - H * 0.025 }) |z|
-        addBox(p, .{ x, floor, z }, .{ x + H * 0.02, seat - H * 0.03, z + H * 0.02 });
-    const kw = H * 0.4; // 鍵盤の幅の半分(88 鍵)
-    const ky = wrist[1] - H * 0.035; // 白鍵の上面
-    const kn = wrist[2] + H * 0.015; // 鍵盤の手前の縁
-    const kf = kn - H * 0.09; // 奥の縁
-    const xr = kw + H * 0.03; // 低音側のまっすぐな側板
-    const wide = 2 * xr;
-    const top = ky + H * 0.035; // 側板の上
-    const bot = ky - H * 0.11; // 本体の底
-    // 鍵盤の下の台と両脇の腕木、鍵盤の奥の蓋
-    addBox(p, .{ -xr, ky - H * 0.07, kf }, .{ xr, ky - H * 0.012, kn + H * 0.01 });
-    addBox(p, .{ -xr, ky - H * 0.012, kf }, .{ -kw, ky + H * 0.02, kn + H * 0.01 });
-    addBox(p, .{ kw, ky - H * 0.012, kf }, .{ xr, ky + H * 0.02, kn + H * 0.01 });
-    addBox(p, .{ -kw, ky - H * 0.012, kf - H * 0.05 }, .{ kw, ky + H * 0.022, kf });
-    // 本体: 前から後ろへ薄切りにして、高音側を細らせる(曲がった側板の代わり)
-    const L = H * 1.0;
-    const z0 = kf - H * 0.05;
-    const N = 12;
-    const W = struct {
-        fn at(s: f32) f32 {
-            return if (s < 0.25) 1 else 1 - 0.62 * std.math.pow(f32, (s - 0.25) / 0.75, 1.4);
-        }
-    }.at;
-    for (0..N) |i| {
-        const s0 = @as(f32, @floatFromInt(i)) / N;
-        const s1 = @as(f32, @floatFromInt(i + 1)) / N;
-        addBox(p, .{ xr - wide * W((s0 + s1) / 2), bot, z0 - s1 * L }, .{ xr, top, z0 - s0 * L });
-    }
-    // 屋根の突っかい棒と、開いた屋根(低音側の縁から高音側へ持ち上げる)
-    const ang: f32 = 0.55;
-    const r_stick = wide * W(0.55) * 0.85;
-    const zs = z0 - 0.55 * L;
-    addBox(p, .{ xr - r_stick * @cos(ang) - H * 0.006, top, zs - H * 0.006 }, .{ xr - r_stick * @cos(ang) + H * 0.006, top + r_stick * @sin(ang), zs + H * 0.006 });
-    for (0..N) |i| {
-        const s0 = @as(f32, @floatFromInt(i)) / N;
-        const s1 = @as(f32, @floatFromInt(i + 1)) / N;
-        const r0 = wide * W(s0);
-        const r1 = wide * W(s1);
-        const za = z0 - s0 * L;
-        const zb2 = z0 - s1 * L;
-        addQuad(p, .{
-            .{ xr, top + H * 0.004, za },
-            .{ xr - r0 * @cos(ang), top + H * 0.004 + r0 * @sin(ang), za },
-            .{ xr - r1 * @cos(ang), top + H * 0.004 + r1 * @sin(ang), zb2 },
-            .{ xr, top + H * 0.004, zb2 },
-        });
-    }
-    // 譜面台・3 本の脚・ペダルの柱とペダル
-    addBox(p, .{ -H * 0.2, ky + H * 0.025, kf - H * 0.045 }, .{ H * 0.2, ky + H * 0.14, kf - H * 0.035 });
-    const legs = [_][2]f32{ .{ xr - H * 0.05, z0 - H * 0.05 }, .{ -xr + H * 0.02, z0 - H * 0.05 }, .{ xr - wide * W(0.9) * 0.5, z0 - 0.88 * L } };
-    for (legs) |lg| addBox(p, .{ lg[0] - H * 0.016, floor, lg[1] - H * 0.016 }, .{ lg[0] + H * 0.016, bot, lg[1] + H * 0.016 });
-    addBox(p, .{ -H * 0.018, floor + H * 0.02, kf - H * 0.025 }, .{ H * 0.018, ky - H * 0.07, kf - H * 0.01 });
-    addBox(p, .{ -H * 0.05, floor + H * 0.012, kf - H * 0.025 }, .{ H * 0.05, floor + H * 0.022, kf + H * 0.03 });
-    // 黒鍵(A0 から。白鍵 52 本のうち A・C・D・F・G の後ろに 1 本)と、白鍵の継ぎ目
-    const ww = 2 * kw / 52;
-    for (0..52) |i| {
-        const xb = kw - @as(f32, @floatFromInt(i + 1)) * ww;
-        if (i < 51) addBox(p, .{ xb - ww * 0.04, ky, kf }, .{ xb + ww * 0.04, ky + H * 0.0008, kn });
-        const has_black = switch (i % 7) {
-            0, 2, 3, 5, 6 => true,
-            else => false,
-        };
-        if (has_black and i < 51) addBox(p, .{ xb - ww * 0.3, ky, kf }, .{ xb + ww * 0.3, ky + H * 0.012, kf + H * 0.055 });
-    }
-    const n0: c.GLint = @intCast(p.verts.items.len / 6);
-    // 光る縁(鍵盤の手前の台の縁)
-    addBox(p, .{ -xr, ky - H * 0.02, kn + H * 0.01 }, .{ xr, ky - H * 0.014, kn + H * 0.013 });
-    const n1: c.GLint = @intCast(p.verts.items.len / 6);
-    addBox(p, .{ -kw, ky - H * 0.012, kf }, .{ kw, ky, kn });
-    const n2: c.GLint = @intCast(p.verts.items.len / 6);
-    p.ranges = .{ .{ 0, n0 }, .{ n0, n1 - n0 }, .{ n1, n2 - n1 } };
-}
-
-/// 0: 椅子・ピアノ(体より先に)、1: ピアノの光る縁(体の後に。奥行きは書かない)
+/// 0: 椅子・ソファ(体より先に)、1: ソファの光る縁(体の後に。奥行きは書かない)
 fn drawProps(which: u2, vp: Mat, model: Mat, eye: [3]f32) void {
-    const sofa = st.piano <= 0 and st == &st_main and drum.visible();
-    const a = std.math.clamp(if (which == 0) st.chair * @as(f32, if (sofa) 0.42 else 1) else if (sofa) st.chair else st.piano, 0, 1);
+    const sofa = st == &st_main and drum.visible();
+    const a = std.math.clamp(st.chair * @as(f32, if (which == 0 and sofa) 0.42 else 1), 0, 1);
     if (a < 0.01 or st.props.verts.items.len == 0) return;
     if (st.prop_prog == 0 and !gfxInit()) return;
     const P = st.prop_prog;
@@ -5006,17 +4792,6 @@ fn drawProps(which: u2, vp: Mat, model: Mat, eye: [3]f32) void {
         c.glUniform4f(u_col, 0.17, 0.19, 0.26, a);
         c.glUniform1f(u_emit, 0);
         c.glDrawArrays(c.GL_TRIANGLES, r[0][0], r[0][1]);
-        c.glUniform4f(u_col, 0.93, 0.93, 0.9, a);
-        c.glDrawArrays(c.GL_TRIANGLES, r[2][0], r[2][1]);
-        if (st.stl_place) |pl| {
-            // ピアノの形: 銀を帯びた白に、ほのかな青い光
-            const pm = mul(model, pl);
-            c.glUniformMatrix4fv(c.glGetUniformLocation(P, "u_model"), 1, c.GL_FALSE, &pm);
-            c.glUniform4f(u_col, 0.8 + acc.r * 0.05, 0.85 + acc.g * 0.05, 0.95, a);
-            c.glUniform1f(u_emit, 0.06);
-            c.glBindVertexArray(st.stl_vao);
-            c.glDrawArrays(c.GL_TRIANGLES, 0, st.stl_n);
-        }
     } else {
         c.glDepthMask(c.GL_FALSE);
         c.glUniform4f(u_col, acc.r, acc.g, acc.b, 0.75 * a);

@@ -28,7 +28,7 @@ test "状態のファイル" {
     try std.testing.expect(std.mem.endsWith(u8, p, "/ame-shell/light"));
 }
 
-/// データのフォルダ($XDG_DATA_HOME/ame-shell。無い・空なら ~/.local/share/ame-shell)の中のファイル(例: dataFile(&buf, "props/piano.stl"))
+/// データのフォルダ($XDG_DATA_HOME/ame-shell。無い・空なら ~/.local/share/ame-shell)の中のファイル(例: dataFile(&buf, "motions"))
 pub fn dataFile(buf: []u8, name: []const u8) ?[]const u8 {
     if (std.posix.getenv("XDG_DATA_HOME")) |x| if (x.len > 0) return std.fmt.bufPrint(buf, "{s}/ame-shell/{s}", .{ x, name }) catch null;
     const h = std.posix.getenv("HOME") orelse return null;
