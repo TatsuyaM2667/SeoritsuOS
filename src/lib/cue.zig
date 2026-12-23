@@ -6,7 +6,7 @@ const Op = @import("drum.zig").Op;
 /// 動きと動きの間
 pub const GAP: f32 = 0.8;
 /// これより古い出来事には、もう手を出さない
-pub const STALE: f32 = 4;
+pub const STALE: f32 = 6;
 /// 拍と和音の間(ビルド中はプロセスが次々に起きるので)
 pub const BEAT_GAP: f32 = 3;
 /// 高い負荷が続く間、同じ動きを繰り返す間
@@ -14,8 +14,8 @@ const LOAD_GAP: f32 = 12;
 /// 高い負荷とみなす・終わったとみなす使用率(5 秒の平均)
 const HIGH: f32 = 0.85;
 const LOW: f32 = 0.75;
-/// 何も起きない間の見回りの間
-const IDLE: [2]f32 = .{ 3.5, 4 };
+/// 何も起きない間の仕事の順。回すのを多めに
+const PLAN = [_]Op{ .spin, .tap, .spin, .type, .spin, .spin, .press, .spin, .flip, .flip, .spin, .tap, .spin, .spin, .type };
 
 pub const Cue = struct {
     op: Op,
@@ -47,7 +47,6 @@ pub const Queue = struct {
     beat_t: f32 = -100,
     load_t: f32 = -100,
     high: bool = false,
-    idle_t: f32 = 0,
     seq: usize = 0,
 
     pub fn push(self: *Queue, ev: Event, t: f32) void {
@@ -88,13 +87,12 @@ pub const Queue = struct {
         return null;
     }
 
-    /// 何も起きない間の見回り: 回す → 押す → 回す → めくる → 戻す をゆっくり。r: 間の乱数(0 … 1)
-    pub fn patrol(self: *Queue, t: f32, r: f32) ?Op {
-        if (t - self.end_t < GAP or t < self.idle_t) return null;
-        const plan = [_]Op{ .spin, .press, .spin, .flip, .flip };
+    /// 何も起きない間も、手を休めずに次の仕事へ(間は 0.3 〜 0.6 秒)。出来事が待っていれば、そちらに譲る
+    pub fn patrol(self: *Queue, t: f32) ?Op {
+        if (t - self.end_t < 0.3 + 0.15 * @as(f32, @floatFromInt(self.seq % 3))) return null;
+        for (self.slot) |q| if (q != null) return null;
         defer self.seq += 1;
-        self.idle_t = t + 2.5 + IDLE[0] + r * IDLE[1];
-        return plan[self.seq % plan.len];
+        return PLAN[self.seq % PLAN.len];
     }
 };
 
@@ -152,4 +150,20 @@ test "出来事: 窓 > タグ > プロセス > 負荷 の順。拍は続けて�
     q.push(.{ .load = .{ .avg = 0.8, .building = false } }, 23);
     q.push(.{ .load = .{ .avg = 0.5, .building = false } }, 24);
     try t_.expect(q.next(false, 24) == null);
+}
+
+test "見回り: 半分は筒を回し、休まず続け、出来事には譲る" {
+    var q = Queue{};
+    var spins: usize = 0;
+    for (0..PLAN.len) |i| {
+        const t = @as(f32, @floatFromInt(i)) * 3;
+        _ = q.next(true, t);
+        try t_.expect(q.patrol(t + 0.1) == null);
+        if (q.patrol(t + 0.61).? == .spin) spins += 1;
+    }
+    try t_.expect(spins * 2 >= PLAN.len);
+    _ = q.next(true, 100);
+    q.push(.{ .tag = 1 }, 100);
+    try t_.expect(q.patrol(100.7) == null);
+    try t_.expect(q.next(false, 100.9) != null and q.patrol(101) != null);
 }

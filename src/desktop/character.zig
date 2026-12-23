@@ -2411,13 +2411,16 @@ fn console(t: f32, r: std.Random) void {
             }
         }
     }
-    if (st.gest == .none and !st.walking and t > st.mon_at and !stage.active(t) and !motionOn() and sys.probes.len > 0) {
-        stage.monitor("kernel", 14 + r.float(f32) * 8, t);
+    if (st.gest == .none and !st.walking and (t > st.mon_at or (drumOk() and st == &st_main)) and !stage.active(t) and !motionOn() and sys.probes.len > 0) {
+        // 筒のあるモデルは、立っている間ずっと作業を続ける(音楽が鳴ればピアノへ)
+        const always = drumOk() and st == &st_main;
+        if (always and pianoWanted()) return;
+        stage.monitor("kernel", if (always) 600 else 14 + r.float(f32) * 8, t);
         st.mon_i = r.uintLessThan(usize, sys.probes.len);
         st.kern_t = 0;
         startGesture(.operate, t);
         st.mon_at = t + 35 + r.float(f32) * 40;
-    }
+    } else if (stage.monitoring() and drum.visible() and pianoWanted()) stage.close(t);
 }
 
 /// カーネルの数を読み、前の値との差(1 秒あたり)をカーネルの窓へ。新しく動き出したプロセス・終わったプロセスも
@@ -2529,6 +2532,7 @@ fn curls(shape: lib.drum.Shape) [5][3]f32 {
     return switch (shape) {
         .relax => .{ .{ 0.1, 0.15, 0.15 }, .{ 0.22, 0.3, 0.2 }, .{ 0.3, 0.36, 0.24 }, .{ 0.36, 0.42, 0.28 }, .{ 0.4, 0.46, 0.3 } },
         .point => .{ .{ 0.3, 0.4, 0.4 }, .{ 0.04, 0.06, 0.04 }, .{ 1.0, 1.25, 0.7 }, .{ 1.15, 1.3, 0.75 }, .{ 1.2, 1.3, 0.75 } },
+        .keys => .{ .{ 0.2, 0.2, 0.15 }, .{ 0.25, 0.35, 0.2 }, .{ 0.25, 0.38, 0.22 }, .{ 0.3, 0.38, 0.22 }, .{ 0.35, 0.4, 0.22 } },
         .pinch => .{ .{ 0.35, 0.3, 0.25 }, .{ 0.45, 0.4, 0.2 }, .{ 0.6, 0.6, 0.35 }, .{ 0.75, 0.75, 0.45 }, .{ 0.85, 0.8, 0.5 } },
         .flat, .palm => .{ .{ 0.05, 0.08, 0.05 }, .{ 0.05, 0.08, 0.05 }, .{ 0.08, 0.1, 0.06 }, .{ 0.12, 0.14, 0.08 }, .{ 0.16, 0.18, 0.1 } },
     };
@@ -2546,7 +2550,7 @@ fn drumPose(m: *const pmx.Model, t: f32) void {
     // 目: 頭より先に、触る所へ
     const ey = if (now) |n| n.hand.look else 0;
     approach(&st.eye_dir[0], if (now) |n| -std.math.clamp(n.hand.th, -0.5, 0.5) * 0.3 * ey else 0, 12, st.last_dt);
-    approach(&st.eye_dir[1], -0.1 * ey, 12, st.last_dt);
+    approach(&st.eye_dir[1], if (now != null) -0.1 * ey else -0.2, 12, st.last_dt);
     setOver(st.bn.eyes, rot(st.eye_dir[1], st.eye_dir[0], 0), vis);
     for (0..2) |k| {
         const s: f32 = if (k == 0) 1 else -1; // 左手は +X
@@ -2555,7 +2559,9 @@ fn drumPose(m: *const pmx.Model, t: f32) void {
         const want = curls(h.shape);
         const n = palm(m, k);
         for (0..5) |fi| for (0..3) |j| {
-            approach(&st.curl[k][fi][j], want[fi][j], 13 - @as(f32, @floatFromInt(4 - fi)) * 1.2, st.last_dt);
+            // 打つ間は、指が 1 本ずつ交互に下りる
+            const key: f32 = if (h.shape == .keys and j == 0 and h.contact and h.drag < lib.drum.TYPED) 0.45 * @max(0, @sin(t * 15 + @as(f32, @floatFromInt(fi * 5 + k * 3)))) else 0;
+            approach(&st.curl[k][fi][j], want[fi][j] + key, 13 - @as(f32, @floatFromInt(4 - fi)) * 1.2, st.last_dt);
             const b = st.bn.fingers[k][fi][j] orelse continue;
             const p = m.bone_list[b].pos;
             const q = if (j < 2) (if (st.bn.fingers[k][fi][j + 1]) |nx| m.bone_list[nx].pos else continue) else blk: {
@@ -2572,6 +2578,7 @@ fn drumPose(m: *const pmx.Model, t: f32) void {
             .pinch => 0.12,
             .flat => 0.4,
             .palm => 0.1,
+            .keys => 0.12,
         };
         approach(&st.hand_up[k], up, 8, st.last_dt);
         approach(&st.hand_flat[k], if (h.shape == .flat) 1 else 0, 8, st.last_dt);
@@ -2808,7 +2815,6 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
             .lead = if (desk) .build else if (st.ai.state != .idle) .shell else .cpu,
             .dt = dt,
             .t = t,
-            .r = r.float(f32),
             .focus = if (o) |x| x.focused_tags else 1,
             .used = if (o) |x| x.view_tags else 0,
             .quiet = if (st.app) |a| a.cfg.reduce_motion else false,
@@ -2983,19 +2989,24 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
             startGesture(.peek, t);
         }
     }
-    if (st.gest == .none and !desk and !want_piano and !playing and !st.walking and st.stride < 0.05 and st.glide < 0.05 and t > st.gest_at) {
+    if (st.gest == .none and !desk and !want_piano and !playing and !st.walking and st.stride < 0.05 and st.glide < 0.05 and t > st.gest_at and !drum.visible()) {
         const g = pickGesture(r.float(f32));
         if (g == .peek) st.peek_pending = true else startGesture(g, t); // 覗き込むのは、真ん中へ歩いてから
     }
     if (st.gest != .none) st.idle_until = @max(st.idle_until, st.gest_t + st.gest_dur + 1.5);
 
     // ---- 視線 ----
+    const working = st == &st_main and drum.visible() and now >= st.poke_until_ms and front != .talk and st.ai.state != .ask and !(desk and done_ms != 0);
     var ty: f32 = @sin(t * 0.21) * 0.1;
     var tp: f32 = @sin(t * 0.13) * 0.03;
     if (now < st.slump_until_ms) {
         // うまくいかなかった: 少し俯く
         ty = 0;
         tp = -0.38;
+    } else if (working) {
+        // 作業中: こちらもカーソルも見ず、手の合間は正面と隣のパネルを読む
+        ty = 0.4 * @sin(t * 0.9) * @sin(t * 0.37 + 1);
+        tp = -0.35 + 0.04 * @sin(t * 1.3);
     } else if (done_ms != 0 or now < st.poke_until_ms or front == .talk or st.ai.state == .ask) {
         ty = 0; // こちらを向く
         tp = 0;
@@ -3015,10 +3026,12 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
         ty = l[0] - st.facing * 0.5; // 体が回った分は首が回らなくてよい
         tp = l[1];
     }
-    // しぐさの間は、しぐさの視線にまかせる
+    // しぐさの間は、しぐさの視線にまかせる(筒での作業は、上で決めた手元と画面を見る)
     const gw = gestureWeight(t);
-    ty *= 1 - gw;
-    tp *= 1 - gw;
+    if (!working or st.gest != .operate) {
+        ty *= 1 - gw;
+        tp *= 1 - gw;
+    }
     if (st == &st_main) if (drum.hand()) |n| { // 触る面を見る(目が先に動き、頭が追う)
         ty += (-n.hand.th * 0.9 - ty) * n.hand.look;
         tp += (n.hand.pitch - tp) * n.hand.look;

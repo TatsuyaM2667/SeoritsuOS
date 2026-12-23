@@ -3,7 +3,8 @@
 // (手の動きは lib/drum.zig、起きたことから次の動きを決めるのは lib/cue.zig、腕と指の骨は character.zig)。
 //   * 出来事: 見えている間だけ。タグは前のコマとの差、窓は WM から、プロセスは 1 秒ごとの一覧の差、負荷は 5 秒の平均
 //   * 値: 見えている間だけ、1 秒ごとに読む(プロセスの CPU 時間は、1 コマに 40 個ずつに分けて)
-//   * 絵: 11 マス(8 枚 + めくった裏の詳しい 1 枚 + ひらいた窓の札 + 糸の番号)のテクスチャに、値が変わったときだけ描く。それを曲がった面に貼る
+//   * 鍵盤: ときどき両手で、OS の値を読むコマンドを打つ(sys.probes。結果も本物で、シェルのパネルにも残る)
+//   * 絵: 12 マス(8 枚 + めくった裏の詳しい 1 枚 + ひらいた窓の札 + 糸の番号 + 鍵盤)のテクスチャに、値が変わったときだけ描く。それを曲がった面に貼る
 //   * 重なり: 奥の面 → 体 → 手前の面 の順に描く(半透明でも並べ替えがいらない)
 const std = @import("std");
 const c = @import("../c.zig");
@@ -25,6 +26,7 @@ const ROWS = 3;
 /// 札と、糸の番号のマス
 const CARD = lib.N + 1;
 const NUMS = lib.N + 2;
+const KEYS = lib.N + 3;
 /// 札が出ている秒
 const CARD_T: f32 = 4.2;
 /// 新しいプロセスを「重い」とみなす CPU の使用率(%)
@@ -70,6 +72,7 @@ const State = struct {
     op_t: f32 = 0,
     side: f32 = -1,
     grab: f32 = 0,
+    tap: f32 = 0,
     was_contact: bool = false,
     sel: usize = 0,
     // 出来事と糸
@@ -81,6 +84,13 @@ const State = struct {
     strings: [lib.STRINGS]String = [_]String{.{}} ** lib.STRINGS,
     focus: ?u32 = null,
     card: cue.Cue = .{ .op = .pull, .t = -100 },
+    // 打っているコマンド・その結果・打った字数・次に打つもの
+    cmd: []const u8 = "",
+    out: [512]u8 = undefined,
+    out_len: usize = 0,
+    typed: usize = 0,
+    probe_i: usize = 0,
+    keys_dirty: bool = false,
     load5: [5]f32 = .{0} ** 5,
     load_n: usize = 0,
     /// 押し込み(パネルごと)・めくり(0 = 表 … 1 = 裏)と、めくっているパネル
@@ -220,6 +230,22 @@ fn begin(op: lib.Op) void {
         s.detail = s.spin.front();
         s.dirty = true;
     }
+    if (op == .type) {
+        s.cmd = "";
+        s.typed = 0;
+        for (0..sys.probes.len) |_| { // 読めないもの(カーネルの設定による)は飛ばす
+            const p = sys.probes[s.probe_i % sys.probes.len];
+            s.probe_i += 1;
+            var buf: [2048]u8 = undefined;
+            const o = sys.probe(p, &buf) orelse continue;
+            s.cmd = p.cmd;
+            s.out_len = @min(o.len, s.out.len);
+            while (s.out_len < o.len and s.out_len > 0 and (o[s.out_len] & 0xC0) == 0x80) s.out_len -= 1;
+            @memcpy(s.out[0..s.out_len], o[0..s.out_len]);
+            break;
+        }
+        s.keys_dirty = true;
+    }
     s.op = op;
     s.op_t = s.t;
     if (lib.handOf(op)) |h| s.side = if (h == 0) s.side else h;
@@ -251,9 +277,9 @@ fn hit(op: lib.Op) void {
     }
 }
 
-/// 1 コマ分の、外から渡すもの。on: 筒を出す。lead: 出たときに正面に来るパネル。r: 次の操作までの間の乱数(0 … 1)。
+/// 1 コマ分の、外から渡すもの。on: 筒を出す。lead: 出たときに正面に来るパネル。
 /// focus・used: 見ているタグと、窓のあるタグ。quiet: 動きを減らす(手を動かさない)
-pub const In = struct { on: bool, lead: lib.Panel, dt: f32, t: f32, r: f32, focus: u32, used: u32, quiet: bool, building: bool };
+pub const In = struct { on: bool, lead: lib.Panel, dt: f32, t: f32, focus: u32, used: u32, quiet: bool, building: bool };
 
 /// 糸の並び(使っているタグだけ、手前から番号の順)と、タグの切り替え
 fn strings(in: In) void {
@@ -304,12 +330,17 @@ pub fn step(in: In) void {
         }
         switch (op) {
             .spin => if (h.contact) s.spin.hold(s.grab + h.th, dt),
-            .flip => if (h.contact or d > lib.TOUCH) {
+            .tap => if (h.contact and s.was_contact and h.drag >= 0.5 and s.tap < 0.5) tapped(),
+            .type => typing(h.drag),
+            .flip => if (h.contact or d > lib.touchAt(.flip)) {
                 s.turned = if (s.turn_from < 0.5) h.drag else 1 - h.drag;
             },
             else => {},
         }
+        s.tap = h.drag;
+        if (h.contact and !s.was_contact and op == .tap) tapped();
         if (s.was_contact and !h.contact) switch (op) {
+            .tap => tapped(),
             .press => splash(h.th, 0.5),
             .pluck, .pull => hit(op), // 糸は、離した瞬間に鳴る
             else => {},
@@ -328,8 +359,8 @@ pub fn step(in: In) void {
             s.forced = null;
             if (lib.handOf(op) != null) s.now = .{ .op = op, .tag = tagOf(in.focus) orelse 0, .t = t };
             if (in.quiet) hit(op) else begin(op);
-        } else if (!in.quiet) if (s.cues.patrol(t, in.r)) |op| {
-            if (op == .spin) s.side = -s.side; // 回すたびに手を替える
+        } else if (!in.quiet) if (s.cues.patrol(t)) |op| {
+            if (op == .spin or op == .tap) s.side = -s.side; // 回すたびに手を替える
             begin(op);
         };
     }
@@ -337,9 +368,29 @@ pub fn step(in: In) void {
     if (!holding) s.spin.step(dt);
     if (s.op == .spin and s.turned > 0) s.turned = @max(0, s.turned - dt * 2); // 裏のまま回したら、表へ戻す
     for (&s.press, 0..) |*p, i| {
-        const to: f32 = if (s.op == .press and s.was_contact and i == s.sel) 1 else 0;
+        const to: f32 = if ((s.op == .press or s.op == .tap) and s.was_contact and i == s.sel and (s.op == .press or @mod(s.tap + 0.1, 0.5) < 0.2)) 1 else 0;
         p.* += (to - p.*) * (1 - @exp(-dt * 14));
     }
+}
+
+/// 続けて触る動きの、触れた瞬間
+fn tapped() void {
+    const h = handOf(s.side) orelse return;
+    splash(h.th, 0.5 - h.goal.?[1] / height(1));
+}
+
+/// 打つ動きの 1 コマ。k: 進み(0 … 1)
+fn typing(k: f32) void {
+    const n: usize = @intFromFloat(@as(f32, @floatFromInt(s.cmd.len)) * std.math.clamp(k / lib.TYPED, 0, 1));
+    if (n == s.typed) return;
+    s.typed = n;
+    s.keys_dirty = true;
+    if (n < s.cmd.len) return;
+    // 打ち終えた: シェルのパネルにも残す
+    stage.shell(.cmd, s.cmd, s.t);
+    var it = std.mem.splitScalar(u8, s.out[0..s.out_len], '\n');
+    while (it.next()) |l| if (std.mem.trim(u8, l, " \t").len > 0) stage.shell(.out, l, s.t);
+    s.dirty = true;
 }
 
 /// 触れた所の波紋(θ: 指の角度、v: 面の上からの割合)
@@ -511,8 +562,10 @@ fn insert(list: []Proc, n: *usize, p: Proc) void {
 
 /// 中身の絵を描き直す(値が変わったときだけ)。体を描く前に呼ぶ
 pub fn prepare(app: *App, task: Task) void {
-    if (!visible() or (!s.dirty and s.atlas.tex != 0)) return;
+    if (!visible() or (!s.dirty and !s.keys_dirty and s.atlas.tex != 0)) return;
+    const only = !s.dirty and s.atlas.tex != 0; // 1 字打つごとには、鍵盤のマスだけ
     s.dirty = false;
+    s.keys_dirty = false;
     s.atlas.ensure(CW * GRID, CH * ROWS);
     if (s.cv == null) s.cv = gfx.Canvas.init(std.heap.c_allocator, &app.gpu, app.fonts);
     const cv = &s.cv.?;
@@ -527,13 +580,19 @@ pub fn prepare(app: *App, task: Task) void {
     c.glViewport(0, 0, s.atlas.w, s.atlas.h);
     c.glDisable(c.GL_DEPTH_TEST);
     c.glClearColor(0, 0, 0, 0);
+    if (only) {
+        c.glEnable(c.GL_SCISSOR_TEST);
+        c.glScissor(KEYS % GRID * CW, (ROWS - 1 - KEYS / GRID) * CH, CW, CH);
+    }
     c.glClear(c.GL_COLOR_BUFFER_BIT);
-    for (0..NUMS + 1) |i| {
+    c.glDisable(c.GL_SCISSOR_TEST);
+    for (if (only) KEYS else 0..KEYS + 1) |i| {
         cv.save();
         cv.translate(@floatFromInt(i % GRID * CW), @floatFromInt(i / GRID * CH));
         cv.setClip(0, 0, CW, CH);
         switch (i) {
             CARD => card(app, cv),
+            KEYS => keys(app, cv),
             NUMS => for (0..lib.STRINGS) |k| {
                 var b: [2]u8 = undefined;
                 const n = std.fmt.bufPrint(&b, "{d}", .{k + 1}) catch "";
@@ -552,6 +611,34 @@ fn bytes(b: []u8, v: f32) []const u8 {
     if (v >= 1 << 30) return std.fmt.bufPrint(b, "{d:.1} GB/s", .{v / (1 << 30)}) catch "";
     if (v >= 1 << 20) return std.fmt.bufPrint(b, "{d:.1} MB/s", .{v / (1 << 20)}) catch "";
     return std.fmt.bufPrint(b, "{d:.0} KB/s", .{v / 1024}) catch "";
+}
+
+/// 鍵盤: 上に打っているコマンドと結果、下に鍵。打った鍵が光る
+fn keys(app: *App, cv: *gfx.Canvas) void {
+    const acc = theme.accent(app);
+    const fg = theme.text(app);
+    var b: [96]u8 = undefined;
+    cv.rect(2, 2, CW - 4, CH - 4, if (theme.opsOn()) 0 else 15, Color.hex(0x0a1222).alpha(0.6)); // 明るい服の上でも読めるように
+    _ = cv.text(14, 32, 19, fg, std.fmt.bufPrint(&b, "$ {s}{s}", .{ s.cmd[0..s.typed], if (s.typed < s.cmd.len) "_" else "" }) catch "", .{ .bold = true, .max_w = CW - 28 });
+    if (s.typed == s.cmd.len) {
+        var it = std.mem.splitScalar(u8, s.out[0..s.out_len], '\n');
+        var y: f32 = 56;
+        while (it.next()) |l| {
+            if (y > 100) break;
+            _ = cv.text(14, y, 15, acc, l, .{ .max_w = CW - 28 });
+            y += 20;
+        }
+    }
+    const COLS = 11;
+    const top: f32 = 116;
+    const w: f32 = (CW - 24.0) / @as(f32, COLS);
+    const h: f32 = (CH - top - 12) / 4;
+    const last: usize = if (s.typed > 0 and s.typed <= s.cmd.len) s.cmd[s.typed - 1] else 255;
+    for (0..3) |row| for (0..COLS) |col| {
+        const on = last != 255 and s.typed < s.cmd.len and last != ' ' and last * 7 % (COLS * 3) == row * COLS + col;
+        cv.rect(12 + w * @as(f32, @floatFromInt(col)) + 2, top + h * @as(f32, @floatFromInt(row)) + 2, w - 4, h - 4, if (theme.opsOn()) 0 else 4, acc.alpha(if (on) 0.95 else 0.38));
+    };
+    cv.rect(12 + w * 3 + 2, top + h * 3 + 2, w * 5 - 4, h - 4, if (theme.opsOn()) 0 else 4, acc.alpha(if (last == ' ' and s.typed < s.cmd.len) 0.95 else 0.38));
 }
 
 /// ひらいた窓の札
@@ -792,6 +879,7 @@ pub fn draw(back: bool, vp: [16]f32, eye: [3]f32, pl: Place, acc: Color, view: [
         c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, (SEG + 1) * 2);
     }
     if (!back) drawCard(P, h, pl);
+    if (!back) drawKeys(P, h, pl);
     c.glDepthMask(c.GL_TRUE);
     c.glBindVertexArray(0);
 }
@@ -823,6 +911,36 @@ fn drawCard(P: c.GLuint, h: f32, pl: Place) void {
     c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, (SEG + 1) * 2);
 }
 
+/// 鍵盤の濃さ: 打っている間だけ出る
+fn keysOn() f32 {
+    if (s.op != .type) return 0;
+    const d = s.t - s.op_t;
+    return lib.ease((d - 0.3) / 0.5) * lib.ease((lib.duration(.type) - d) / 0.5);
+}
+
+fn drawKeys(P: c.GLuint, h: f32, pl: Place) void {
+    const on = keysOn();
+    if (on < 0.01) return;
+    const loc = struct {
+        fn f(p: c.GLuint, n: [*:0]const u8) c.GLint {
+            return c.glGetUniformLocation(p, n);
+        }
+    }.f;
+    c.glUniform1f(loc(P, "u_th"), 0);
+    c.glUniform1f(loc(P, "u_turn"), 0);
+    c.glUniform1f(loc(P, "u_w"), width());
+    c.glUniform1f(loc(P, "u_h"), h * 0.72);
+    c.glUniform1f(loc(P, "u_y"), pl.r * lib.KEYS_Y);
+    c.glUniform1f(loc(P, "u_r"), pl.r * 0.74);
+    c.glUniform2f(loc(P, "u_cell"), @floatFromInt(KEYS % GRID), @floatFromInt(KEYS / GRID));
+    c.glUniform1f(loc(P, "u_sel"), 1);
+    c.glUniform1f(loc(P, "u_press"), 0);
+    c.glUniform1f(loc(P, "u_alpha"), weight() * on);
+    const rip = [_]f32{ 0, 0, 100 } ** 6;
+    c.glUniform3fv(loc(P, "u_rip"), 6, &rip);
+    c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, (SEG + 1) * 2);
+}
+
 /// 琴の糸と、その端の番号。糸はまとめて 1 回で描く
 fn drawStrings(vp: [16]f32, pl: Place, acc: Color, view: [2]f32) void {
     if (s.str_prog == 0) s.str_prog = gfx.program(str_vs, str_fs) catch return;
@@ -836,7 +954,7 @@ fn drawStrings(vp: [16]f32, pl: Place, acc: Color, view: [2]f32) void {
     var b: [lib.STRINGS * 2]f32 = undefined;
     for (s.strings, 0..) |x, i| {
         const e = lib.string(x.f, 1);
-        a[i * 4 ..][0..4].* = .{ e[0], e[1], e[2], x.on * weight() };
+        a[i * 4 ..][0..4].* = .{ e[0], e[1], e[2], x.on * weight() * (1 - 0.8 * keysOn()) }; // 鍵盤が出ている間は薄く
         b[i * 2 ..][0..2].* = .{ x.amp * @exp(-(s.t - x.t) * 2.6), @min(x.hot, 1) };
     }
     // 引いている糸は、指先まで折れる
