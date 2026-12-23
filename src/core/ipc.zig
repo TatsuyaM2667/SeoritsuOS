@@ -449,7 +449,7 @@ fn handle(app: *App, line: []const u8, out: []u8) []const u8 {
         // 3D のキャラクター(PMX)を常駐させるワークスペース: character <モデルの .pmx> / off
         // (設定の character { model … } があればそちらが優先)
         const character = @import("../desktop/character.zig");
-        if (arg.len == 0) return "error: character <xxx.pmx | xxx.vrm> | off | pick | drum [spin|press|flip|tap|type|pluck|pull|chord|beat|calm|open] | event <出来事> | motion <xxx.vmd>|off | camera on|off|toggle | act <コマンド行> | task begin <何を> | task end <終了コード> | ai begin|think|ask|done|end";
+        if (arg.len == 0) return "error: character <xxx.pmx | xxx.vrm> | off | pick | drum [spin|press|flip|tap|type|pluck|pull|chord|beat|calm|open] | event <出来事> | motion <xxx.vmd>|off | camera on|off|toggle | visualizer bloom|curtain|halo|off|next|default | act <コマンド行> | task begin <何を> | task end <終了コード> | ai begin|think|ask|done|end";
         // 秘書: 長く走る仕事の始まりと終わり(ターミナルの zsh が送る。ほかの道具からも使える)
         if (eq(u8, arg, "pick")) {
             app.charpick.toggle();
@@ -479,6 +479,16 @@ fn handle(app: *App, line: []const u8, out: []u8) []const u8 {
             const p = std.mem.trim(u8, rest[6..], " ");
             if (eq(u8, p, "on") or eq(u8, p, "off")) character.setCamera(eq(u8, p, "on")) else if (eq(u8, p, "toggle")) character.setCamera(!character.cameraOn()) else return "error: character camera on|off|toggle";
             return if (character.cameraOn()) "on" else "off";
+        }
+        // 音楽のビジュアライザーの種類。引数が無ければ今の種類を答える
+        if (eq(u8, arg, "visualizer")) {
+            const vis = @import("../desktop/visualizer.zig");
+            const Style = @import("ame_lib").beat.Style;
+            const p = std.mem.trim(u8, rest[10..], " ");
+            if (p.len == 0) return @tagName(vis.style(app));
+            vis.choose(if (eq(u8, p, "default")) null else if (eq(u8, p, "next")) vis.style(app).next() else std.meta.stringToEnum(Style, p) orelse
+                return "error: character visualizer bloom(水の輪)|curtain(光の幕)|halo(光の環)|off|next|default(設定に戻す)");
+            return @tagName(vis.style(app));
         }
         // 端末の今のフォルダはタブで区切って前に付ける(zsh が送る。無ければ窓は出さない): act [<フォルダ>\t]<コマンド行>
         if (eq(u8, arg, "act")) {

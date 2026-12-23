@@ -17,6 +17,7 @@ const lib = @import("ame_lib");
 const stage = @import("stage.zig");
 const drum = @import("drum.zig");
 const rails = @import("rails.zig");
+const visualizer = @import("visualizer.zig");
 const reach = @import("reach.zig");
 const arms = @import("arms.zig");
 const sway = @import("sway.zig");
@@ -3727,7 +3728,16 @@ pub fn draw(app: *App, out: *Output, pw: c_int, ph: c_int, ptr: ?[2]f32, cv: ?*g
     const partner_first = cam.full and dist3(cam.eye, .{ st_partner.walk_x, st_partner.walk_y, st_partner.walk_z }) > dist3(cam.eye, .{ st.walk_x, st.walk_y, st.walk_z });
     const height = st.hi[1] - st.lo[1];
     if (partner_first) drawPartner(app, out, pw, ph, cam, xmin, xmax, height);
+    // 音楽のビジュアライザー: 体を挟んで、奥の半分と手前の半分
+    visualizer.step(app, dt, st.motion == null and !cam.full and !app.lock.locked);
+    const spot = [3]f32{ st.walk_x, st.walk_y + st.lo[1], st.walk_z };
+    const unit = height / 1.6;
+    const at_head = if (bonePos(st.bn.head)) |h| xform(translate(st.walk_x, st.walk_y, st.walk_z), xform(rot(0, st.facing, 0), h)[0..3].*) else [4]f32{ spot[0], spot[1] + height * 0.88, spot[2], 1 };
+    const behind = [3]f32{ at_head[0], at_head[1] + unit * 0.05, at_head[2] + unit * 0.16 };
+    const px = [2]f32{ @floatFromInt(pw), @floatFromInt(ph) };
+    visualizer.draw(app, true, cam.vp, spot, unit, behind, px);
     render(app, out, pw, ph, cam, mul(translate(st.walk_x, st.walk_y, st.walk_z), rot(0, st.facing, 0)), 1);
+    visualizer.draw(app, false, cam.vp, spot, unit, behind, px);
     if (!partner_first) drawPartner(app, out, pw, ph, cam, xmin, xmax, height);
     occl_now = false;
     // クリック・ホバーの当たり判定: 体の外枠を画面に写した矩形(論理座標)

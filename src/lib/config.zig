@@ -12,6 +12,7 @@
 // 値: 数値 / 文字列("…") / 裸の単語 / #RRGGBB / true|false
 // 未知のキーは警告して無視(古い設定でも起動できるように)。
 const std = @import("std");
+const beat = @import("beat.zig");
 
 /// world = 星の海(空と海が地平線で出会う世界。時刻で朝・昼・夕・夜が移る)
 pub const WallMode = enum(c_int) { aurora = 0, rain = 1, image = 2, video = 3, world = 4 };
@@ -185,6 +186,8 @@ pub const Config = struct {
     /// 伴侶(光る小さな蝶)・足元の水紋・ねぎらいや休憩の一言・クリックやホバーへの反応・AI(Claude Code など)と連動
     char_companion: bool = true,
     char_ripple: bool = true,
+    /// 曲が鳴っている間、キャラクターを囲んで光るビジュアライザー(ame-ctl・ランチャーで選ぶと、そちらを優先)
+    char_visualizer: beat.Style = .curtain,
     char_chatter: bool = true,
     char_interact: bool = true,
     char_ai: bool = true,
@@ -566,6 +569,8 @@ fn apply(cfg: *Config, sec: []const u8, key: []const u8, val: []const u8, diag: 
             cfg.char_ripple = boolean(val) orelse true;
         } else if (eq(u8, key, "follow") or eq(u8, key, "pomodoro") or eq(u8, key, "piano")) {
             // なくなった機能(前の見本の設定に入っていたので、書いてあっても読み飛ばす)
+        } else if (eq(u8, key, "visualizer")) {
+            if (std.meta.stringToEnum(beat.Style, val)) |v| cfg.char_visualizer = v else ok = false;
         } else if (eq(u8, key, "chatter")) {
             cfg.char_chatter = boolean(val) orelse true;
         } else if (eq(u8, key, "interact")) {
@@ -631,6 +636,15 @@ test "ガラスの質感" {
     try std.testing.expectEqual(@as(f32, 1), parse("theme {\n  glass frosted\n}\n", .{}, &d).glass_frost);
     try std.testing.expectEqual(@as(f32, 0.5), parse("theme {\n  glass 0.5\n}\n", .{}, &d).glass_frost);
     try std.testing.expectEqual(@as(f32, 0), parse("theme {\n  glass bogus\n}\n", .{}, &d).glass_frost);
+}
+
+test "ビジュアライザーの種類(書かなければ光の幕、知らない名前は誤り)" {
+    var d = Diag{};
+    try std.testing.expectEqual(beat.Style.curtain, parse("character {\n  walk on\n}\n", .{}, &d).char_visualizer);
+    try std.testing.expectEqual(beat.Style.halo, parse("character {\n  visualizer halo\n}\n", .{}, &d).char_visualizer);
+    try std.testing.expectEqual(@as(usize, 0), d.len);
+    try std.testing.expectEqual(beat.Style.curtain, parse("character {\n  visualizer star\n}\n", .{}, &d).char_visualizer);
+    try std.testing.expect(d.len > 0);
 }
 
 test "キャラクターの機能の切り替え(なくなった follow・pomodoro・piano は読み飛ばす)" {

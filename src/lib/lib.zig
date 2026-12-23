@@ -31,6 +31,7 @@ pub const flip = @import("flip.zig");
 pub const drum = @import("drum.zig");
 pub const cue = @import("cue.zig");
 pub const filer = @import("filer.zig");
+pub const beat = @import("beat.zig");
 
 test {
     _ = lrc;
@@ -63,4 +64,5 @@ test {
     _ = drum;
     _ = cue;
     _ = filer;
+    _ = beat;
 }

@@ -160,7 +160,8 @@ ame-character claude-hooks install   # 足す(元のものは settings.json.bak-
 - **クリック・ホバー**: 壁紙の上の彼女をクリックすると、軽く会釈します(12 秒に 1 回まで)。カーソルを置き続けると、気づいて首をかしげます(25 秒に 1 回まで)。
 - **描き方**: スキニングは GPU(ボーンの行列はテクスチャで渡す)、足は D のボーン(足D・ひざD・足首D)があればそれを動かす(多くのモデルは体を D のボーンで動かす)、輪郭線は材質の「縁」の指定に従う背面法、2 段のトゥーンと縁の柔らかい光。テクスチャは PNG・JPG・BMP・TGA で、Windows 流の道(`\` 区切り・大文字小文字の違い)も探します。
 - **軽さ**: いる間だけ描き、いなくなると描く先(MSAA のフレームバッファ)も解放します。描くのはキャラクターを囲む範囲だけで、止まった壁紙は描き直しません。6 万 7 千頂点のモデルで、歩いている間 CPU 4%・メモリ +20MB ほど(入れ子の画面の実測)。秘書の窓は作業の間だけ作ります。
-- **設定**: `character { model "…" ; workspace all ; side center ; scale 0.75 ; walk on ; look on ; companion on ; ripple on ; chatter on ; interact on ; ai on }`。`side` は立つ所で、`left`・`center`(既定)・`right` です。機能ごとにオン/オフできます。描画が重いとき(1 コマの描画の平均が 7ms を超える)は、伴侶と水紋を自動で省きます。
+- **音楽のビジュアライザー**: 曲が鳴っている間、キャラクターのまわりが曲に合わせて光ります。種類は 3 つで、**光の幕**(体を囲む 4 枚の幕。上の縁が音の波形で、左が低音・右が高音。初めはこれ)、**水の輪**(足元に広がる光の粒。キックの波が外へ走る)、**光の環**(腰をめぐる粒の環と、頭の後ろの後光)。スネアで朱に染まります。ランチャーの「ビジュアライザー」(Enter で次の種類へ)か `ame-ctl character visualizer curtain|bloom|halo|off|next|default` で選びます。踊っている間は出ません。電池の間は粒を半分にし、`reduce-motion` では動かしません。
+- **設定**: `character { model "…" ; workspace all ; side center ; scale 0.75 ; walk on ; look on ; companion on ; ripple on ; visualizer curtain ; chatter on ; interact on ; ai on }`。`side` は立つ所で、`left`・`center`(既定)・`right` です。機能ごとにオン/オフできます。描画が重いとき(1 コマの描画の平均が 7ms を超える)は、伴侶と水紋を自動で省きます。
 - **未確認**: 実際のセッション(実画面の River)での動作、実際に配布されているモデルの zip の展開、実際の Claude Code からフックを受けること。入れ子のヘッドレス画面で、移動・待機・会釈(仮想ポインタのクリック)・長いコマンド(成功と失敗)・AI の合図(`ame-ctl` から送ったもの)、の流れを確かめています。
 
 ## OS の中を見せる筒 {#drum}

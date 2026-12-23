@@ -76,7 +76,8 @@ River 0.3 のセッションでも、シェル部分(ドロワー・壁紙・ラ
   - 壁紙の上の彼女をクリックすると軽く会釈し(12 秒に 1 回まで)、カーソルを置き続けると首をかしげます
   - 描き方: スキニングは GPU、輪郭線は材質の「縁」の指定に従います。テクスチャは PNG・JPG・BMP・TGA(Windows 流の道・大文字小文字の違いも探します)
   - 軽さ: いる間だけ描き、いなくなると描く先(MSAA のフレームバッファ)も解放します。描くのはキャラクターを囲む範囲だけで、止まった壁紙は描き直しません(入れ子の画面の実測で、6 万 7 千頂点のモデルが、歩いている間 CPU 4%・メモリ +20MB ほど)
-  - 設定: `character { workspace all ; side center ; scale 0.75 ; walk on ; look on ; companion on ; ripple on ; chatter on ; interact on ; ai on ; sway on }`(`side` は立つ所で `left`・`center`・`right`。機能ごとにオン/オフ。描画が重いとき(1 コマ 7ms 超)は伴侶と水紋を自動で省きます)
+  - **音楽のビジュアライザー**: 曲が鳴っている間、キャラクターのまわりが曲に合わせて光ります。種類は 3 つで、**光の幕**(体を囲む 4 枚の幕。上の縁が音の波形で、左が低音・右が高音。初めはこれ)、**水の輪**(足元に広がる光の粒。キックの波が外へ走る)、**光の環**(腰をめぐる粒の環と、頭の後ろの後光)。スネアで朱に染まります。ランチャーの「ビジュアライザー」(Enter で次の種類へ)か `ame-ctl character visualizer curtain|bloom|halo|off|next|default` で選びます。踊っている間は出ません。電池の間は粒を半分にし、`reduce-motion` では動かしません。
+  - 設定: `character { workspace all ; side center ; scale 0.75 ; walk on ; look on ; companion on ; ripple on ; visualizer curtain ; chatter on ; interact on ; ai on ; sway on }`(`side` は立つ所で `left`・`center`・`right`。機能ごとにオン/オフ。描画が重いとき(1 コマ 7ms 超)は伴侶と水紋を自動で省きます)
   - **未確認**: 実際のセッション(実画面の River)での動作、実際に配布されているモデルの zip の展開、Claude Code のフックを実際の Claude Code から受けること(入れ子のヘッドレス画面で `ame-ctl` から同じ合図を送って確かめただけです)
 - **壁紙の置き場**: `~/Pictures/wallpapers`・`~/.config/ame-shell/wallpapers`・`~/.local/share/ame-shell/wallpapers`・`<prefix>/share/ame-shell/wallpapers`(同じ名前は 1 つにまとめる)。ame-update は、追加の壁紙を非公開リポジトリ(`AME_WALLPAPERS_REPO` で変更、空で無効)から取ってきます。GitHub にログインしていない場合は案内を出すだけです(`gh auth login && gh auth setup-git`)
 - **配色は壁紙から自動**: 壁紙の一番鮮やかな色からアクセント、ガラス・文字色も合わせてなめらかに遷移。再生中はアルバムアートの色に。くすんだ緑や、エラーと紛らわしい赤は避ける

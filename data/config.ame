@@ -137,6 +137,7 @@ character {
   look on                 // カーソルの方を見る
   companion on            // 伴侶(光る小さな蝶)
   ripple on               // 足元のごく薄い水紋(性格が「静か」のとき)
+  visualizer curtain      // 曲が鳴っている間の光: curtain(光の幕)/ bloom(水の輪)/ halo(光の環)/ off。ランチャーの「ビジュアライザー」でも選べる
   chatter on              // ビルド・テストの成否や長い作業のあとの一言
   interact on             // クリックで会釈・カーソルを置き続けると首をかしげる
   ai on                   // AI(Claude Code など)の作業と連動する
