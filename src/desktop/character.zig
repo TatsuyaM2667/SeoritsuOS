@@ -48,8 +48,13 @@ const anim = @import("../gfx/anim.zig");
 const log = std.log.scoped(.character);
 const ca = std.heap.c_allocator;
 
-/// テクスチャの一辺の上限(大きいものは半分ずつ縮める。メモリのため)
-const MAX_TEX = 2048;
+/// テクスチャの一辺の上限。全身が画面に収まる大きさで描くので、ふつうの画面では 1024 で見分けがつかない
+/// (2048 だと 1 枚 22MB で、モデルによっては GPU のメモリを 200MB 近くよけいに使う)
+fn maxTex() c_int {
+    const app = st.app orelse return 1024;
+    for (app.outputs.items) |o| if (o.height * @as(u32, @intCast(@max(o.scale, 1))) > 1440) return 2048;
+    return 1024;
+}
 const BONE_TEX_W = 256;
 
 // ---------------------------------------------------------------------------
@@ -152,9 +157,9 @@ pub fn resolve(dir: []const u8, rel: []const u8, buf: []u8) ?[:0]const u8 {
     return buf[0..cur.len :0];
 }
 
-fn loadThread(s: *State, path: []u8) void {
+fn loadThread(s: *State, path: []u8, max_tex: c_int) void {
     defer ca.free(path);
-    const res = loadAll(path) catch |e| {
+    const res = loadAll(path, max_tex) catch |e| {
         log.warn("{s} を読めません: {s}", .{ path, @errorName(e) });
         s.state.store(.failed, .release);
         return;
@@ -163,7 +168,13 @@ fn loadThread(s: *State, path: []u8) void {
     s.state.store(.loaded, .release);
 }
 
-fn loadAll(path: []const u8) !*Loaded {
+/// 描く材質が使うテクスチャか(スフィア・トゥーンと、透明な材質だけのものは描かないので読まない)
+fn drawn(m: *const pmx.Model, ti: usize) bool {
+    for (m.materials) |mt| if (mt.texture == @as(i32, @intCast(ti)) and mt.index_count > 0 and mt.diffuse[3] > 0.001) return true;
+    return false;
+}
+
+fn loadAll(path: []const u8, max_tex: c_int) !*Loaded {
     const data = try std.fs.cwd().readFileAlloc(ca, path, 512 << 20);
     defer ca.free(data);
     // VRM・glTF のバイナリ(.vrm・.glb)は、PMX と同じ形に直して読む。テクスチャはファイルの中に埋め込まれている
@@ -182,6 +193,7 @@ fn loadAll(path: []const u8) !*Loaded {
     const images = try ca.alloc(Image, model.textures.len);
     for (images, model.textures, 0..) |*img, rel, ti| {
         img.* = .{};
+        if (!drawn(&model, ti)) continue;
         var w: c_int = 0;
         var h: c_int = 0;
         var n: c_int = 0;
@@ -190,7 +202,7 @@ fn loadAll(path: []const u8) !*Loaded {
                 log.info("テクスチャを読めません: {s}", .{rel});
                 continue;
             };
-            while (w > MAX_TEX or h > MAX_TEX) lib.pixels.halveInPlace(px, &w, &h);
+            while (w > max_tex or h > max_tex) lib.pixels.halveInPlace(px, &w, &h);
             if (ti < alpha_cut.len and alpha_cut[ti] >= 0) {
                 const cut: u8 = @intFromFloat(std.math.clamp(alpha_cut[ti] * 255, 0, 255));
                 var k: usize = 3;
@@ -208,7 +220,7 @@ fn loadAll(path: []const u8) !*Loaded {
             log.info("テクスチャを読めません: {s}", .{rel});
             continue;
         };
-        while (w > MAX_TEX or h > MAX_TEX) lib.pixels.halveInPlace(px, &w, &h);
+        while (w > max_tex or h > max_tex) lib.pixels.halveInPlace(px, &w, &h);
         img.* = .{ .px = px, .w = w, .h = h };
     }
     const l = try ca.create(Loaded);
@@ -225,6 +237,8 @@ const LoadState = enum(u8) { none, loading, loaded, failed };
 const Fbo = struct {
     /// 描く先(出力・秘書のサーフェス)ごとに 1 つ
     key: ?*const anyopaque = null,
+    /// 描いている横の範囲(-1〜1)。体が揺れるたびに作り直さないよう、前の範囲を覚えておく
+    range: [2]f32 = .{ 0, 0 },
     w: c_int = 0,
     h: c_int = 0,
     ms_fbo: c.GLuint = 0,
@@ -3089,7 +3103,7 @@ fn ensureReady(app: *App) bool {
             st.thumb_done = if (thumbPath(path, &tb)) |tp| (std.fs.cwd().access(tp, .{}) catch null) != null else true;
             const owned = ca.dupe(u8, path) catch return false;
             st.state.store(.loading, .release);
-            st.thread = std.Thread.spawn(.{}, loadThread, .{ st, owned }) catch {
+            st.thread = std.Thread.spawn(.{}, loadThread, .{ st, owned, maxTex() }) catch {
                 ca.free(owned);
                 st.state.store(.failed, .release);
                 return false;
@@ -3413,6 +3427,12 @@ fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, mode
     if (cam.full) {
         x0 = -1;
         x1 = 1;
+    } else if (x1 > x0) {
+        // 幅が変わると描画先(4 倍のサンプルで大きい)を作り直すので、揺れるだけなら前の範囲のまま描く
+        const was: [2]f32 = for (&st.fbos) |*f| {
+            if (f.key == key) break f.range;
+        } else .{ 0, 0 };
+        x0, x1 = lib.pixels.steadyRange(was, x0, x1);
     }
     y0 = -1;
     y1 = 1;
@@ -3422,6 +3442,7 @@ fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, mode
     const sub = mul(scale3(2 / (x1 - x0), 2 / (y1 - y0), 1), translate(-(x0 + x1) / 2, -(y0 + y1) / 2, 0));
     const vp = mul(sub, cam.vp);
     const f = fboFor(key, fw, fh) orelse return;
+    f.range = .{ x0, x1 };
 
     const lids = updateFace(); // 表情の VMD がまぶたを動かす間は、自前のまばたき・ふだんの顔・微笑みを重ねない
     const bw = if (lids) 0 else blinkWeight(st.time);

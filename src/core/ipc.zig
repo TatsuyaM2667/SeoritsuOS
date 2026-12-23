@@ -305,6 +305,7 @@ fn handle(app: *App, line: []const u8, out: []u8) []const u8 {
         app.sys.battery.present = true;
         app.sys.battery.percent = std.fmt.parseInt(u8, arg, 10) catch return "error: 残り% を数で";
         app.sys.battery.on_ac = std.mem.indexOf(u8, rest, "ac") != null;
+        for (app.outputs.items) |o| if (o.wall) |w| w.powerChanged();
         app.sys.battery.charging = app.sys.battery.on_ac;
         app.syswatch.checkBattery();
         app.redrawBars();

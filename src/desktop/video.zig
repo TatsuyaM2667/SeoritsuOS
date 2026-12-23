@@ -201,6 +201,8 @@ pub const Player = struct {
     /// follow: 最後に位置を見た時刻と、動画の長さ(秒)
     followed_ms: u64 = 0,
     length: f64 = 0,
+    /// 動画の 1 秒のコマ数(分からなければ 0)
+    fps: f64 = 0,
     max_w: c_int,
     max_h: c_int,
 
@@ -222,6 +224,8 @@ pub const Player = struct {
         // 壁紙向け: 音なし・無限ループ・ハードウェア復号・字幕や OSD なし
         const opts = [_][2][*:0]const u8{
             .{ "vo", "libmpv" },
+            // 拡大・縮小を軽い方式に(既定の凝った方式は、4K の動画で GPU のメモリを約 220MB・GPU の時間を 4 割よけいに使う)
+            .{ "profile", "fast" },
             .{ "hwdec", "auto-safe" },
             .{ "loop-file", "inf" },
             .{ "audio", "no" },
@@ -376,6 +380,7 @@ pub const Player = struct {
         var vh: i64 = 0;
         if (a.get_property(self.mpv, "dwidth", FORMAT_INT64, &vw) < 0 or a.get_property(self.mpv, "dheight", FORMAT_INT64, &vh) < 0) return;
         if (vw <= 0 or vh <= 0) return;
+        if (a.get_property(self.mpv, "container-fps", FORMAT_DOUBLE, &self.fps) < 0) self.fps = 0;
         // 画面より大きい動画は画面の大きさまで縮めて描く(4K 動画でも描画の負荷を抑える)
         const sx = @as(f64, @floatFromInt(self.max_w)) / @as(f64, @floatFromInt(vw));
         const sy = @as(f64, @floatFromInt(self.max_h)) / @as(f64, @floatFromInt(vh));

@@ -75,6 +75,8 @@ pub const Wallpaper = struct {
     player: ?*video.Player = null,
     prev_player: ?*video.Player = null,
     /// 動画の最初のコマから配色を作ったか
+    /// 動画をタイマーの間隔で描いているか(videoSlowed。onVideo が切り替える)
+    video_slow: bool = false,
     video_scheme_done: bool = false,
 
     pub fn create(app: *App, out: *Output) !*Wallpaper {
@@ -139,7 +141,13 @@ pub const Wallpaper = struct {
 
     fn animated(self: *Wallpaper) bool {
         // ステージの雲などが動く間も描き続ける(止まっている所の絵とぼかしは使い回す)
-        return self.wallAnimated() or self.charVisible() or self.opsVisible() or self.stageMoving();
+        return self.wallAnimated() or self.charVisible() or self.opsVisible() or self.stageMoving() or self.videoSlowed();
+    }
+
+    /// バッテリーの間は、30 コマより速い動画をタイマーの間隔(fps)で描く。間のコマは mpv が飛ばすので、動画の速さは変わらない
+    fn videoSlowed(self: *Wallpaper) bool {
+        const p = self.player orelse return false;
+        return self.mode == .video and p.fps > 35 and !self.app.sys.battery.on_ac and !self.covered;
     }
 
     fn stageMoving(self: *Wallpaper) bool {
@@ -178,7 +186,7 @@ pub const Wallpaper = struct {
         const refresh: f32 = if (self.out.refresh_mhz <= 0) 60 else @as(f32, @floatFromInt(self.out.refresh_mhz)) / 1000.0;
         const want = if (on_ac) cfg.wall_fps else cfg.wall_battery_fps;
         // キャラクターがいる間はバッテリーでも 30 を下回らない(12 では動きがカクカクして、震えて見える)
-        return @min(if (self.charVisible() or self.opsVisible()) @max(want, 30) else want, refresh);
+        return @min(if (self.charVisible() or self.opsVisible() or self.videoSlowed()) @max(want, 30) else want, refresh);
     }
 
     fn updateTimer(self: *Wallpaper) void {
@@ -296,7 +304,12 @@ pub const Wallpaper = struct {
                 return;
             }
             if (redraw) {
-                self.surf.schedule();
+                // 動画の速さが分かった・電源が変わった: 描くきっかけ(タイマーか、動画のコマか)を切り替える
+                if (self.videoSlowed() != self.video_slow) {
+                    self.video_slow = !self.video_slow;
+                    self.updateTimer();
+                }
+                if (!self.video_slow) self.surf.schedule();
                 // ロック中は壁紙のサーフェスが隠れて描かれないので、ロック画面に描き直してもらう(動画が止まらない)
                 if (self.app.lock.locked) self.app.lock.scheduleAll();
             }
@@ -522,6 +535,7 @@ pub const Wallpaper = struct {
             app.gpu.makeCurrent(s.egl_surf);
             ops.renderVideo(app, self.out);
         }
+        const new_frame = (if (self.player) |p| p.frame_ready else false) or self.prev_player != null;
         if (self.player) |p| {
             p.render();
             if (p.tex != 0) {
@@ -541,8 +555,8 @@ pub const Wallpaper = struct {
         const pw: c_int = @intFromFloat(@as(f32, @floatFromInt(s.width * @as(u32, @intCast(s.scale)))) * scale);
         const ph: c_int = @intFromFloat(@as(f32, @floatFromInt(s.height * @as(u32, @intCast(s.scale)))) * scale);
         const char_on = to_screen and self.charVisible();
-        // キャラクターだけが動いている(壁紙は止まっている)ときは、前に描いた壁紙とブラーをそのまま使う
-        const wall_still = (char_on or ops_on) and !self.wallAnimated() and !transitioning and self.player == null and self.prev_player == null and
+        // キャラクターだけが動いている(壁紙は止まっている・動画の次のコマがまだ)ときは、前に描いた壁紙とブラーをそのまま使う
+        const wall_still = (char_on or ops_on) and !self.wallAnimated() and !transitioning and !new_frame and
             self.first_frames >= 2 and pw == self.last_pw and ph == self.last_ph;
         self.last_pw = pw;
         self.last_ph = ph;

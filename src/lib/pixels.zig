@@ -42,3 +42,20 @@ test "半分にする" {
     try std.testing.expectEqual(@as(u32, 0), halvings(3000, 2000, 1920, 1080));
     try std.testing.expectEqual(@as(u32, 0), halvings(4096, 2160, 0, 0));
 }
+
+/// 毎コマ少しずつ変わる範囲を、描画先を作り直さなくて済むように落ち着かせる: 前の範囲に収まり、余りが大きくなければ
+/// 前のまま。はみ出したら 1/8 の目盛りへ広げる(-1〜1 の座標)
+pub fn steadyRange(was: [2]f32, lo: f32, hi: f32) [2]f32 {
+    if (was[0] <= lo and was[1] >= hi and (was[1] - was[0]) - (hi - lo) < 0.5) return was;
+    return .{ @max(-1, @floor(lo * 8) / 8), @min(1, @ceil(hi * 8) / 8) };
+}
+
+test "描く範囲は、少し揺れるだけなら変わらない" {
+    const eq = std.testing.expectEqual;
+    const a = steadyRange(.{ 0, 0 }, -0.31, 0.3);
+    try eq([2]f32{ -0.375, 0.375 }, a);
+    try eq(a, steadyRange(a, -0.36, 0.33)); // 揺れ
+    try eq([2]f32{ -0.5, 0.375 }, steadyRange(a, -0.4, 0.33)); // はみ出した
+    try eq([2]f32{ -0.125, 0.125 }, steadyRange(.{ -1, 1 }, -0.1, 0.1)); // 余りすぎ
+    try eq([2]f32{ -1, 1 }, steadyRange(a, -0.99, 1));
+}
