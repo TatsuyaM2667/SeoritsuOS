@@ -10,18 +10,21 @@ pub const Style = enum {
     bloom,
     /// 体をぐるりと囲む、つながった光の幕
     curtain,
+    /// 体をぐるりと囲む、とげの立つ透明な磁性流体の輪
+    ferro,
     /// 腰の傾いた輪と、頭の後ろの光の輪
     halo,
     off,
 
     pub fn next(s: Style) Style {
-        return @enumFromInt(@intFromEnum(s) +% 1);
+        return if (s == .off) .bloom else @enumFromInt(@intFromEnum(s) + 1);
     }
 
     pub fn label(s: Style) []const u8 {
         return switch (s) {
             .bloom => "水の輪",
             .curtain => "光の幕",
+            .ferro => "磁性流体",
             .halo => "光の環",
             .off => "オフ",
         };
@@ -131,6 +134,6 @@ test "拍: 無音に戻ると消え、値は 0 … 1 に収まる" {
 }
 
 test "種類: 順に回って戻る" {
-    try t_.expectEqual(Style.off, Style.bloom.next().next().next());
+    try t_.expectEqual(Style.off, Style.bloom.next().next().next().next());
     try t_.expectEqual(Style.bloom, Style.off.next());
 }

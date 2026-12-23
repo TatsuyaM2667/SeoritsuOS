@@ -3735,9 +3735,9 @@ pub fn draw(app: *App, out: *Output, pw: c_int, ph: c_int, ptr: ?[2]f32, cv: ?*g
     const at_head = if (bonePos(st.bn.head)) |h| xform(translate(st.walk_x, st.walk_y, st.walk_z), xform(rot(0, st.facing, 0), h)[0..3].*) else [4]f32{ spot[0], spot[1] + height * 0.88, spot[2], 1 };
     const behind = [3]f32{ at_head[0], at_head[1] + unit * 0.05, at_head[2] + unit * 0.16 };
     const px = [2]f32{ @floatFromInt(pw), @floatFromInt(ph) };
-    visualizer.draw(app, true, cam.vp, spot, unit, behind, px);
+    visualizer.draw(app, true, cam.vp, cam.eye, spot, unit, behind, px);
     render(app, out, pw, ph, cam, mul(translate(st.walk_x, st.walk_y, st.walk_z), rot(0, st.facing, 0)), 1);
-    visualizer.draw(app, false, cam.vp, spot, unit, behind, px);
+    visualizer.draw(app, false, cam.vp, cam.eye, spot, unit, behind, px);
     if (!partner_first) drawPartner(app, out, pw, ph, cam, xmin, xmax, height);
     occl_now = false;
     // クリック・ホバーの当たり判定: 体の外枠を画面に写した矩形(論理座標)

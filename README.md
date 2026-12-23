@@ -5,19 +5,31 @@
 caelestia-shell・end-4・ilyamiro の雰囲気を目指しつつ、Quickshell / QML / Qt / Python / C++ を使わず **Zig・Odin・C・WebAssembly** だけで書いています。
 Chimera Linux(musl + dinit)向け。SDDM から選べるセッションつき。
 
-![ame-shell](docs/screenshots/hero.png)
+![SeoritsuOS のデスクトップ](docs/screenshots/hero.webp)
 
 | | |
 |---|---|
-| ![ダッシュボード](docs/screenshots/dashboard.png) | ![メディアと同期歌詞](docs/screenshots/media.png) |
-| ![パフォーマンス](docs/screenshots/performance.png) | ![ワークスペースとアプリ](docs/screenshots/workspaces.png) |
-| ![ランチャー](docs/screenshots/launcher.png) | ![壁紙ピッカー](docs/screenshots/wallpaper-picker.png) |
-| ![壁紙から作る配色](docs/screenshots/theme-from-wallpaper.png) | ![ロック画面](docs/screenshots/lock.png) |
+| ![ダッシュボード](docs/screenshots/dashboard.webp) | ![メディアと同期歌詞](docs/screenshots/media.webp) |
+| ![パフォーマンス](docs/screenshots/performance.webp) | ![ワークスペースとアプリ](docs/screenshots/workspaces.webp) |
+| ![ランチャー](docs/screenshots/launcher.webp) | ![壁紙ピッカー](docs/screenshots/wallpaper-picker.webp) |
+| ![壁紙から作る配色](docs/screenshots/theme-from-wallpaper.webp) | ![ロック画面](docs/screenshots/lock.webp) |
+
+動いているところ(どれも実際に動かして録画したもの):
+
+| 起動アニメ「映る波紋」 | ロックと解除(Super+L) |
+|---|---|
+| ![起動アニメ](docs/screenshots/anim-intro.webp) | ![ロックと解除](docs/screenshots/anim-lock.webp) |
+| **終了「雨を巻き戻す」** | **作戦空間への裏返り(Super+O)** |
+| ![終了のアニメ](docs/screenshots/anim-leave.webp) | ![作戦空間](docs/screenshots/anim-ops.webp) |
 
 ## 特徴
 
 ### 画面のふちから生えるドロワー(caelestia 風)
 画面を細い枠が囲み、左に縦バー。枠の縁にカーソルを乗せると、そこからドロワーが「ニョキッ」と生えてきます(枠とドロワーは 1 つの SDF シェーダで smooth-min 融合しているので、付け根に丸みのある首ができる)。
+
+| メディア | ランチャー |
+|---|---|
+| ![回るレコードと同期歌詞](docs/screenshots/anim-media.webp) | ![打つたびに並び替わる](docs/screenshots/anim-launcher.webp) |
 
 - **上: ダッシュボード** — 4 つのタブ
   - ダッシュボード: 天気・機種/CPU/GPU 名・ユーザーの写真(クリックで選べる)・カレンダー・メディア
@@ -36,6 +48,9 @@ Chimera Linux(musl + dinit)向け。SDDM から選べるセッションつき。
 
 ### River 0.5 では本物のウィンドウアニメーション
 River 0.5 は「描画は River、配置はウィンドウマネージャ」という分担です。ame-shell がそのウィンドウマネージャを兼ねます(`src/wm/`)。
+
+![窓が開く・並び替わる・入れ替わる・閉じる](docs/screenshots/anim-windows.webp)
+
 - Hyprland の **dwindle** 配置。ワークスペースごとに分け目の木を持ち、ワークスペースは 1〜9
   - 新しい窓は、カーソルの下の窓の場所を 2 つに分け、カーソルの反対側に入る。左半分の窓の上で開けば、左半分がさらに分かれる
 - **フォーカスは常にカーソルの下の窓**。新しく開いた窓はフォーカスを取らない(ダイアログだけは取る)
@@ -47,6 +62,9 @@ River 0.5 は「描画は River、配置はウィンドウマネージャ」と�
 River 0.3 のセッションでも、シェル部分(ドロワー・壁紙・ランチャーなど)はそのまま使えます。
 
 ### 壁紙と配色
+
+![壁紙ピッカーで選ぶと、配色も変わる](docs/screenshots/anim-wallpaper.webp)
+
 - **ロゴと起動アニメ「映る波紋」**: ロゴは `data/logo/`(`seoritsu-logo.svg`・28px 以下用の `-small`・明るい背景用の `-light`)。ログインした直後(River 0.5 のセッションの最初の起動だけ)、黒の真ん中に一滴が落ち、白い点と地平線、地平線で上下に分かれた六角形の輪(下は水面に映った影)が生まれ、輪が波紋になって広がった所から星の海とデスクトップが見えてきます。枠と縦バーがばねで入り、ロゴは縦バーの左上へ縮んで収まります(約 2.7 秒。キーかクリックで飛ばせます。準備が遅いときは輪が呼吸するように明滅して待ちます)。ログイン画面(ame-greeter・SDDM)は、入れたら画面が真ん中のシアンの線へ畳まれて黒になり、そこへつながります。**終了のアニメ「雨を巻き戻す」**: ログアウト・再起動・電源オフでは、雨が下から昇って真ん中に集まり、ロゴを描いてから上へ消え、真っ黒になってから実行します(約 3.2 秒、`intro short` では半分。キーかクリックで飛ばせます)。**ロックのアニメ「一滴が落ちる」**: Super+L では、一滴が落ち、広がる六角形の波紋の内側がロック画面になります(約 1.8 秒。鍵は始まる前に掛かり、途中で打った文字はパスワードに入ります)。**解除のアニメ**: 起動アニメの短い版です。ロック画面の真ん中にロゴが開き、輪が広がった内側からデスクトップが見え、ロゴは縦バーの左上へ縮みます(約 1.4 秒。鍵は始まるときに外れ、その間も操作できます)。`shell { intro on|off|short; logo seoritsu|os; reduce-motion on }`(short は波紋から、reduce-motion は動きなし)。`AME_INTRO=1 AME_INTRO_AT=1.4` でその時刻の絵のまま止めて確かめられます
 - **星の海(既定の世界)**: 空と海が地平線で出会う、シェーダで描く世界。時刻で朝・昼・夕・夜が移り(太陽と月が空を渡る)、海は空を映して波でゆらぎます。夜は星・天の川・オーロラ・流れ星と、海の中の光る粒。画面全体を水滴と光の粒がゆっくり昇っていきます。`ame-ctl wallpaper world`(`AME_WORLD_HOUR=18` で時刻を固定して試せます)
 - **水滴の窓**: River 0.5 の内蔵 WM のとき、開いた窓の角が丸くなり、縁に水の表面のような光(左上から照らす)、外に柔らかい影が付きます。River は窓の角を透かせないので、上に重なる枠の面が角を後ろの壁紙(ぼかし)で塗って丸く見せます(ほかの窓に重なる角は四角いまま。全画面の窓は角を付けません)
@@ -76,7 +94,7 @@ River 0.3 のセッションでも、シェル部分(ドロワー・壁紙・ラ
   - 壁紙の上の彼女をクリックすると軽く会釈し(12 秒に 1 回まで)、カーソルを置き続けると首をかしげます
   - 描き方: スキニングは GPU、輪郭線は材質の「縁」の指定に従います。テクスチャは PNG・JPG・BMP・TGA(Windows 流の道・大文字小文字の違いも探します)
   - 軽さ: いる間だけ描き、いなくなると描く先(MSAA のフレームバッファ)も解放します。描くのはキャラクターを囲む範囲だけで、止まった壁紙は描き直しません(入れ子の画面の実測で、6 万 7 千頂点のモデルが、歩いている間 CPU 4%・メモリ +20MB ほど)
-  - **音楽のビジュアライザー**: 曲が鳴っている間、キャラクターのまわりが曲に合わせて光ります。種類は 3 つで、**光の幕**(体をぐるりと囲む、切れ目のない 1 枚の幕。上の縁が音の波形で、低い音の山と高い音の山が交互に並ぶ。初めはこれ)、**水の輪**(足元に広がる光の粒。キックの波が外へ走る)、**光の環**(腰をめぐる粒の環と、頭の後ろの後光)。スネアで朱に染まります。ランチャーの「ビジュアライザー」(Enter で次の種類へ)か `ame-ctl character visualizer curtain|bloom|halo|off|next|default` で選びます。踊っている間は出ません。電池の間は粒を半分にし、`reduce-motion` では動かしません。
+  - **音楽のビジュアライザー**: 曲が鳴っている間、キャラクターのまわりが曲に合わせて光ります。種類は 4 つで、**光の幕**(体をぐるりと囲む、切れ目のない 1 枚の幕。上の縁が音の波形で、低い音の山と高い音の山が交互に並ぶ。初めはこれ)、**磁性流体**(幕を立体にしたもの。透明な液体の輪に、磁石で立つような円すいのとげが音の波形で伸び、粘りのある液体らしく揺れて戻る。先からしずくも飛ぶ)、**水の輪**(足元に広がる光の粒。キックの波が外へ走る)、**光の環**(腰をめぐる粒の環と、頭の後ろの後光)。スネアで朱に染まります。ランチャーの「ビジュアライザー」(Enter で次の種類へ)か `ame-ctl character visualizer curtain|ferro|bloom|halo|off|next|default` で選びます。踊っている間は出ません。電池の間は粒と網目を半分にし、`reduce-motion` では動かしません。
   - 設定: `character { workspace all ; side center ; scale 0.75 ; walk on ; look on ; companion on ; ripple on ; visualizer curtain ; chatter on ; interact on ; ai on ; sway on }`(`side` は立つ所で `left`・`center`・`right`。機能ごとにオン/オフ。描画が重いとき(1 コマ 7ms 超)は伴侶と水紋を自動で省きます)
   - **未確認**: 実際のセッション(実画面の River)での動作、実際に配布されているモデルの zip の展開、Claude Code のフックを実際の Claude Code から受けること(入れ子のヘッドレス画面で `ame-ctl` から同じ合図を送って確かめただけです)
 - **壁紙の置き場**: `~/Pictures/wallpapers`・`~/.config/ame-shell/wallpapers`・`~/.local/share/ame-shell/wallpapers`・`<prefix>/share/ame-shell/wallpapers`(同じ名前は 1 つにまとめる)。ame-update は、追加の壁紙を非公開リポジトリ(`AME_WALLPAPERS_REPO` で変更、空で無効)から取ってきます。GitHub にログインしていない場合は案内を出すだけです(`gh auth login && gh auth setup-git`)

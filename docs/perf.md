@@ -1,5 +1,7 @@
 # 性能の実測
 
+![ダッシュボードのパフォーマンスのタブ](screenshots/performance.webp)
+
 計測環境: Ryzen 7 7735HS / Radeon 680M / Mesa 26.2.4 / ReleaseFast ビルド / ヘッドレス River 0.3.5(1280x720)内。
 計測方法: `/proc/<pid>/stat` の utime+stime 差分(10 秒)、`/proc/<pid>/status`・`smaps_rollup`、`ame-ctl stats`(シェル内蔵のフレーム統計)、`AME_DEBUG_FRAMES=<ms>`(遅いフレームの内訳)、`AME_DEBUG_MEM=1`(起動段階ごとの RSS)。
 

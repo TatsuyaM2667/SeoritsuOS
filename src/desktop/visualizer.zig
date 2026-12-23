@@ -1,4 +1,4 @@
-// 音楽のビジュアライザー: 曲が鳴っている間、壁紙のキャラクターを囲んで光る。3 種類(lib.beat.Style)を切り替える。
+// 音楽のビジュアライザー: 曲が鳴っている間、壁紙のキャラクターを囲んで光る。4 種類(lib.beat.Style)を切り替える。
 // 壁紙の上に直接描く: 体より奥の半分を体の前に、手前の半分を体の後に(体を描く MSAA の枠を広げないため)。
 // 形はすべて頂点の番号から決め、頂点の配列は使わない。音は音楽カードか島が取り込んでいればその値を、無ければ自分で取り込む。
 const std = @import("std");
@@ -16,6 +16,8 @@ const Style = beat.Style;
 const State = struct {
     spec: data.Spectrum,
     music: beat.Music = .{},
+    /// 磁性流体の高さ。棒の値を、粘りのあるばねで追う(行き過ぎて、揺れながら戻る)
+    goo: [beat.BARS]anim.Spring = .{anim.Spring.init(0, 0.34, 0.38)} ** beat.BARS,
     /// いま出ている種類(替えるときは、薄れきってから次へ)
     shown: Style = .off,
     /// 濃さ
@@ -26,6 +28,7 @@ const State = struct {
 };
 var s: ?State = null;
 var prog: c.GLuint = 0;
+var prog_goo: c.GLuint = 0;
 /// ame-ctl・ランチャーで選んだもの(設定より優先して覚える)。null = まだ読んでいない
 var picked: ?struct { v: ?Style } = null;
 
@@ -73,6 +76,7 @@ pub fn step(app: *App, dt: f32, allow: bool) void {
     if (app.cfg.reduce_motion) {
         v.spec.stop();
         v.music = .{ .bars = .{0.3} ** beat.BARS };
+        for (&v.goo) |*g| g.snap(0.3);
         return;
     }
     const other = shared(app);
@@ -80,9 +84,14 @@ pub fn step(app: *App, dt: f32, allow: bool) void {
     if (v.w <= 0 and want == .off) return;
     v.t = @mod(v.t + dt, 3600);
     v.music.step(if (other) |x| &x.values else &v.spec.values, dt);
+    if (v.shown == .ferro) for (&v.goo, v.music.bars) |*g, b| {
+        g.set(b);
+        _ = g.step(dt);
+    };
     v.ang = @mod(v.ang + dt * switch (v.shown) {
         .bloom => @as(f32, 0.1),
         .curtain => 0.32 * (1 + 1.4 * v.music.k.env),
+        .ferro => 0.16 * (1 + 1.4 * v.music.k.env),
         .halo => 0.35 * (1 + 1.4 * v.music.k.env),
         .off => 0,
     }, std.math.tau);
@@ -101,14 +110,16 @@ fn onSound(ctx: *anyopaque) void {
     if (loop.nowMs() -| v.drawn_ms > IDLE_MS) v.spec.stop();
 }
 
-/// at: 足元の真ん中・unit: 長さの基準(身長の 1/1.6)・head: 頭の後ろの点(ワールド座標)。back: 体より奥の半分
-pub fn draw(app: *App, back: bool, vp: [16]f32, at: [3]f32, unit: f32, head: [3]f32, view: [2]f32) void {
+/// eye: カメラ・at: 足元の真ん中・unit: 長さの基準(身長の 1/1.6)・head: 頭の後ろの点(ワールド座標)。back: 体より奥の半分
+pub fn draw(app: *App, back: bool, vp: [16]f32, eye: [3]f32, at: [3]f32, unit: f32, head: [3]f32, view: [2]f32) void {
     const v = if (s) |*x| x else return;
     if (v.w <= 0.001 or v.shown == .off) return;
-    if (prog == 0) prog = gfx.program(vs, fs) catch return;
+    const p = if (v.shown == .ferro) &prog_goo else &prog;
+    if (p.* == 0) p.* = (if (v.shown == .ferro) gfx.program(goo_vs, goo_fs) else gfx.program(vs, fs)) catch return;
+    cur = p.*;
     const loc = struct {
         fn f(name: [*:0]const u8) c.GLint {
-            return c.glGetUniformLocation(prog, name);
+            return c.glGetUniformLocation(cur, name);
         }
     }.f;
     const m = &v.music;
@@ -118,11 +129,15 @@ pub fn draw(app: *App, back: bool, vp: [16]f32, at: [3]f32, unit: f32, head: [3]
     const e = v.w * v.w * (3 - 2 * v.w);
     // 電池の間は粒を半分に(1 粒を少し大きく)
     const half: c_int = if (app.sys.battery.on_ac) 1 else 2;
-    c.glUseProgram(prog);
+    c.glUseProgram(cur);
     c.glUniformMatrix4fv(loc("u_vp"), 1, c.GL_FALSE, &vp);
     c.glUniform4f(loc("u_at"), at[0], at[1], at[2], unit);
     c.glUniform3f(loc("u_head"), head[0], head[1], head[2]);
-    c.glUniform1fv(loc("u_bars"), beat.BARS, &m.bars);
+    var bars = m.bars;
+    if (v.shown == .ferro) for (&bars, v.goo) |*b, g| {
+        b.* = @max(g.x, 0);
+    };
+    c.glUniform1fv(loc("u_bars"), beat.BARS, &bars);
     c.glUniform2fv(loc("u_kicks"), beat.KICKS, &m.kicks[0]);
     c.glUniform4f(loc("u_m"), m.k.env, m.s.env, m.h.env, m.bass);
     c.glUniform4f(loc("u_s"), v.t, v.ang, if (back) 1 else -1, @floatFromInt(half));
@@ -130,7 +145,7 @@ pub fn draw(app: *App, back: bool, vp: [16]f32, at: [3]f32, unit: f32, head: [3]
     c.glUniform3f(loc("u_ice"), ice.r, ice.g, ice.b);
     c.glUniform3f(loc("u_pale"), pale.r, pale.g, pale.b);
     // 手前の半分は、パネルの字を読めるように薄く(つながった幕は、境目が見えないようにシェーダで少しずつ)
-    c.glUniform1f(loc("u_alpha"), e * @as(f32, if (back or v.shown == .curtain) 1 else 0.6));
+    c.glUniform1f(loc("u_alpha"), e * @as(f32, if (back or v.shown == .curtain or v.shown == .ferro) 1 else 0.6));
     const kind = loc("u_kind");
     c.glDisable(c.GL_DEPTH_TEST);
     c.glEnable(c.GL_BLEND);
@@ -144,6 +159,15 @@ pub fn draw(app: *App, back: bool, vp: [16]f32, at: [3]f32, unit: f32, head: [3]
         .curtain => {
             c.glUniform1i(kind, 1);
             c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 2 * 257);
+        },
+        .ferro => {
+            c.glUniform3f(loc("u_eye"), eye[0], eye[1], eye[2]);
+            const n: c_int = @divTrunc(320, half); // 輪の半分の刻み
+            c.glUniform1i(loc("u_n"), n);
+            c.glUniform1i(kind, 0);
+            c.glDrawArraysInstanced(c.GL_TRIANGLE_STRIP, 0, 2 * 49, n);
+            c.glUniform1i(kind, 1);
+            c.glDrawArrays(c.GL_POINTS, 0, 18);
         },
         .halo => {
             if (back) {
@@ -269,5 +293,115 @@ const fs =
     \\  }
     \\  al = clamp(al, 0.0, 1.0) * u_alpha;
     \\  o = vec4(col * al, al * 0.5); // 半分は足し合わせ: 重なるほど明るく、明るい壁紙でも見える
+    \\}
+;
+
+/// いま使っているプログラム(loc が読む)
+var cur: c.GLuint = 0;
+
+/// 磁性流体: 体を 1 周する太い液体の輪。表面に円すいのとげが互い違いに並び(1 周 44 本・6 段)、光の幕と同じ音の波形で伸びる。
+/// 奥の区切りから手前へ描くので、深度の描き先が無くても、透けたとげの重なりが正しく見える
+const goo_vs =
+    \\#version 300 es
+    \\precision highp float; precision highp int;
+    \\uniform mat4 u_vp; uniform vec4 u_at; uniform float u_bars[48];
+    \\uniform vec4 u_m; uniform vec4 u_s; uniform float u_h; uniform int u_kind; uniform int u_n;
+    \\out vec3 v_p; out vec3 v_n; out vec3 v_i; // 場所・表面の向き・(とげの高さ, 朱, 濃さ)
+    \\const float PI = 3.14159265, AROUND = 44.0, ROWS = 6.0;
+    \\float hash(float i){ return fract(sin(i * 12.9898 + 1.7) * 43758.5453); }
+    \\float spec(float x){
+    \\  float p = clamp(x, 0.0, 1.0) * 46.99; int i = int(p); float f = p - float(i);
+    \\  return mix(u_bars[i], u_bars[i + 1], f * f * (3.0 - 2.0 * f));
+    \\}
+    \\// 輪の上の角度 → 音の強さ(低音 → 高音 → 低音と 2 往復)
+    \\float loud(float th){
+    \\  float u = abs(mod(th / PI * 2.0, 2.0) - 1.0);
+    \\  return (spec(u - 0.025) + 2.0 * spec(u) + spec(abs(u + 0.025))) * 0.25;
+    \\}
+    \\// 輪の芯(kick で小さく震える)と、管の太さ
+    \\vec3 core(float f){
+    \\  float r = 1.02 + 0.05 * sin(f * 3.0 + u_s.x * 1.1) + 0.012 * u_m.x * sin(f * 9.0 + u_s.x * 40.0);
+    \\  return vec3(sin(f) * r, 0.2 + 0.03 * sin(f * 2.0 - u_s.x * 0.9), -cos(f) * r);
+    \\}
+    \\float thick(float th){ return 0.085 + 0.025 * u_m.w + 0.012 * sin(th * 5.0 - u_s.x * 1.7) + 0.05 * loud(th); }
+    \\// とげの高さ。row は管のまわりの段、cx は輪のまわりの番号
+    \\float tall(float cx, float row){
+    \\  float id = hash(mod(cx, AROUND) * 2.0 + 97.0 * mod(row, ROWS)), a = loud(cx / AROUND * 2.0 * PI);
+    \\  float w = 0.2 + 0.8 * smoothstep(-0.35, 0.95, sin(row / ROWS * 2.0 * PI));
+    \\  float h = (0.02 + 0.6 * pow(a, 1.3) * (1.0 + 0.3 * u_m.x)) * w * (0.7 + 0.6 * id);
+    \\  return h * (1.0 + 0.1 * u_m.z * sin(u_s.x * 38.0 + id * 40.0));
+    \\}
+    \\// 近くの 4 本のとげを足し合わせる(根元がなめらかにつながり、先は少し丸い)
+    \\float bump(float th, float v){
+    \\  vec2 p = vec2(th / (2.0 * PI) * AROUND, v / (2.0 * PI) * ROWS); float h = 0.0;
+    \\  for (int i = 0; i < 4; i++) {
+    \\    float row = floor(p.y) + float(i / 2), off = 0.5 * mod(row, 2.0), cx = floor(p.x - off) + float(i % 2) + off;
+    \\    vec2 d = vec2(p.x - cx, (p.y - row) * 0.866);
+    \\    h += tall(cx, row) * 1.25 * pow(max(1.0 - sqrt(dot(d, d) + 0.012), 0.0), mix(2.6, 3.3, u_m.x));
+    \\  }
+    \\  return h;
+    \\}
+    \\vec3 surf(float f, float v, out float h){
+    \\  float th = f - u_s.y; h = bump(th, v);
+    \\  vec3 n = vec3(sin(f) * cos(v), sin(v), -cos(f) * cos(v));
+    \\  return core(f) + n * thick(th) + normalize(n + vec3(0.0, 0.45, 0.0)) * h;
+    \\}
+    \\void main(){
+    \\  float t = u_s.x; gl_PointSize = 1.0;
+    \\  if (u_kind == 0) {
+    \\    // 奥の半分は真後ろから横へ、手前の半分は横から真ん前へ。左右を交互に
+    \\    int pair = gl_InstanceID / 2; bool right = gl_InstanceID % 2 == 0;
+    \\    float d = PI / float(u_n), q = u_s.z > 0.0 ? float(pair) : float(u_n / 2 - 1 - pair);
+    \\    float f = (u_s.z > 0.0 ? PI : 0.0) + (right ? q : -q - 1.0) * d + float(gl_VertexID % 2) * d;
+    \\    float v = float(gl_VertexID / 2) / 48.0 * 2.0 * PI, h, h1;
+    \\    vec3 p = surf(f, v, h), du = surf(f + 0.008, v, h1) - p, dv = surf(f, v + 0.05, h1) - p;
+    \\    v_n = normalize(cross(dv, du)); v_p = u_at.xyz + p * u_at.w;
+    \\    // スネアの朱は、正面から左右へ走って後ろへ抜ける
+    \\    float at = (1.0 - u_m.y) * 1.3, x = acos(clamp(cos(f), -1.0, 1.0)) / PI;
+    \\    v_i = vec3(h, min(u_m.y * 1.6, 1.0) * exp(-pow((x - at) * 5.0, 2.0)), mix(0.75, 1.0, smoothstep(-0.5, 0.5, p.z)));
+    \\    gl_Position = u_vp * vec4(v_p, 1.0);
+    \\  } else {
+    \\    // とげの先から離れて、輪へ戻るしずく
+    \\    float id = float(gl_VertexID), T = 1.5 + hash(id), c = t / T + hash(id + 31.0), ph = fract(c);
+    \\    float cx = floor(hash(id * 7.0 + floor(c)) * AROUND), th = cx / AROUND * 2.0 * PI, f = th + u_s.y, a = loud(th);
+    \\    vec3 p = core(f); float top = thick(th) + 0.8 * tall(cx, 1.0);
+    \\    p.y += top * (1.0 - ph * ph) + (0.1 + 0.32 * a) * 4.0 * ph * (1.0 - ph);
+    \\    float size = 0.022 * (0.6 + 0.8 * hash(id + 5.0)) * smoothstep(0.0, 0.12, ph) * (1.0 - smoothstep(0.9, 1.0, ph));
+    \\    v_p = u_at.xyz + p * u_at.w; v_n = vec3(0.0); v_i = vec3(0.2, 0.0, smoothstep(0.12, 0.35, a));
+    \\    gl_Position = u_vp * vec4(v_p, 1.0);
+    \\    vec4 q = u_vp * vec4(v_p + vec3(0.0, size * u_at.w, 0.0), 1.0);
+    \\    gl_PointSize = 2.0 * abs(q.y / q.w - gl_Position.y / gl_Position.w) * u_h * 0.5;
+    \\    if (p.z * u_s.z < 0.0 || gl_PointSize < 1.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    \\  }
+    \\}
+;
+/// 透明な液体のつや: 縁ほど明るく、窓のような映り込みと、小さく鋭い光。向こう側の面も薄く見える
+const goo_fs =
+    \\#version 300 es
+    \\precision highp float; precision highp int;
+    \\in vec3 v_p; in vec3 v_n; in vec3 v_i;
+    \\uniform vec3 u_eye; uniform vec3 u_ice; uniform vec3 u_pale; uniform int u_kind; uniform float u_alpha;
+    \\out vec4 o;
+    \\const vec3 SHU = vec3(0.94, 0.337, 0.227);
+    \\void main(){
+    \\  vec3 V = normalize(u_eye - v_p), N; float soft = 1.0, inner = 1.0;
+    \\  if (u_kind == 1) {
+    \\    vec2 q = gl_PointCoord * 2.0 - 1.0; float d = dot(q, q);
+    \\    if (d > 1.0) discard;
+    \\    N = vec3(q.x, -q.y, -sqrt(1.0 - d)); soft = 1.0 - smoothstep(0.8, 1.0, d);
+    \\  } else {
+    \\    N = normalize(v_n);
+    \\    if (dot(N, V) < 0.0) { N = -N; inner = 0.08; }
+    \\  }
+    \\  float nv = clamp(dot(N, V), 0.0, 1.0), rim = pow(1.0 - nv, 2.0);
+    \\  if (u_kind == 0) soft = smoothstep(0.03, 0.36, nv); // 輪郭のぎざぎざを消す
+    \\  vec3 R = reflect(-V, N);
+    \\  float glint = pow(max(dot(R, normalize(vec3(-0.45, 0.8, -0.5))), 0.0), 60.0) + 0.6 * pow(max(dot(R, normalize(vec3(0.75, 0.45, -0.4))), 0.0), 36.0);
+    \\  float sky = smoothstep(0.1, 0.45, R.y) * (1.0 - smoothstep(0.6, 0.95, R.y)), tip = clamp(v_i.x * 2.2, 0.0, 1.0);
+    \\  float al = (0.13 + 0.75 * rim + 0.2 * sky + 0.12 * tip) * inner + glint * inner;
+    \\  vec3 col = mix(u_ice, u_pale, clamp(0.45 * rim + 0.35 * sky + 0.3 * tip + glint, 0.0, 1.0));
+    \\  al = clamp(al * (1.0 + 0.5 * v_i.y), 0.0, 1.0) * soft * v_i.z * u_alpha;
+    \\  col = mix(col, SHU, v_i.y * (1.0 - 0.6 * min(glint, 1.0)));
+    \\  o = vec4(col * al, min(al * 0.72 + 0.08 * soft * inner * v_i.z * u_alpha, 1.0)); // 手前の面が、奥の重なりを少し隠す
     \\}
 ;
