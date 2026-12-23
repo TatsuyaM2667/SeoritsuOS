@@ -3708,16 +3708,40 @@ fn focusedOut(app: *App) ?*Output {
     return app.focused_output orelse (if (app.outputs.items.len > 0) app.outputs.items[0] else null);
 }
 
+/// AI のエージェントを使っているか。合図(ai begin / end)は 1 つぶんしか覚えず、ame-shell の再起動でも消えるので、
+/// 動いているプロセスも見る(手前に出るか決めるときだけ。2 秒は前の答えを使う)
+fn aiInUse() bool {
+    if (st.ai.session or st.ai.state != .idle or st.ai.done_ms != 0) return true;
+    const S = struct {
+        var at_ms: u64 = 0;
+        var on: bool = false;
+    };
+    const now = loop.nowMs();
+    if (S.at_ms != 0 and now -| S.at_ms < 2000) return S.on;
+    S.at_ms = now;
+    S.on = false;
+    var ids: [4096]u32 = undefined;
+    var b: [32]u8 = undefined;
+    // shortcut: node で動く CLI(gemini など)は名前が node なので、合図だけが頼り。困ったら cmdline も見る
+    for (ids[0..sys.pids(&ids)]) |pid| {
+        const nm = sys.procName(pid, &b) orelse continue;
+        for ([_][]const u8{ "claude", "codex", "gemini", "aider", "opencode", "goose", "crush", "amp", "cursor-agent" }) |k| if (std.mem.eql(u8, nm, k)) {
+            S.on = true;
+            return true;
+        };
+    }
+    return false;
+}
+
 /// いま手前に出ているべき役目(強い順)
 fn wantFront(app: *App) ?FrontMode {
     if (!hasModel(app)) return null;
     if (dancing()) return null; // 踊っている間は手前のパネルを片付ける(踊り終えたら onTimer の sync で戻す)
     const now = loop.nowMs();
-    if (st.task.active and now -| st.task.start_ms >= SHOW_AFTER_MS and (stage.kind() == .terminal or !stage.busy(st.time))) return .task; // 横の窓で操作している間は、手前に出ない
-    if (st.task.done_ms != 0 and now -| st.task.done_ms < STAY_AFTER_MS) return .task;
-    if (st.ai.state != .idle or st.ai.done_ms != 0) return null; // 裏で端末を打っている(aiStage)
-    if (st.talk.until_ms > now) return .talk;
-    return null;
+    const running = st.task.active and now -| st.task.start_ms >= SHOW_AFTER_MS and (stage.kind() == .terminal or !stage.busy(st.time)); // 横の窓で操作している間は、手前に出ない
+    const done = st.task.done_ms != 0 and now -| st.task.done_ms < STAY_AFTER_MS;
+    const m: FrontMode = if (running or done) .task else if (st.talk.until_ms > now) .talk else return null;
+    return if (aiInUse()) null else m; // AI を使っている間は邪魔になるので、窓の後ろ(壁紙の上)で作業する
 }
 
 /// 出す・消す・役目を替える。最後に、次に何かが変わる時刻にタイマーを合わせる
@@ -3878,12 +3902,13 @@ pub fn taskEnd(app: *App, code: i32, cwd: ?[]const u8) void {
     st.task.secs = (now -| st.task.start_ms) / 1000;
     st.task.ok = code == 0;
     st.task.code = code;
-    if (st.mode != .task or st.desk == null) {
+    const behind = st.desk == null and now -| st.task.start_ms >= SHOW_AFTER_MS and aiInUse(); // 後ろで作業していた: 通知だけ
+    if (!behind and (st.mode != .task or st.desk == null)) {
         // 短いコマンド(まだ出てきていない): 何もしない
         sync(app);
         return;
     }
-    st.task.done_ms = now;
+    if (!behind) st.task.done_ms = now;
     const label = st.task.label[0..st.task.label_len];
     // ビルド・テストの成否には一言(パネルに出す。連発しない)
     const is_build = hasWord(label, &.{ "build", "make", "cargo", "ninja", "cmake", "gradle", "meson", "compile" });
