@@ -32,6 +32,7 @@ test {
     _ = @import("desktop/stage.zig");
     _ = @import("desktop/sway.zig");
     _ = @import("desktop/reach.zig");
+    _ = @import("desktop/arms.zig");
     _ = @import("core/events.zig");
 }
 

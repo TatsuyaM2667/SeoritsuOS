@@ -18,6 +18,7 @@ const stage = @import("stage.zig");
 const drum = @import("drum.zig");
 const rails = @import("rails.zig");
 const reach = @import("reach.zig");
+const arms = @import("arms.zig");
 const sway = @import("sway.zig");
 const pv = @import("pv.zig");
 const sys = @import("../platform/sys.zig");
@@ -265,15 +266,15 @@ const Bones = struct {
     /// 筒を操作する手: 肩・手首のひねり・指(親・人差し・中・薬・小の、付け根から)・両目
     shoulders: [2]?usize = .{ null, null },
     twists: [2]?usize = .{ null, null },
+    arm_twists: [2]?usize = .{ null, null },
     fingers: [2][5][3]?usize = .{.{.{ null, null, null }} ** 5} ** 2,
     eyes: ?usize = null,
 };
 
-/// 体の太さを測る高さの段の数と、1 段(中心 x, z と、横・前後の広がり。体と服を合わせて)
-const PROF_N = 24;
-const Ring = struct { cx: f32 = 0, cz: f32 = 0, rx: f32 = 0, rz: f32 = 0 };
+/// 腕が埋まらないように見る、体の表面(休んだ姿勢): 胴・頭・もも(左・右)・スカート
+const Body = struct { torso: arms.Map = .{}, head: arms.Map = .{}, legs: [2]arms.Map = .{ .{}, .{} }, skirt: arms.Map = .{}, cheek: f32 = 0.3, size: arms.Size = .{ .r = .{ 0, 0, 0 }, .H = 1 }, ok: bool = false };
 
-/// 読み込んだとき 1 回: 服の根の骨(下半身の子で、脚の骨でないもの)と、体の太さ(高さの段ごと)を測る
+/// 読み込んだとき 1 回: 服の根の骨(下半身の子で、脚の骨でないもの)と、体の表面・腕の太さを測る
 fn measureBody(m: *const pmx.Model) void {
     const nb = m.bone_list.len;
     st.cloth_w = ca.alloc(f32, nb) catch return;
@@ -292,71 +293,106 @@ fn measureBody(m: *const pmx.Model) void {
         st.cloth_w[i] = std.math.clamp(0.5 + (hip[2] - b.pos[2]) / (2 * depth), 0, 1);
         st.cloth_t[i] = std.math.clamp(0.5 + b.pos[0] / (2 * hipw), 0, 1);
     };
-    // 骨の種類: 0 = 数えない(腕・首から上・脚)、1 = 体、2 = 服
-    const cls = ca.alloc(u8, nb) catch return;
-    defer ca.free(cls);
-    for (0..nb) |i| {
-        var j: usize = i;
-        var k: u8 = 0;
-        var steps: usize = 0;
-        while (steps < 64) : (steps += 1) {
-            if (st.cloth_w[j] >= 0) {
-                k = 2;
-                break;
-            }
-            if (st.bn.neck == j or st.bn.arms[0] == j or st.bn.arms[1] == j or st.bn.legs[0] == j or st.bn.legs[1] == j or std.mem.indexOf(u8, m.bone_list[j].name, "肩") != null) break;
-            if (st.bn.upper == j or st.bn.upper2 == j or st.bn.lower == j) {
-                k = 1;
-                break;
-            }
-            const p = m.bone_list[j].parent;
-            if (p < 0 or @as(usize, @intCast(p)) >= nb) break;
-            j = @intCast(p);
-        }
-        cls[i] = k;
-    }
-    // 段ごとの中心(体の頂点の平均)と、横・前後の広がり(体と服の頂点の、中心からの距離の 80% の所)
-    const H = st.hi[1] - st.lo[1];
-    var sum: [PROF_N][3]f32 = [_][3]f32{.{ 0, 0, 0 }} ** PROF_N;
-    var dist: [PROF_N][2]std.ArrayListUnmanaged(f32) = undefined;
-    for (&dist) |*d| d.* = .{ .{}, .{} };
-    defer for (&dist) |*d| {
-        d[0].deinit(ca);
-        d[1].deinit(ca);
-    };
-    for (0..2) |pass| for (m.pos, m.bones, m.weights) |p, bs, ws| {
+    measureSkin(m) catch {};
+}
+
+fn measureSkin(m: *const pmx.Model) !void {
+    const b = st.bn;
+    const upper = b.upper orelse return;
+    const neck = b.neck orelse return;
+    const head = b.head orelse return;
+    const nb = m.bone_list.len;
+    // 頂点ごとの、いちばん重い骨
+    const dom = try ca.alloc(u16, m.pos.len);
+    defer ca.free(dom);
+    for (dom, m.bones, m.weights) |*d, bs, ws| {
         var best: usize = 0;
         for (1..4) |q| if (ws[q] > ws[best]) {
             best = q;
         };
-        if (bs[best] >= nb) continue;
-        const k = cls[bs[best]];
-        if (k == 0) continue;
-        const bin: usize = @intFromFloat(std.math.clamp((p[1] - st.lo[1]) / H * PROF_N, 0, PROF_N - 1));
-        if (pass == 0) {
-            if (k == 1) sum[bin] = .{ sum[bin][0] + p[0], sum[bin][1] + p[2], sum[bin][2] + 1 };
-        } else if (sum[bin][2] > 0) {
-            dist[bin][0].append(ca, @abs(p[0] - sum[bin][0] / sum[bin][2])) catch return;
-            dist[bin][1].append(ca, @abs(p[2] - sum[bin][1] / sum[bin][2])) catch return;
+        d.* = @intCast(@min(bs[best], nb - 1));
+    }
+    const on = try ca.alloc(bool, nb);
+    defer ca.free(on);
+    const sel = try ca.alloc(bool, m.pos.len);
+    defer ca.free(sel);
+    const Pick = struct {
+        fn go(s: []bool, d: []const u16, o: []const bool) void {
+            for (s, d) |*x, i| x.* = o[i];
         }
     };
-    for (&st.prof, sum, &dist) |*r, s, *d| {
-        if (s[2] < 8) continue;
-        r.cx = s[0] / s[2];
-        r.cz = s[1] / s[2];
-        for (d, 0..) |*l, k| {
-            std.mem.sort(f32, l.items, {}, std.sort.asc(f32));
-            const v = l.items[l.items.len * 80 / 100];
-            if (k == 0) r.rx = v else r.rz = v;
+    const pos = struct {
+        fn go(q: *const pmx.Model, i: usize) [3]f32 {
+            return q.bone_list[i].pos;
+        }
+    }.go;
+    const H = st.hi[1] - st.lo[1];
+    const front = [3]f32{ 0, 0, -1 }; // MMD の前は −Z
+    const np = pos(m, neck);
+    const hip = if (b.legs[0]) |lg| pos(m, lg)[1] else pos(m, upper)[1] - H * 0.08;
+    // 胴: 上半身・下半身と胸の骨
+    for (on, m.bone_list, 0..) |*o, bn, i| o.* = b.upper == i or b.upper2 == i or b.lower == i or isTrunk(bn.name);
+    Pick.go(sel, dom, on);
+    st.body.torso = try arms.Map.build(ca, m.pos, sel, .{ 0, hip - H * 0.02, np[2] }, np, front, 85);
+    // 頭: 顔と頭の皮(髪の毛先を拾わないように、内側の方から)
+    for (on, 0..) |*o, i| o.* = head == i;
+    Pick.go(sel, dom, on);
+    const hp = pos(m, head);
+    st.body.head = try arms.Map.build(ca, m.pos, sel, .{ 0, hp[1] - H * 0.015, hp[2] }, .{ 0, hp[1] + H * 0.11, hp[2] }, front, 40);
+    // 頬の高さは目から決める(髪や頭の大きさが違っても、顔の同じ所)
+    const eye = if (m.findBone("左目")) |e| pos(m, e)[1] else hp[1] + H * 0.045;
+    st.body.cheek = (hp[1] + (eye - hp[1]) * CHEEK[0] - st.body.head.o[1]) / st.body.head.len;
+    for (0..2) |k| if (b.legs[k]) |lg| if (b.knees[k]) |kn| {
+        for (on, 0..) |*o, i| o.* = lg == i;
+        Pick.go(sel, dom, on);
+        st.body.legs[k] = try arms.Map.build(ca, m.pos, sel, pos(m, lg), pos(m, kn), front, 50);
+    };
+    // スカート: 服の根の骨と、その先
+    for (on, 0..) |*o, i| {
+        o.* = false;
+        var j = i;
+        for (0..64) |_| {
+            if (st.cloth_w[j] >= 0) o.* = true;
+            const p = m.bone_list[j].parent;
+            if (o.* or p < 0 or p >= nb) break;
+            j = @intCast(p);
         }
     }
-    st.prof_ok = true;
+    Pick.go(sel, dom, on);
+    st.body.skirt = try arms.Map.build(ca, m.pos, sel, .{ 0, hip - H * 0.2, np[2] }, .{ 0, hip + H * 0.02, np[2] }, front, 60);
+    // 腕の太さ(上腕・前腕・手): 骨からの距離の真ん中の値。左右の大きい方
+    for ([_][2][2]?usize{ .{ b.arms, b.elbows }, .{ b.elbows, b.wrists }, .{ b.wrists, .{ b.fingers[0][2][0], b.fingers[1][2][0] } } }, 0..) |ends, z| {
+        st.body.size.r[z] = H * 0.018;
+        const bone0 = ends[0][1] orelse continue;
+        const bone1 = ends[1][1] orelse continue;
+        const o = pos(m, bone0);
+        const d = arms.sub(pos(m, bone1), o);
+        const l2 = @max(dot(d, d), 1e-6);
+        var list = std.ArrayListUnmanaged(f32){};
+        defer list.deinit(ca);
+        for (m.pos, dom) |p, q| if (q == bone0 or b.twists[1] == q and z == 1 or b.arm_twists[1] == q and z == 0) {
+            const v = arms.sub(p, o);
+            const u = dot(v, d) / l2;
+            if (u > 0.2 and u < 0.9) try list.append(ca, @sqrt(@max(dot(v, v) - u * u * l2, 0)));
+        };
+        if (list.items.len < 8) continue;
+        std.mem.sort(f32, list.items, {}, std.sort.asc(f32));
+        st.body.size.r[z] = std.math.clamp(list.items[list.items.len / 2], H * 0.008, H * 0.03);
+    }
+    st.body.size.H = H;
+    st.body.ok = true;
 }
 
 /// 服の骨の名前か(脚・IK・調整の骨でない)
 fn isCloth(name: []const u8) bool {
     for ([_][]const u8{ "足", "ひざ", "腰", "IK", "ＩＫ", "調整", "上半身" }) |w| if (std.mem.indexOf(u8, name, w) != null) return false;
     return true;
+}
+
+/// 胴の骨か(間に足した上半身3 と、胸の骨。胸の骨の名前は英語のこともある)
+fn isTrunk(name: []const u8) bool {
+    for ([_][]const u8{ "胸", "乳", "おっぱい", "chest", "breast", "bust" }) |w| if (std.ascii.indexOfIgnoreCase(name, w) != null) return true;
+    return std.mem.startsWith(u8, name, "上半身");
 }
 
 /// 秘書の仕事(ターミナルで走っているコマンドなど。ame-ctl character task begin / end)
@@ -439,9 +475,8 @@ const State = struct {
     /// 服(スカートなど)の根の骨ごとの、脚についていく割合(前 1 … 後ろ 0。服でない骨は -1)と、どちらの脚か(右 0 … 左 1)
     cloth_w: []f32 = &.{},
     cloth_t: []f32 = &.{},
-    /// 体の太さ(休んだ姿勢の、高さごとの楕円)。腕が体や服に埋まらないように使う
-    prof: [PROF_N]Ring = [_]Ring{.{}} ** PROF_N,
-    prof_ok: bool = false,
+    /// 体の表面。腕が体や服に埋まらないように使う
+    body: Body = .{},
     /// 揺れ物: 骨 → 揺らす骨の番号(-1 なら揺らさない)・揺らす骨・当たり判定・当たり判定を求めた時刻
     phys_of: []i32 = &.{},
     phys: []sway.Bone = &.{},
@@ -450,8 +485,11 @@ const State = struct {
     /// 揺らす骨 × 当たり判定ごとの、近づいてよい距離(0 = 当たらない)
     col_gap: []sway.Gap = &.{},
     col_t: f32 = -1,
-    /// 腕を体から離しておく量(左・右)
-    arm_fix: [2]ArmFix = .{ .{}, .{} },
+    /// ひじの円の上の位置(左・右)と、筒の手の行き先(drumPose が決め、placeArms が解く)
+    arm: [2]arms.State = .{ .{}, .{} },
+    aim: [2]?Aim = .{ null, null },
+    /// 右のひじ掛け(前のコマの)
+    armrest: [2][3]f32 = .{ .{ 0, 0, 0 }, .{ 0, 0, 0 } },
     /// 流しているモーション(VMD)
     motion: ?Motion = null,
     // 時間
@@ -867,6 +905,7 @@ fn upload() bool {
         .ankles = .{ m.findBone("左足首D") orelse m.findBone("左足首"), m.findBone("右足首D") orelse m.findBone("右足首") },
         .shoulders = .{ m.findBone("左肩"), m.findBone("右肩") },
         .twists = .{ m.findBone("左手捩"), m.findBone("右手捩") },
+        .arm_twists = .{ m.findBone("左腕捩"), m.findBone("右腕捩") },
         .eyes = m.findBone("両目"),
     };
     inline for (.{ "左", "右" }, 0..) |lr, k| {
@@ -926,7 +965,7 @@ fn unload(app: *App) void {
         ca.free(st.cloth_t);
         st.cloth_w = &.{};
         st.cloth_t = &.{};
-        st.prof_ok = false;
+        st.body = .{};
         freePhys();
         stopGait();
         stopMotion();
@@ -1387,9 +1426,9 @@ fn basePose(t: f32) Pose {
 fn localRot(i: usize, t: f32) Mat {
     if (motionLive()) if (st.motion) |*mt| if (i < mt.rot.len) return if (i < st.cloth_w.len and st.cloth_w[i] >= 0) mul(mt.rot[i], clothFollow(i, t)) else mt.rot[i];
     const own = procRot(i, t);
-    if (gaitUses(i)) |g| return blendRot(own, g.rot[i], st.gait_w);
-    if (i < st.over.len and st.over[i].w > 0) return blendRot(own, st.over[i].r, st.over[i].w);
-    return own;
+    const base = if (gaitUses(i)) |g| blendRot(own, g.rot[i], st.gait_w) else own;
+    if (i < st.over.len and st.over[i].w > 0) return blendRot(base, st.over[i].r, st.over[i].w);
+    return base;
 }
 
 /// 歩きのモーションをこの骨に使うなら、そのモーション
@@ -2306,90 +2345,130 @@ fn boneGlobal(m: *const pmx.Model, i: usize, t: f32) Mat {
     return st.global[i];
 }
 
-/// 腕が体や服に埋まらないように出しておく量(ラジアン)。毎コマ決め直すと、埋まり具合の境目で腕が震えるので、
-/// 覚えておいて少しずつ変える。戻すのは離れてしばらくしてから。戻してまた埋まったら、次に戻すまでを延ばす
-/// (戻す・出すを繰り返さないように。しぐさが変わったら初めから)
-const ArmFix = struct {
-    v: f32 = 0,
-    speed: f32 = 0,
-    /// 出す向き(0 = 横, 1 = 前, -1 = 後ろ)。出している間は変えない
-    dir: f32 = 0,
-    gest: Gesture = .none,
-    /// 埋まっていない秒数と、戻し始めるまでの秒数
-    clear: f32 = 0,
-    wait: f32 = ARM_WAIT,
-};
-const ARM_WAIT: f32 = 0.4;
-const ARM_OUT: f32 = 0.05;
-const ARM_IN: f32 = 0.01;
+/// 筒の手の行き先: 手(手首から見た tip の点)を goal へ。w: ふだんの姿勢との混ぜ具合
+const Aim = struct { goal: [3]f32, tip: [3]f32, hd: [3]f32, pd: [3]f32, pole: [3]f32, w: f32 };
 
-/// 腕が体や服に埋まっていたら、埋まった向きの逆へ腕を出す(前に埋まれば前へ、横なら外へ開く)。
-/// 体の太さは休んだ姿勢で測った楕円なので、点を胴・腰の骨の動きで休んだ姿勢へ戻してから比べる
-fn resolveArms(m: *const pmx.Model, t: f32) void {
-    if (!st.prof_ok) return;
-    const b = st.bn;
-    const frames = [_]?usize{ b.lower, b.upper, b.upper2 };
-    // 骨ごとの受け持ちの高さ: 腰 〜 上半身 〜 上半身2 〜 首
-    const H = st.hi[1] - st.lo[1];
-    const top = (if (b.neck) |n| m.bone_list[n].pos[1] else st.hi[1]) - H * 0.05; // 鎖骨より上(あご・胸元に手を添える所)は見ない
-    var cut: [4]f32 = .{ st.lo[1], 0, 0, top };
-    for (frames[1..], 1..) |fr, k| cut[k] = if (fr) |i| m.bone_list[i].pos[1] else cut[k - 1];
-    for (&st.arm_fix, 0..) |*f, k| if (f.dir == 0) {
-        st.pose.arm[k][2] -= f.v;
-    } else {
-        st.pose.arm[k][0] += f.dir * f.v;
-    };
+/// 体の前で手を重ねるしぐさ: 体の太さが違っても手が合うように、おなかの前の点を行き先にする(右手が上)
+fn claspHands(m: *const pmx.Model, t: f32) void {
+    if ((st.gest != .clasp and st.gest != .bow) or !st.body.ok or st.over.len == 0) return;
+    const ui = st.bn.upper orelse return;
     @memset(st.done, false);
     @memset(st.adone, false);
-    for (frames) |fr| if (fr) |i| {
-        _ = boneGlobal(m, i, t);
-    };
-    for (&st.arm_fix, 0..) |*f, k| {
-        const sh = b.arms[k] orelse continue;
-        const el = b.elbows[k] orelse continue;
-        const wr = b.wrists[k] orelse continue;
-        const ps = bonePos(sh).?;
-        _ = boneGlobal(m, wr, t);
-        const pe = bonePos(el).?;
-        const pw = bonePos(wr).?;
-        var pts: [5][3]f32 = undefined;
-        for (&pts, [_]f32{ 0.5, 1, 1.5, 2, 2.45 }) |*q, u| q.* = if (u <= 1) lerp3(ps, pe, u) else lerp3(pe, pw, u - 1);
-        // 一番深く埋まった点(外にいれば負)と、その向き
-        var worst: f32 = -1;
-        var dir: f32 = 0;
-        // 浮くしぐさは前腕を胸の上に置く形。楕円の近似では「触れている」と「埋まっている」を分けられないので見ない
-        if (st.gest != .float) for (pts) |q| for (frames, 0..) |fr, fi| {
-            const bi = fr orelse continue;
-            const r = invRigid(skinMat(m, bi), q);
-            if (r[1] < cut[fi] or r[1] >= cut[fi + 1]) continue;
-            const ring = st.prof[@intFromFloat(std.math.clamp((r[1] - st.lo[1]) / H * PROF_N, 0, PROF_N - 1))];
-            if (ring.rx <= 0 or ring.rz <= 0) continue;
-            const margin = H * 0.018; // 腕の太さのぶん(点は骨の芯なので)
-            const dx = (r[0] - ring.cx) / (ring.rx + margin);
-            const dz = (r[2] - ring.cz) / (ring.rz + margin);
-            if (dz > @abs(dx)) continue; // 背中側は見ない(後ろで手を組むと背中のリボンに触れるのは自然)。体の横に垂れた腕は肩ごと少し後ろにあるので、横は見る
-            const pen = 1 - @sqrt(dx * dx + dz * dz);
-            if (pen > worst) {
-                worst = pen;
-                // はっきり横なら外へ開き、それ以外は前へ出す(体の前で手を重ねる形を、外へ開いて崩さないように。MMD の前は −Z)
-                dir = if (@abs(dx) > 1.5 * @abs(dz)) 0 else if (dz < 0) 1 else -1;
-            }
-        };
-        // しぐさが変わって出す向きも変わったら、いったん戻してから出し直す
-        const turn = f.gest != st.gest and f.dir != dir and worst > ARM_OUT and f.v >= 0.005;
-        if (f.v < 0.005) f.dir = dir;
-        if (!turn and f.gest != st.gest) {
-            f.gest = st.gest;
-            f.wait = ARM_WAIT;
+    _ = boneGlobal(m, ui, t);
+    const G = skinMat(m, ui);
+    const H = st.hi[1] - st.lo[1];
+    for (0..2) |k| {
+        const s: f32 = if (k == 0) 1 else -1;
+        const w = m.bone_list[st.bn.wrists[k] orelse return].pos;
+        const f = m.bone_list[st.bn.fingers[k][2][0] orelse return].pos;
+        const at = st.body.torso.point(0.16, s * 0.05);
+        const g = xform(G, arms.add(at[0], .{ 0, -0.2, -1 }, H * @as(f32, if (k == 0) 0.035 else 0.05)));
+        st.aim[k] = .{ .goal = g[0..3].*, .tip = arms.sub(f, w), .hd = dir3(G, norm(.{ -s * 0.8, -0.6, -0.15 })), .pd = dir3(G, .{ 0, -0.1, 1 }), .pole = .{ s, -0.5, 0.3 }, .w = gestureWeight(t) };
+    }
+}
+
+/// 体の表面を、このコマの姿勢に当てる
+const BodyNow = struct {
+    parts: [7]struct { map: *const arms.Map, m: Mat, y0: f32 = -1e9, y1: f32 = 1e9, leg: bool = false } = undefined,
+    n: usize = 0,
+    /// 解いている腕の側(左 +1・右 −1)
+    side: f32 = 0,
+    /// 頭に触れてよい(頬杖の手。触れる点は cheekHand が決める)
+    cheek: bool = false,
+    /// ひじ掛け(右腕だけ。左のひじ掛けは、左ひじの高さに合わせて動く)
+    box: ?[2][3]f32 = null,
+
+    pub fn hit(s: BodyNow, p: [3]f32, r: f32) ?arms.Hit {
+        var worst: ?arms.Hit = null;
+        for (s.parts[0..s.n]) |q| {
+            if (s.cheek and q.map == &st.body.head) continue;
+            const l = invRigid(q.m, p);
+            if (l[1] < q.y0 or l[1] >= q.y1) continue;
+            const h = q.map.hit(l, r, if (q.leg) 0 else s.side) orelse continue;
+            if (worst == null or h.d > worst.?.d) worst = .{ .d = h.d, .n = dir3(q.m, h.n) };
         }
-        if (worst > ARM_OUT) {
-            if (f.clear > f.wait and f.v > 0) f.wait *= 4;
-            f.clear = 0;
-        } else f.clear += st.last_dt;
-        const want: f32 = if (turn) -1.2 else if (worst > ARM_OUT) @min(1.5, (worst - ARM_OUT) * 8) else if (worst < ARM_IN and f.clear > f.wait) -@min(0.5, (ARM_IN - worst) * 2) else 0;
-        approach(&f.speed, want, 8, st.last_dt);
-        f.v = std.math.clamp(f.v + f.speed * st.last_dt, 0, 0.45); // しぐさの形を崩しすぎないように
-        if (f.v == 0 or f.v == 0.45) f.speed = 0;
+        if (s.box) |b| if (p[0] > b[0][0] - r and p[0] < b[1][0] + r and p[2] > b[0][2] - r and p[2] < b[1][2] and p[1] > b[0][1] and p[1] < b[1][1] + r) {
+            const d = b[1][1] + r - p[1]; // ひじ掛けの上へ
+            if (worst == null or d > worst.?.d) worst = .{ .d = d, .n = .{ 0, 1, 0 } };
+        };
+        return worst;
+    }
+};
+
+/// 両腕を解く: ふだんの姿勢(しぐさ・歩き)の手の位置と向き、筒の間はその手の行き先(aim)から、
+/// 関節に無理がなく体に埋まらない形を求めて、腕の骨に入れる(腕の姿勢を決める処理のうち、いちばん後に呼ぶ)
+fn placeArms(m: *const pmx.Model, t: f32) void {
+    const b = st.bn;
+    if (!st.body.ok or st.over.len == 0) return;
+    @memset(st.done, false);
+    @memset(st.adone, false);
+    var body = BodyNow{};
+    // 胴は骨ごとに受け持ちの高さを分ける(腰 〜 上半身 〜 上半身2 〜 首)
+    const spine = [_]?usize{ b.lower, b.upper, b.upper2 };
+    for (spine, 0..) |fr, k| if (fr) |i| {
+        _ = boneGlobal(m, i, t);
+        var y1: f32 = 1e9;
+        for (spine[k + 1 ..]) |nx| if (nx) |j| {
+            y1 = @min(y1, m.bone_list[j].pos[1]);
+        };
+        body.parts[body.n] = .{ .map = &st.body.torso, .m = skinMat(m, i), .y0 = if (k == 0) -1e9 else m.bone_list[i].pos[1], .y1 = y1 };
+        body.n += 1;
+    };
+    _ = boneGlobal(m, b.head.?, t);
+    body.parts[body.n] = .{ .map = &st.body.head, .m = skinMat(m, b.head.?) };
+    body.n += 1;
+    const skirt = @max(st.pose.leg[0][0], st.pose.leg[1][0]) < 0.6; // 座ると、前の布は脚と一緒に上がる
+    if (skirt) if (b.lower) |i| {
+        body.parts[body.n] = .{ .map = &st.body.skirt, .m = skinMat(m, i) };
+        body.n += 1;
+    };
+    for (b.legs, 0..) |lg, k| if (lg) |i| {
+        _ = boneGlobal(m, i, t);
+        body.parts[body.n] = .{ .map = &st.body.legs[k], .m = skinMat(m, i), .leg = true };
+        body.n += 1;
+    };
+    for (0..2) |k| {
+        const ai = b.arms[k] orelse continue;
+        const ei = b.elbows[k] orelse continue;
+        const wi = b.wrists[k] orelse continue;
+        const hand_at = if (b.fingers[k][2][0]) |f| m.bone_list[f].pos else blk: {
+            const e = m.bone_list[ei].pos;
+            const w = m.bone_list[wi].pos;
+            break :blk lerp3(e, w, 1.3);
+        };
+        var a = arms.Rest.init(m.bone_list[ai].pos, m.bone_list[ei].pos, m.bone_list[wi].pos, hand_at, palm(m, k));
+        a.pit = if (st.body.torso.hit(lerp3(m.bone_list[ai].pos, m.bone_list[ei].pos, arms.PIT), st.body.size.r[0] * 0.8, 0)) |h| h.d else 0;
+        // ふだんの姿勢での、手首・ひじ・手の回転
+        _ = boneGlobal(m, wi, t);
+        const S = bonePos(ai).?;
+        const W = bonePos(wi).?;
+        const par = m.bone_list[ai].parent;
+        const Gp = if (par >= 0) st.global[@intCast(par)] else ident();
+        var hand = st.global[wi];
+        for (12..15) |z| hand[z] = 0;
+        // ひじの出ている側: 休んだ姿勢から前腕の倒れた向きの逆(まっすぐに近いときは、ひじの内側が前を向くように)
+        const upper = st.global[b.arm_twists[k] orelse ai];
+        const bent = arms.sub(dir3T(upper, dir3(st.global[ei], a.v2)), a.v2);
+        const pole = dir3(upper, .{ -bent[0], -bent[1], -bent[2] + 0.25 });
+        var want = arms.Want{ .goal = W, .hand = hand, .pole = pole };
+        if (st.aim[k]) |q| {
+            want.goal = lerp3(W, q.goal, q.w);
+            want.tip = .{ q.tip[0] * q.w, q.tip[1] * q.w, q.tip[2] * q.w };
+            want.hand = blendRot(hand, a.hand(q.hd, q.pd), q.w);
+            want.pole = lerp3(norm(want.pole), norm(q.pole), q.w);
+        }
+        // 握った手(頬杖)は短い
+        const long: f32 = if (k == 0 and st.aim[0] != null) 1.6 - 0.7 * st.aim[0].?.w else 1.6;
+        body.side = if (k == 0) 1 else -1;
+        body.cheek = k == 0 and st.aim[0] != null and drum.weight() > 0.5;
+        body.box = if (k == 1 and drum.weight() > 0.5) st.armrest else null;
+        const p = arms.solve(a, S, want, dist3(m.bone_list[wi].pos, hand_at) * long, st.body.size, &st.arm[k], 1 - @exp(-st.last_dt * 10), body);
+        const r = arms.split(a, Gp, p, b.arm_twists[k] != null, b.twists[k] != null);
+        setOver(ai, r.arm, 1);
+        setOver(ei, r.elbow, 1);
+        setOver(wi, r.wrist, 1);
+        if (r.arm_twist) |x| setOver(b.arm_twists[k], x, 1);
+        if (r.hand_twist) |x| setOver(b.twists[k], x, 1);
     }
 }
 
@@ -2559,14 +2638,18 @@ fn strikeHand(d: f32) lib.drum.Hand {
 }
 
 fn drumPose(m: *const pmx.Model, t: f32) void {
-    if (st.over.len == 0) return;
-    @memset(st.over, .{ .r = ident(), .w = 0 });
-    if (!drum.visible() or !drumOk() or st != &st_main) return;
+    if (st.over.len == 0 or !drum.visible() or !drumOk() or st != &st_main) return;
     const vis = drum.weight();
     const now: ?lib.drum.Hand = if (st.gest == .strike) strikeHand(t - st.gest_t) else drum.hand();
     const sofa = sofaOk();
     const H = st.hi[1] - st.lo[1];
     const pl = drumPlace();
+    // 手を伸ばす側の肩が前へ出るように、上体を少し回す(顔は面を向いたまま)
+    if (sofa) if (now) |n| {
+        const turn = 0.2 * n.shoulder * vis;
+        st.pose.upper[1] -= turn;
+        st.pose.head[1] += turn;
+    };
     // 目: 頭より先に、触る所へ
     const ey = if (now) |n| n.look else 0;
     approach(&st.eye_dir[0], if (now) |n| -std.math.clamp(n.th, -0.5, 0.5) * 0.3 * ey else 0, 12, st.last_dt);
@@ -2605,8 +2688,7 @@ fn drumPose(m: *const pmx.Model, t: f32) void {
         approach(&st.hand_up[k], up, 8, st.last_dt);
         approach(&st.hand_flat[k], if (h.shape == .flat) 1 else 0, 8, st.last_dt);
         if (sofa and k == 0) {
-            cheekHand(m, t, H);
-            overArm(k, vis);
+            cheekHand(m, t, vis);
             continue;
         }
         if (h.reach <= 0.001 and !sofa) continue;
@@ -2632,28 +2714,37 @@ fn drumPose(m: *const pmx.Model, t: f32) void {
             }
             out = norm(out);
         }
-        // 1 回解いて、指の曲がりで出た指先のずれを足し戻して、もう一度
-        var g = goal;
-        for (0..3) |it| {
-            solveArm(m, t, k, g, norm(.{ out[0], out[1] + st.hand_up[k], out[2] }), palmDir(out, st.hand_flat[k]), .{ s * 0.55, -1, 0.25 });
-            if (it == 2) break;
-            @memset(st.done, false);
-            @memset(st.adone, false);
-            const b = st.bn.fingers[k][1][2].?;
-            _ = boneGlobal(m, b, t);
-            const tip3 = fingerTip(m, k);
-            const bp = m.bone_list[b].pos;
-            const q = xform(st.global[b], .{ tip3[0] - bp[0], tip3[1] - bp[1], tip3[2] - bp[2] });
-            for (0..3) |a| g[a] += goal[a] - q[a];
-        }
-        overArm(k, w);
+        // ひざと面の間は、体の前を回る道で(まっすぐ結ぶと胸とももを突っ切る)
+        const arc = if (sofa) H * 0.05 * @sin(h.reach * std.math.pi) else 0;
+        st.aim[k] = .{
+            .goal = .{ goal[0] + s * arc * 0.6, goal[1] + arc * 0.5, goal[2] - arc },
+            .tip = fingerAt(m, k, 1, 3),
+            .hd = norm(.{ out[0], out[1] + st.hand_up[k], out[2] }),
+            .pd = palmDir(out, st.hand_flat[k]),
+            .pole = .{ s * 0.55, -1, 0.25 },
+            .w = w,
+        };
     }
 }
 
-fn overArm(k: usize, w: f32) void {
-    for ([_]?usize{ st.bn.arms[k], st.bn.elbows[k], st.bn.wrists[k], st.bn.twists[k] }) |b| if (b) |i| {
-        st.over[i].w = w;
-    };
+/// 今の曲げでの指の点(手首から見た、休んだ向きの座標)。j: 0 … 2 = その関節、3 = 指先
+fn fingerAt(m: *const pmx.Model, k: usize, fi: usize, j: usize) [3]f32 {
+    const f = st.bn.fingers[k][fi];
+    var at = m.bone_list[st.bn.wrists[k].?].pos;
+    const w = at;
+    var G = ident();
+    var p = [3]f32{ 0, 0, 0 };
+    for (f, 0..) |b, i| {
+        const q = m.bone_list[b orelse break].pos;
+        const d = dir3(G, arms.sub(q, at));
+        p = .{ p[0] + d[0], p[1] + d[1], p[2] + d[2] };
+        at = q;
+        if (i == j) return p;
+        G = mul(G, st.over[b.?].r);
+    }
+    if (f[1] == null or f[2] == null) return arms.sub(at, w);
+    const d = dir3(G, arms.sub(m.bone_list[f[2].?].pos, m.bone_list[f[1].?].pos));
+    return .{ p[0] + d[0], p[1] + d[1], p[2] + d[2] };
 }
 
 /// 手のひらの向き: 下へ。flat なら面へ(払うとき)
@@ -2661,57 +2752,40 @@ fn palmDir(out: [3]f32, flat: f32) [3]f32 {
     return norm(.{ out[0] * flat, -(1 - flat) - 0.001, out[2] * flat });
 }
 
-/// 頬杖: 左手の甲の側を頬に当てる。頭の骨についていくので、首をかしげても離れない
-fn cheekHand(m: *const pmx.Model, t: f32, H: f32) void {
+/// 頬杖: ひじをひじ掛けに置いて前腕を立て、軽く握った左手の指の背を頬に当てる。頭の骨についていくので、首をかしげても離れない。
+/// 手首が肩に近すぎるとひじが折りたたまれるので、ひじに無理のない所まで、手を前から頬へ倒す
+fn cheekHand(m: *const pmx.Model, t: f32, w: f32) void {
     const hb = st.bn.head orelse return;
+    const ai = st.bn.arms[0].?;
     @memset(st.done, false);
     @memset(st.adone, false);
     const G = boneGlobal(m, hb, t);
-    const w = xform(G, .{ H * 0.045, -H * 0.05, -H * 0.03 });
-    const hd = norm(dir3(G, .{ -0.12, 1, 0.05 }));
-    const l = dist3(fingerTip(m, 0), m.bone_list[st.bn.wrists[0].?].pos);
-    solveArm(m, t, 0, .{ w[0] + hd[0] * l, w[1] + hd[1] * l, w[2] + hd[2] * l }, hd, norm(dir3(G, .{ -0.8, 0, -0.6 })), .{ -0.2, -1, -0.8 }); // ひじは前と内側の下へ(真下は肩と頬の線に重なって定まらず、外は腕の長いモデルで袖が顔にかかる)
-}
-
-/// 腕 1 本を解く(すべてモデルの座標): 指先を goal へ、手を hd の向きへ、手のひらを pd の向きへ、肘を pole の側へ
-fn solveArm(m: *const pmx.Model, t: f32, k: usize, goal: [3]f32, hd: [3]f32, pd: [3]f32, pole: [3]f32) void {
-    const ai = st.bn.arms[k].?;
-    const ap = m.bone_list[ai].pos;
-    const ep = m.bone_list[st.bn.elbows[k].?].pos;
-    const wp = m.bone_list[st.bn.wrists[k].?].pos;
-    const tp = fingerTip(m, k);
-    const v1 = [3]f32{ ep[0] - ap[0], ep[1] - ap[1], ep[2] - ap[2] };
-    const v2 = [3]f32{ wp[0] - ep[0], wp[1] - ep[1], wp[2] - ep[2] };
-    const v3 = [3]f32{ tp[0] - wp[0], tp[1] - wp[1], tp[2] - wp[2] };
-    @memset(st.done, false);
-    @memset(st.adone, false);
     _ = boneGlobal(m, ai, t);
     const S = bonePos(ai).?;
-    const par = m.bone_list[ai].parent;
-    const Gp = if (par >= 0) st.global[@intCast(par)] else ident();
-    const l3 = dist3(tp, wp);
-    const W = [3]f32{ goal[0] - hd[0] * l3, goal[1] - hd[1] * l3, goal[2] - hd[2] * l3 };
-    const E = lib.drum.elbow(S, W, dist3(ep, ap), dist3(wp, ep), pole);
-    const Ra = ach.rot.rotFromTo(norm(v1), norm(dir3T(Gp, .{ E[0] - S[0], E[1] - S[1], E[2] - S[2] })));
-    const Ga = mul(Gp, Ra);
-    const Re = ach.rot.rotFromTo(norm(v2), norm(dir3T(Ga, .{ W[0] - E[0], W[1] - E[1], W[2] - E[2] })));
-    const Ge = mul(Ga, Re);
-    const hl = norm(dir3T(Ge, hd));
-    const Rh = ach.rot.rotFromTo(norm(v3), hl);
-    // 手のひらの向きを合わせる回転(手の向きを軸に)。その分は「手捩」に受け持たせる
-    const pn = dir3(Rh, palm(m, k));
-    const wn = dir3T(Ge, pd);
-    const side = cross(hl, wn);
-    const roll = std.math.atan2(dot(pn, side), dot(pn, wn) - dot(pn, hl) * dot(wn, hl));
-    const Rw = mul(ach.rot.rotAxis(hl, -roll), Rh);
-    setOver(ai, Ra, 1);
-    setOver(st.bn.elbows[k], Re, 1);
-    if (st.bn.twists[k]) |tw| {
-        const Rt = ach.rot.rotAxis(norm(v2), -roll * 0.7);
-        setOver(tw, Rt, 1);
-        setOver(st.bn.wrists[k], mul(ach.rot.rotAxis(norm(v2), roll * 0.7), Rw), 1);
-    } else setOver(st.bn.wrists[k], Rw, 1);
+    const cheek = st.body.head.point(st.body.cheek, CHEEK[1]);
+    const n = dir3(G, cheek[1]);
+    const c0 = xform(skinMat(m, hb), cheek[0]);
+    const goal = arms.add(c0[0..3].*, n, (st.hi[1] - st.lo[1]) * 0.014); // 指の太さのぶん外
+    const tip = fingerAt(m, 0, 2, 1);
+    const a = arms.Rest.init(m.bone_list[ai].pos, m.bone_list[st.bn.elbows[0].?].pos, m.bone_list[st.bn.wrists[0].?].pos, m.bone_list[st.bn.fingers[0][2][0] orelse return].pos, palm(m, 0));
+    const near = a.reach(2.3);
+    const pd = [3]f32{ -n[0], -n[1], -n[2] };
+    var hd = [3]f32{ 0, 1, 0 };
+    var was: f32 = 0;
+    for (0..13) |i| {
+        const tilt = 0.2 + 0.1 * @as(f32, @floatFromInt(i));
+        const h = norm(dir3(G, .{ -0.1, @cos(tilt), @sin(tilt) }));
+        const d = dist3(arms.sub(goal, dir3(a.hand(h, pd), tip)), S);
+        const f = if (d > near and i > 0) std.math.clamp((near - was) / @max(d - was, 1e-5), 0, 1) else 1;
+        hd = lerp3(hd, h, if (i == 0) 1 else f);
+        was = d;
+        if (d > near) break;
+    }
+    st.aim[0] = .{ .goal = goal, .tip = tip, .hd = norm(hd), .pd = pd, .pole = .{ 0.55, -1, -0.35 }, .w = w };
 }
+
+/// 頬杖で触れる所: 高さ(頭の骨 0 … 目 1)と、正面から左への角度
+const CHEEK = [2]f32{ 0.4, 1.15 };
 
 /// 今の姿勢の右手の指先(モデルの座標)
 fn tipNow(m: *const pmx.Model, t: f32) ?[3]f32 {
@@ -2777,10 +2851,13 @@ fn invRigid(s: Mat, p: [3]f32) [3]f32 {
 
 fn pose(m: *const pmx.Model, t: f32) void {
     if (motionLive()) sampleMotion(m, t) else {
-        resolveArms(m, t);
+        @memset(st.over, .{ .r = ident(), .w = 0 });
+        st.aim = .{ null, null };
         penReach(m, t);
         sampleGait(m, t);
+        claspHands(m, t);
         drumPose(m, t);
+        placeArms(m, t);
     }
     // 体が歩く・回るぶんは、揺れ物もおおかた一緒に運ぶ(全部を慣性にすると、向きを変えるたびに大きく振られる)
     const body = mul(translate(st.walk_x, st.walk_y, st.walk_z), rot(0, st.facing, 0));
@@ -4746,6 +4823,7 @@ fn buildSofa(p: *Props, H: f32, hip: [3]f32, knee: [3]f32) void {
     // 組 0 = ガラスの板、1 = 光る縁。座面・ひじ掛け(脚は無く、宙に浮く)・体と同じだけ寝た背もたれ
     addBox(p, .{ -W, seat - th, zf }, .{ W, seat, zb });
     addBox(p, .{ -W, seat, zf + H * 0.02 }, .{ W, seat + H * 0.032, zb }); // ももの下を埋めるクッション
+    st.armrest = .{ .{ -W - t, arm - th, zf + H * 0.05 }, .{ -W, arm, zb + (arm - seat) * lean } };
     for ([_]f32{ -W - t, W }) |x| addBox(p, .{ x, arm - th, zf + H * 0.05 }, .{ x + t, arm, zb + (arm - seat) * lean });
     for ([_]f32{ -W - t * 0.6, W + t * 0.4 }) |x| addBox(p, .{ x, seat - th, zf + H * 0.05 }, .{ x + t * 0.2, arm - th, zb + (arm - seat) * lean }); // 側板
     const n0 = p.verts.items.len;

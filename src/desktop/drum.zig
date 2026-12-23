@@ -1054,7 +1054,7 @@ fn drawKeys(P: c.GLuint, h: f32, pl: Place) void {
             return c.glGetUniformLocation(p, n);
         }
     }.f;
-    c.glUniform1f(loc(P, "u_th"), 0);
+    c.glUniform1f(loc(P, "u_th"), lib.KEYS_TH);
     c.glUniform1f(loc(P, "u_turn"), 0);
     c.glUniform1f(loc(P, "u_w"), width());
     c.glUniform1f(loc(P, "u_h"), h * 0.72);
