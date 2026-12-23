@@ -1000,6 +1000,7 @@ fn onGlobalRemove(data: ?*anyopaque, _: ?*c.struct_wl_registry, name: u32) callc
         app.wallpick.outputRemoved(o);
         app.charpick.outputRemoved(o);
         app.lock.outputRemoved(o);
+        @import("../lock/closing.zig").outputRemoved(o);
         if (app.musicw) |m| m.outputRemoved(o);
         if (app.charge) |ch| ch.outputRemoved(o);
         if (app.nowplaying) |np| np.outputRemoved(o);

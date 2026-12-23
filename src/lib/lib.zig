@@ -27,6 +27,7 @@ pub const plateau = @import("plateau.zig");
 pub const hazard = @import("hazard.zig");
 pub const vuln = @import("vuln.zig");
 pub const ease = @import("ease.zig");
+pub const rain = @import("rain.zig");
 pub const flip = @import("flip.zig");
 pub const drum = @import("drum.zig");
 pub const cue = @import("cue.zig");

@@ -2,6 +2,7 @@
 //
 // ext-foreign-toplevel-list の窓と river_window_v1 は同じ identifier を持つ →
 // ext_foreign_toplevel_image_capture_source で、その窓だけを ext-image-copy-capture で撮る。
+// 画面(出力)まるごとも同じ流れで撮れる(startOutput。ロックに入るときのアニメ lock/closing.zig)。
 // 撮れたら RGBA(乗算済みアルファ)の画素を渡す。撮れない(古い River など)ときは null を渡す。
 const std = @import("std");
 const c = @import("../c.zig");
@@ -102,10 +103,22 @@ pub const Capture = struct {
         const mgr = g_src_mgr orelse return false;
         const h = findHandle(ident) orelse return false;
         self.glassy = glassy;
+        return self.begin(app, c.ext_foreign_toplevel_image_capture_source_manager_v1_create_source(mgr, h));
+    }
+
+    /// 画面(出力)まるごとを撮り始める。始められなければ false(done は呼ばない)
+    pub fn startOutput(self: *Capture, app: *App, out: ?*c.struct_wl_output) bool {
+        if (self.active or app.shm == null or app.icc_mgr == null) return false;
+        const mgr = app.ics_mgr orelse return false;
+        g_app = app;
+        return self.begin(app, c.ext_output_image_capture_source_manager_v1_create_source(mgr, out));
+    }
+
+    fn begin(self: *Capture, app: *App, source: ?*c.struct_ext_image_capture_source_v1) bool {
         self.format = null;
         self.buf_w = 0;
         self.buf_h = 0;
-        self.source = c.ext_foreign_toplevel_image_capture_source_manager_v1_create_source(mgr, h);
+        self.source = source;
         self.session = c.ext_image_copy_capture_manager_v1_create_session(app.icc_mgr, self.source, 0);
         if (self.session == null) {
             self.release();

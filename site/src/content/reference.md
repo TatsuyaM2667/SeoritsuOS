@@ -97,7 +97,7 @@ ame-ctl wallpaper aurora|rain|<画像・GIF・動画のパス>
 ame-ctl accent '#ff88aa'|reset           ame-ctl notify <テキスト>
 ame-ctl workspace <1-9>
 ame-ctl window close|fullscreen|float|focus-next|focus-prev|swap-next|swap-prev   (River 0.5)
-ame-ctl lock | reload | widgets reload | stats | restart | quit
+ame-ctl lock [now] | reload | widgets reload | stats | restart | quit
 ame-ctl watch                            (出来事を 1 行 1 つの JSON で流し続ける)
 ame-ctl net wifi|saved|radio|ssid|bt|bt-devices   (Wi-Fi・Bluetooth の状態)
 ```

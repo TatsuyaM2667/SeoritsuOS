@@ -33,6 +33,26 @@ pub fn span(now: f32, start: f32, dur: f32, b: Bezier) f32 {
     return b.at((now - start) / dur);
 }
 
+/// now が a から b へ進む間の割合(0〜1)
+pub fn seg(now: f32, a: f32, b: f32) f32 {
+    return std.math.clamp((now - a) / (b - a), 0, 1);
+}
+pub fn inOut(p: f32) f32 {
+    return if (p < 0.5) 2 * p * p else 1 - (2 - 2 * p) * (2 - 2 * p) / 2;
+}
+pub fn cubicIn(p: f32) f32 {
+    return p * p * p;
+}
+pub fn cubicOut(p: f32) f32 {
+    return 1 - cubicIn(1 - p);
+}
+/// 行き過ぎて戻る
+pub fn back(p: f32) f32 {
+    const k = 1.70158;
+    const q = p - 1;
+    return 1 + (k + 1) * q * q * q + k * q * q;
+}
+
 test "bezier" {
     const lin = Bezier{ .x1 = 0, .y1 = 0, .x2 = 1, .y2 = 1 };
     try std.testing.expectApproxEqAbs(@as(f32, 0.3), lin.at(0.3), 1e-3);

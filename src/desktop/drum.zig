@@ -68,13 +68,13 @@ const Hist = struct {
 pub const Task = struct { label: []const u8 = "", secs: u64 = 0, active: bool = false, ok: bool = true };
 
 const State = struct {
-    vis: f32 = 0,
+    /// 出始めてからの秒(0 … lib.RISE)。しまうときは減っていく
+    clock: f32 = 0,
     t: f32 = 0,
     spin: lib.Spin = .{},
     // 操作
     op: ?lib.Op = null,
     op_t: f32 = 0,
-    side: f32 = -1,
     grab: f32 = 0,
     tap: f32 = 0,
     was_contact: bool = false,
@@ -95,22 +95,21 @@ const State = struct {
     typed: usize = 0,
     probe_i: usize = 0,
     keys_dirty: bool = false,
-    /// 小さなファイルマネージャー: 今の様子・使う手と、なめらかに追う指先
+    /// 小さなファイルマネージャー: 今の様子と、なめらかに追う指先
     fm: ?stage.Mini = null,
-    fm_side: f32 = -1,
     fm_goal: [3]f32 = .{ 0, 0, -0.86 },
     fm_reach: f32 = 0,
     fm_was: bool = false,
     fm_frame: files.Frame = undefined,
-    /// 途中でやめた手(腕をすっと戻す)
-    rest: lib.Hand = .{},
-    rest_side: f32 = 0,
-    rest_t: f32 = -100,
     load5: [5]f32 = .{0} ** 5,
     load_n: usize = 0,
     /// 押し込み(パネルごと)・めくり(0 = 表 … 1 = 裏)と、めくっているパネル
     press: [lib.N]f32 = .{0} ** lib.N,
     turned: f32 = 0,
+    /// パネルごとのひらき具合(着いた瞬間を見つける)
+    opened: [lib.N]f32 = .{0} ** lib.N,
+    /// 最初に出る(最後にしまう)パネル
+    lead: usize = 0,
     turn_from: f32 = 0,
     detail: usize = 0,
     ripples: [6]Ripple = [_]Ripple{.{}} ** 6,
@@ -160,46 +159,33 @@ const State = struct {
 var s: State = .{};
 
 pub fn visible() bool {
-    return s.vis > 0.01;
+    return s.clock > 0.01;
 }
 
+/// ソファにくつろぐ姿勢の濃さ(筒より先に決まる)
 pub fn weight() f32 {
-    return lib.ease(s.vis);
+    return lib.ease(s.clock / 1.1);
 }
 
-/// いまの手(操作していなければ null)。side: 右手 −1・左手 +1
-pub const Now = struct { side: f32, hand: lib.Hand };
-pub fn hand() ?Now {
-    if (s.fm_reach > 0.001) return .{ .side = s.fm_side, .hand = fmHand() };
-    const op = s.op orelse return null;
-    const fixed = lib.handOf(op) orelse s.side;
-    const side: f32 = if (fixed == 0) -1 else fixed;
-    var h = handOf(side) orelse return null;
-    if (fixed == 0) h.th = 0; // 両手: 真ん中を見る
-    return .{ .side = side, .hand = h };
+/// 全部のパネルがそろった後の、傾き・糸・上下の輪の濃さ
+pub fn settled() f32 {
+    return lib.settled(s.clock);
 }
 
-/// その側の手(使っていなければ null)
-pub fn handOf(side: f32) ?lib.Hand {
-    if (s.fm_reach > 0.001 and side == s.fm_side) return fmHand();
-    if (side == s.rest_side and s.t - s.rest_t < 0.35) {
-        var r = s.rest;
-        const k = 1 - lib.ease((s.t - s.rest_t) / 0.35);
-        r.reach *= k;
-        r.shoulder *= k;
-        r.contact = false;
-        return r;
-    }
+/// いまの右手(操作していなければ null)
+pub fn hand() ?lib.Hand {
+    if (s.fm_reach > 0.001) return fmHand();
     const op = s.op orelse return null;
-    const fixed = lib.handOf(op) orelse s.side;
-    if (fixed != 0 and fixed != side) return null;
-    var h = lib.hand(op, side, s.t - s.op_t);
+    var h = lib.hand(op, s.t - s.op_t);
     if (h.goal) |*g| {
         if (lib.onString(op)) {
-            const b = lib.string(s.strings[stringOf(side)].f, side * PLUCK);
+            const b = lib.string(s.strings[s.now.tag].f, -PLUCK);
             for (0..3) |i| g[i] += b[i];
         }
-        h.th = std.math.atan2(g[0], -g[2]);
+        h.th = switch (op) {
+            .chord, .open, .type => 0, // 真ん中を見る
+            else => std.math.atan2(g[0], -g[2]),
+        };
     }
     return h;
 }
@@ -245,23 +231,11 @@ fn fmStep(dt: f32, t: f32) void {
     if (s.fm) |m| {
         const f = files.frame(m.plan, m.d);
         s.fm_frame = f;
-        const side = m.plan.side();
-        if (s.op != null or side != s.fm_side) {
-            // していた動きをやめる: 使う手はそこから続け、もう片方は下ろす
-            var from: ?lib.Hand = null;
-            for ([_]f32{ -1, 1 }) |k| if (handOf(k)) |h0| {
-                var h = h0;
-                if (h.goal == null) h.goal = .{ 0.98 * @sin(h.th), 0, -0.98 * @cos(h.th) };
-                if (k == side) from = h else {
-                    s.rest = h;
-                    s.rest_side = k;
-                    s.rest_t = t;
-                }
-            };
+        if (s.op != null) { // していた動きをやめて、手はそこから続ける
+            const h = hand().?;
             s.op = null;
-            s.fm_side = side;
-            s.fm_reach = if (from) |h| h.reach else 0;
-            if (from) |h| s.fm_goal = h.goal.?;
+            s.fm_reach = h.reach;
+            s.fm_goal = h.goal orelse .{ 0.98 * @sin(h.th), 0, -0.98 * @cos(h.th) };
         }
         up = f.hand and !s.quiet;
         const to = fmPoint(f.at, f.lift);
@@ -279,10 +253,9 @@ fn fmStep(dt: f32, t: f32) void {
 /// 糸のどこに触るか(左右 −1 … 1)
 const PLUCK: f32 = 0.4;
 
-/// その手が触る糸。和音の左手は、となりの糸(1 本しか無ければ同じ糸)
-fn stringOf(side: f32) usize {
+/// 和音で一緒に鳴る、となりの糸(1 本しか無ければ同じ糸)
+fn neighbor() usize {
     const a: usize = s.now.tag;
-    if (s.op != .chord or side < 0) return a;
     for (1..lib.STRINGS) |d| {
         if (a + d < lib.STRINGS and s.strings[a + d].on > 0.5) return a + d;
         if (a >= d and s.strings[a - d].on > 0.5) return a - d;
@@ -345,7 +318,6 @@ fn begin(op: lib.Op) void {
     }
     s.op = op;
     s.op_t = s.t;
-    if (lib.handOf(op)) |h| s.side = if (h == 0) s.side else h;
     s.sel = s.spin.front();
     s.turn_from = s.turned;
     s.was_contact = false;
@@ -364,7 +336,7 @@ fn hit(op: lib.Op) void {
         },
         .chord => {
             ring(i, 0.03, 1);
-            ring(stringOf(1), 0.03, 1);
+            ring(neighbor(), 0.03, 1);
             rails.beat(s.now.core);
         },
         .beat => rails.beat(s.now.core),
@@ -406,13 +378,21 @@ pub fn step(in: In) void {
     s.t = t;
     s.quiet = in.quiet;
     s.building_now = in.building;
-    if (on and s.vis <= 0) {
+    if (on and s.clock <= 0) {
         s.spin = .{ .a = lib.wrap(-lib.STEP * @as(f32, @floatFromInt(@intFromEnum(lead)))) };
         s.cues = .{ .seq = 1 }; // まず正面のパネルを押す
         s.focus = null;
     }
-    s.vis = std.math.clamp(s.vis + (if (on) dt else -dt) / 0.8, 0, 1);
-    if (!on and s.vis <= 0) return hide();
+    // 動きを減らす設定では、巻き上がらずに 0.8 秒でふわっと出す(draw)
+    const speed: f32 = if (in.quiet) lib.RISE / 0.8 else if (on) 1 else 1.5;
+    s.clock = std.math.clamp(s.clock + (if (on) dt else -dt) * speed, 0, lib.RISE);
+    if (!on and s.clock <= 0) return hide();
+    if (on and (s.clock >= lib.RISE or s.clock <= dt * speed)) s.lead = s.spin.front();
+    for (0..lib.N) |i| { // 着いた瞬間に、小さな波紋
+        const open = lib.climb(order(i), s.clock).open;
+        if (on and !in.quiet and s.opened[i] < 0.6 and open >= 0.6) splash(s.spin.angle(i), 0.5);
+        s.opened[i] = open;
+    }
     if (t - s.read_t >= 1 or t < s.read_t) read(t);
     scan();
     strings(in);
@@ -421,10 +401,10 @@ pub fn step(in: In) void {
 
     if (s.op) |op| {
         const d = t - s.op_t;
-        const h = lib.hand(op, s.side, d);
+        const h = lib.hand(op, d);
         if (h.contact and !s.was_contact) {
             s.grab = s.spin.a - h.th;
-            if (h.goal == null) splash(h.th, 0.5) else if (op != .pluck and op != .pull) hit(op);
+            if (op != .pluck and op != .pull) if (h.goal == null) splash(h.th, 0.5) else hit(op);
         }
         switch (op) {
             .spin => if (h.contact) s.spin.hold(s.grab + h.th, dt),
@@ -448,19 +428,19 @@ pub fn step(in: In) void {
             s.op = null;
         }
     }
-    if (on and s.vis >= 1) {
+    if (on and s.clock >= lib.RISE) {
         const busy = s.op != null or s.fm != null or s.fm_reach > 0.02;
         if (s.cues.next(busy, t)) |q| {
             s.now = q;
             if (in.quiet) hit(q.op) else begin(q.op);
         } else if (!busy) if (s.forced) |op| {
             s.forced = null;
-            if (lib.handOf(op) != null) s.now = .{ .op = op, .tag = tagOf(in.focus) orelse 0, .t = t };
+            switch (op) {
+                .spin, .press, .flip, .tap => {},
+                else => s.now = .{ .op = op, .tag = tagOf(in.focus) orelse 0, .t = t },
+            }
             if (in.quiet) hit(op) else begin(op);
-        } else if (!in.quiet) if (s.cues.patrol(t)) |op| {
-            if (op == .spin or op == .tap) s.side = -s.side; // 回すたびに手を替える
-            begin(op);
-        };
+        } else if (!in.quiet) if (s.cues.patrol(t)) |op| begin(op);
     }
     const holding = if (s.op == .spin) s.was_contact else false;
     if (!holding and s.fm == null) s.spin.step(dt);
@@ -473,7 +453,7 @@ pub fn step(in: In) void {
 
 /// 続けて触る動きの、触れた瞬間
 fn tapped() void {
-    const h = handOf(s.side) orelse return;
+    const h = hand() orelse return;
     splash(h.th, 0.5 - h.goal.?[1] / height(1));
 }
 
@@ -489,6 +469,11 @@ fn typing(k: f32) void {
     var it = std.mem.splitScalar(u8, s.out[0..s.out_len], '\n');
     while (it.next()) |l| if (std.mem.trim(u8, l, " \t").len > 0) stage.shell(.out, l, s.t);
     s.dirty = true;
+}
+
+/// 何番目に出るパネルか(正面から順に。しまう間に筒がまだ滑っていても、順は変えない)
+fn order(i: usize) usize {
+    return (i + lib.N - s.lead) % lib.N;
 }
 
 /// 触れた所の波紋(θ: 指の角度、v: 面の上からの割合)
@@ -902,8 +887,8 @@ fn graph(cv: *gfx.Canvas, h: *const Hist, x: f32, y: f32, w: f32, ht: f32, top: 
 // 3D
 // ---------------------------------------------------------------------------
 
-/// 筒の置き方(ワールド座標)。mid: 真ん中の高さの中心・r: 半径・tip: 操作している指先
-pub const Place = struct { mid: [3]f32, r: f32, tip: [3]f32 = .{ 0, 0, 0 } };
+/// 筒の置き方(ワールド座標)。mid: 真ん中の高さの中心・r: 半径・tip: 操作している指先・lean: 傾き(mid のまわりの回転)・floor: 床の高さ
+pub const Place = struct { mid: [3]f32, r: f32, lean: [16]f32, floor: f32, tip: [3]f32 = .{ 0, 0, 0 } };
 
 /// パネルの高さ(絵の縦横の比のまま)
 fn height(r: f32) f32 {
@@ -926,9 +911,11 @@ pub fn draw(back: bool, vp: [16]f32, eye: [3]f32, pl: Place, acc: Color, view: [
             return c.glGetUniformLocation(p, n);
         }
     }.f;
-    const e = weight();
+    const e = settled();
     const h = height(pl.r);
     c.glUseProgram(P);
+    c.glUniformMatrix4fv(loc(P, "u_lean"), 1, c.GL_FALSE, &pl.lean);
+    c.glUniform1f(loc(P, "u_floor"), pl.floor);
     c.glUniformMatrix4fv(loc(P, "u_vp"), 1, c.GL_FALSE, &vp);
     c.glUniform3f(loc(P, "u_eye"), eye[0], eye[1], eye[2]);
     c.glUniform3f(loc(P, "u_mid"), pl.mid[0], pl.mid[1], pl.mid[2]);
@@ -937,7 +924,7 @@ pub fn draw(back: bool, vp: [16]f32, eye: [3]f32, pl: Place, acc: Color, view: [
     c.glUniform1f(loc(P, "u_time"), s.t);
     c.glUniform1i(loc(P, "u_tex"), 0);
     // 指先の近くだけガラスを透かして、奥の手を見せる
-    const h_now = if (hand()) |n| n.hand else lib.Hand{};
+    const h_now = hand() orelse lib.Hand{};
     c.glUniform4f(loc(P, "u_tip"), pl.tip[0], pl.tip[1], pl.tip[2], pl.r);
     c.glUniform2f(loc(P, "u_touch"), h_now.reach, if (h_now.contact) 1 else 0);
     c.glActiveTexture(c.GL_TEXTURE0);
@@ -957,26 +944,27 @@ pub fn draw(back: bool, vp: [16]f32, eye: [3]f32, pl: Place, acc: Color, view: [
         c.glUniform1f(loc(P, "u_y"), h * k * e);
         c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, (SEG + 1) * 2);
     }
+    portal(P, back, pl);
     c.glUniform1i(loc(P, "u_ring"), 0);
-    c.glUniform1f(loc(P, "u_y"), 0);
-    c.glUniform1f(loc(P, "u_w"), width());
     const front = s.spin.front();
     for (0..lib.N) |i| {
-        const th = s.spin.angle(i);
-        if ((@cos(th) < 0) != back) continue;
-        // 1 枚ずつ、少し遅れて開く
-        const o = lib.ease(s.vis * 1.6 - 0.6 * @abs(th) / std.math.pi);
-        if (o <= 0.01) continue;
+        const fade = if (s.quiet) lib.ease(s.clock / lib.RISE) else 1;
+        const cl: lib.Climb = if (s.quiet) .{ .up = 1, .turn = 0, .open = 1 } else lib.climb(order(i), s.clock);
+        const th = s.spin.angle(i) + cl.turn;
+        if ((@cos(th) < 0) != back or cl.up <= 0) continue;
+        const o = 0.5 + 0.5 * cl.open; // 上がる間は、光る細い帯
         const turn = if (i == s.detail) s.turned else 0;
         const cellno: usize = if (turn > 0.5) lib.N else i;
         c.glUniform1f(loc(P, "u_th"), th);
         c.glUniform1f(loc(P, "u_turn"), std.math.pi * if (turn > 0.5) turn - 1 else turn);
         c.glUniform1f(loc(P, "u_h"), h * o);
-        c.glUniform1f(loc(P, "u_r"), pl.r * (1 + 0.07 * s.press[i]));
+        c.glUniform1f(loc(P, "u_w"), width() * (0.25 + 0.75 * cl.open));
+        c.glUniform1f(loc(P, "u_y"), (pl.floor - h - pl.mid[1]) * (1 - cl.up));
+        c.glUniform1f(loc(P, "u_r"), pl.r * (0.24 + 0.76 * cl.up) * (1 + 0.07 * s.press[i]));
         c.glUniform2f(loc(P, "u_cell"), @floatFromInt(cellno % GRID), @floatFromInt(cellno / GRID));
-        c.glUniform1f(loc(P, "u_sel"), if (i == front) 1 else 0);
-        c.glUniform1f(loc(P, "u_press"), s.press[i]);
-        c.glUniform1f(loc(P, "u_alpha"), o * @as(f32, if (back) 0.5 else 1));
+        c.glUniform1f(loc(P, "u_sel"), if (i == front or cl.open < 1) 1 else 0);
+        c.glUniform1f(loc(P, "u_press"), s.press[i] + 2.5 * (1 - cl.open));
+        c.glUniform1f(loc(P, "u_alpha"), fade * @as(f32, if (back) 0.5 else 1));
         var rip: [6 * 3]f32 = .{ 0, 0, 100 } ** 6;
         for (s.ripples, 0..) |rp, k| if (rp.panel == i) {
             rip[k * 3 ..][0..3].* = .{ rp.u, rp.v, s.t - rp.t };
@@ -993,6 +981,35 @@ pub fn draw(back: bool, vp: [16]f32, eye: [3]f32, pl: Place, acc: Color, view: [
     if (!back) drawKeys(P, h, pl);
     c.glDepthMask(c.GL_TRUE);
     c.glBindVertexArray(0);
+}
+
+/// 足元の円環と、そこから立つ光(パネルが出入りする間だけ強い)。床の上なので傾けない
+fn portal(P: c.GLuint, back: bool, pl: Place) void {
+    const loc = struct {
+        fn f(p: c.GLuint, n: [*:0]const u8) c.GLint {
+            return c.glGetUniformLocation(p, n);
+        }
+    }.f;
+    const id = [16]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    c.glUniformMatrix4fv(loc(P, "u_lean"), 1, c.GL_FALSE, &id);
+    const on = if (s.quiet) 0 else lib.portal(s.clock);
+    const y = pl.floor - pl.mid[1];
+    for ([_]f32{ 1, 0.9 }) |k| {
+        c.glUniform1f(loc(P, "u_r"), pl.r * k);
+        c.glUniform1f(loc(P, "u_h"), pl.r * 0.012);
+        c.glUniform1f(loc(P, "u_y"), y + pl.r * 0.006);
+        c.glUniform1f(loc(P, "u_alpha"), weight() * (0.35 + 0.9 * on) * @as(f32, if (back) 0.7 else 1));
+        c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, (SEG + 1) * 2);
+    }
+    if (on > 0.01) {
+        c.glUniform1i(loc(P, "u_ring"), 2);
+        c.glUniform1f(loc(P, "u_r"), pl.r);
+        c.glUniform1f(loc(P, "u_h"), pl.r * 1.3);
+        c.glUniform1f(loc(P, "u_y"), y + pl.r * 0.65);
+        c.glUniform1f(loc(P, "u_alpha"), on);
+        c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, (SEG + 1) * 2);
+    }
+    c.glUniformMatrix4fv(loc(P, "u_lean"), 1, c.GL_FALSE, &pl.lean);
 }
 
 /// ひらいた窓の札: 糸から上へ浮かび、パネルの列の上で止まって消える
@@ -1016,7 +1033,7 @@ fn drawCard(P: c.GLuint, h: f32, pl: Place) void {
     c.glUniform2f(loc(P, "u_cell"), @floatFromInt(CARD % GRID), @floatFromInt(CARD / GRID));
     c.glUniform1f(loc(P, "u_sel"), 1);
     c.glUniform1f(loc(P, "u_press"), 1 - k);
-    c.glUniform1f(loc(P, "u_alpha"), weight() * lib.ease(age / 0.2) * lib.ease((CARD_T - age) / 0.6));
+    c.glUniform1f(loc(P, "u_alpha"), settled() * lib.ease(age / 0.2) * lib.ease((CARD_T - age) / 0.6));
     const rip = [_]f32{ 0, 0, 100 } ** 6;
     c.glUniform3fv(loc(P, "u_rip"), 6, &rip);
     c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, (SEG + 1) * 2);
@@ -1046,7 +1063,7 @@ fn drawKeys(P: c.GLuint, h: f32, pl: Place) void {
     c.glUniform2f(loc(P, "u_cell"), @floatFromInt(KEYS % GRID), @floatFromInt(KEYS / GRID));
     c.glUniform1f(loc(P, "u_sel"), 1);
     c.glUniform1f(loc(P, "u_press"), 0);
-    c.glUniform1f(loc(P, "u_alpha"), weight() * on);
+    c.glUniform1f(loc(P, "u_alpha"), settled() * on);
     const rip = [_]f32{ 0, 0, 100 } ** 6;
     c.glUniform3fv(loc(P, "u_rip"), 6, &rip);
     c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, (SEG + 1) * 2);
@@ -1065,18 +1082,19 @@ fn drawStrings(vp: [16]f32, pl: Place, acc: Color, view: [2]f32) void {
     var b: [lib.STRINGS * 2]f32 = undefined;
     for (s.strings, 0..) |x, i| {
         const e = lib.string(x.f, 1);
-        a[i * 4 ..][0..4].* = .{ e[0], e[1], e[2], x.on * weight() * (1 - 0.8 * keysOn()) }; // 鍵盤が出ている間は薄く
+        a[i * 4 ..][0..4].* = .{ e[0], e[1], e[2], x.on * settled() * (1 - 0.8 * keysOn()) }; // 鍵盤が出ている間は薄く
         b[i * 2 ..][0..2].* = .{ x.amp * @exp(-(s.t - x.t) * 2.6), @min(x.hot, 1) };
     }
     // 引いている糸は、指先まで折れる
     var pull = [4]f32{ 0, 0, 0, -1 };
-    if (s.op) |op| if (op == .pull or op == .chord or op == .pluck) if (handOf(lib.handOf(op).?)) |hd| if (hd.contact) {
+    if (s.op) |op| if (lib.onString(op)) if (hand()) |hd| if (hd.contact) {
         const g = hd.goal.?;
         pull = .{ g[0], g[1], g[2], @floatFromInt(s.now.tag) };
     };
     c.glUseProgram(P);
     c.glUniformMatrix4fv(loc(P, "u_vp"), 1, c.GL_FALSE, &vp);
     c.glUniform4f(loc(P, "u_mid"), pl.mid[0], pl.mid[1], pl.mid[2], pl.r);
+    c.glUniformMatrix4fv(loc(P, "u_lean"), 1, c.GL_FALSE, &pl.lean);
     c.glUniform4fv(loc(P, "u_a"), lib.STRINGS, &a);
     c.glUniform2fv(loc(P, "u_b"), lib.STRINGS, &b);
     c.glUniform4f(loc(P, "u_pull"), pull[0], pull[1], pull[2], pull[3]);
@@ -1118,7 +1136,7 @@ fn init() bool {
 const str_vs =
     \\#version 300 es
     \\layout(location = 0) in vec2 a;
-    \\uniform mat4 u_vp; uniform vec4 u_mid; uniform vec4 u_a[9]; uniform vec2 u_b[9]; uniform vec4 u_pull; uniform vec2 u_view;
+    \\uniform mat4 u_vp; uniform mat4 u_lean; uniform vec4 u_mid; uniform vec4 u_a[9]; uniform vec2 u_b[9]; uniform vec4 u_pull; uniform vec2 u_view;
     \\uniform float u_time; uniform int u_num;
     \\out vec2 v_q; out float v_al; out float v_hot;
     \\vec4 at(int i, float u){
@@ -1129,7 +1147,7 @@ const str_vs =
     \\    float w = 1.0 - abs(p.x - u_pull.x) / (p.x < u_pull.x ? u_pull.x + s.x : s.x - u_pull.x);
     \\    p.yz += (u_pull.yz - s.yz) * clamp(w, 0.0, 1.0);
     \\  }
-    \\  return u_vp * vec4(u_mid.xyz + p * u_mid.w, 1.0);
+    \\  return u_vp * vec4(u_mid.xyz + mat3(u_lean) * p * u_mid.w, 1.0);
     \\}
     \\void main(){
     \\  int i = gl_InstanceID;
@@ -1171,7 +1189,7 @@ const str_fs =
 const vs =
     \\#version 300 es
     \\layout(location = 0) in vec2 a;
-    \\uniform mat4 u_vp; uniform vec3 u_mid;
+    \\uniform mat4 u_vp; uniform mat4 u_lean; uniform vec3 u_mid;
     \\uniform float u_th; uniform float u_w; uniform float u_h; uniform float u_y; uniform float u_r; uniform float u_turn;
     \\out vec2 v_a; out vec3 v_n; out vec3 v_p; out float v_th;
     \\void main(){
@@ -1180,8 +1198,8 @@ const vs =
     \\  vec3 pc = vec3(u_r * sin(u_th), 0.0, -u_r * cos(u_th));
     \\  float k = cos(u_turn), s = sin(u_turn);
     \\  mat3 R = mat3(k, 0.0, -s, 0.0, 1.0, 0.0, s, 0.0, k);
-    \\  v_n = R * vec3(sin(th), 0.0, -cos(th));
-    \\  v_p = u_mid + pc + R * (p - pc);
+    \\  v_n = mat3(u_lean) * R * vec3(sin(th), 0.0, -cos(th));
+    \\  v_p = u_mid + mat3(u_lean) * (pc + R * (p - pc));
     \\  v_a = a; v_th = th;
     \\  gl_Position = u_vp * vec4(v_p, 1.0);
     \\}
@@ -1192,13 +1210,21 @@ const fs =
     \\in vec2 v_a; in vec3 v_n; in vec3 v_p; in float v_th;
     \\uniform sampler2D u_tex; uniform vec3 u_eye; uniform vec3 u_acc; uniform vec2 u_cell; uniform vec3 u_rip[6];
     \\uniform float u_alpha; uniform float u_sel; uniform float u_press; uniform float u_ops; uniform float u_time; uniform float u_spin;
-    \\uniform int u_ring; uniform vec4 u_tip; uniform vec2 u_touch;
+    \\uniform int u_ring; uniform vec4 u_tip; uniform vec2 u_touch; uniform float u_floor;
     \\out vec4 o;
     \\const vec2 SZ = vec2(320.0, 240.0);
     \\float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
     \\void main(){
     \\  vec3 V = normalize(u_eye - v_p);
     \\  float f = dot(normalize(v_n), V);
+    \\  if (u_ring == 2) {
+    \\    // 円環から立つ光: 上ほど淡く、縦の筋がゆっくり流れる
+    \\    float up = 0.5 - v_a.y;
+    \\    float a = u_alpha * 0.2 * up * up * up * (0.7 + 0.3 * sin(v_th * 40.0 + u_time * 1.5));
+    \\    o = vec4(u_acc * a, a);
+    \\    return;
+    \\  }
+    \\  if (v_p.y < u_floor && u_ring == 0) discard; // 円環の下は、まだ見えない
     \\  if (u_ring == 1) {
     \\    // 輪: 細い光と、筒と一緒に回る目盛り
     \\    float t = fract((v_th - u_spin) / 6.2831853 * 64.0);
@@ -1250,6 +1276,7 @@ const fs =
     \\  float ra = rim * inside * (0.45 + 0.45 * u_sel + 0.4 * u_press);
     \\  col = col * (1.0 - ra) + u_acc * ra;
     \\  al = al + ra * (1.0 - al);
+    \\  col += u_acc * al * smoothstep(0.35 * u_tip.w, 0.0, v_p.y - u_floor); // 円環をくぐる所は光る
     \\  o = vec4(col, al) * u_alpha;
     \\}
 ;

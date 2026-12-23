@@ -905,7 +905,7 @@ pub const Launcher = struct {
                 }
                 self.close();
                 switch (a) {
-                    .lock => _ = self.app.lock.lock(),
+                    .lock => _ = @import("../lock/closing.zig").lock(self.app),
                     .face_enroll => _ = self.app.lock.lockForEnroll(), // 先にパスワードで本人を確かめる
                     .hand_poses => @import("../hand/posegui.zig").open(self.app),
                     .ai_chat => if (self.app.activeFrame()) |f| {
@@ -916,13 +916,13 @@ pub const Launcher = struct {
                         const md: hand.Mode = if (a == .hand_windows) .windows else .poses;
                         if (hand.enabled() and hand.mode() == md) hand.disable() else hand.enableMode(self.app, md);
                     },
-                    .logout => self.app.riverCommand(&.{"exit"}),
+                    .logout => @import("intro.zig").leave(self.app, .logout),
                     .sleep => {
                         _ = self.app.lock.lock();
                         sys.power(.suspend_);
                     },
-                    .reboot => if (!@import("character.zig").farewell(self.app, .reboot)) sys.power(.reboot), // キャラクターが攻撃のしぐさを見せてから
-                    .poweroff => if (!@import("character.zig").farewell(self.app, .poweroff)) sys.power(.poweroff),
+                    .reboot => @import("intro.zig").leave(self.app, .reboot),
+                    .poweroff => @import("intro.zig").leave(self.app, .poweroff),
                     // 端末で ame-update を実行(root のパスワードを聞かれることがあるので端末の中で)
                     .update => sys.spawnDetached("ame-terminal --title ame-update -e sh -c 'ame-update; echo; printf \"Enter で閉じます \"; read x'"),
                     .wallpaper, .character, .dance, .clipboard => {},

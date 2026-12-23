@@ -25,6 +25,7 @@ const Surface = surface.Surface;
 const bar = @import("../desktop/bar.zig");
 const lockui = @import("lockui.zig");
 const framedata = @import("../frame/data.zig");
+const closing = @import("closing.zig");
 const faceauth = @import("../face/unlock.zig");
 const musiccard = @import("../media/musiccard.zig");
 /// 顔認証が続けてこの回数だけ一致しなければ、パスワードで外すまで顔認証を使わない(他人が何度も試せないように)
@@ -273,6 +274,11 @@ pub const Lock = struct {
             _ = faceauth.enroll(self.app);
         };
         self.spectrum.stop();
+        for (self.views) |v| if (v) |vv| {
+            self.app.gpu.makeCurrent(vv.surf.egl_surf);
+            closing.clear();
+            break;
+        };
         for (&self.views) |*v| {
             if (v.*) |vv| {
                 // 波紋のために写し取った途中で終わった(強制解除など)なら、その絵も捨てる
@@ -540,6 +546,7 @@ pub const Lock = struct {
     fn key(ctx: *anyopaque, _: *Surface, ev: surface.KeyEvent) void {
         const self: *Lock = @ptrCast(@alignCast(ctx));
         if (self.busy or self.unlocking) return;
+        closing.skip();
         self.last_input_ms = @import("../platform/loop.zig").nowMs();
         // 音量・曲送りのキーはどちらの画面でも、入力画面へ切り替えずにそのまま効かせる
         if (!self.greeter and self.mediaKey(ev.sym)) return;
@@ -590,6 +597,7 @@ pub const Lock = struct {
     fn pointer(ctx: *anyopaque, _: *Surface, ev: surface.PointerEvent) void {
         const self: *Lock = @ptrCast(@alignCast(ctx));
         if (self.busy or self.unlocking) return;
+        if (ev.kind == .press) closing.skip();
         // ジャケットを押す: 広げた「再生中」を開く・閉じる
         if (!self.auth_mode and !self.greeter and ev.kind == .press and ev.button == 0x110 and
             self.app.media.status != .none and musiccard.inRectPad(self.music.hits.art, ev.x, ev.y, 0))
@@ -767,7 +775,7 @@ pub const Lock = struct {
         for (&self.dots, 0..) |*d, i| d.set(if (i < n) 1 else 0);
         if (primary) {
             var springs = [_]*Spring{ &self.appear, &self.shake, &self.unlock_s };
-            if (anim.stepAll(&springs, dt)) animating = true;
+            if (anim.stepAll(&springs, if (closing.holding()) 0 else dt)) animating = true;
             for (&self.dots) |*d| if (d.step(dt)) {
                 animating = true;
             };
@@ -789,6 +797,7 @@ pub const Lock = struct {
         };
         const out_bd: ?*gfx.Backdrop = if (out) |o| &o.backdrop else null;
         if (lockui.draw(self, s, out_bd, cv, primary, dt)) animating = true;
+        if (closing.over(app, s, out, cv)) animating = true; // 一滴が落ち、広がる波紋の内側からロック画面が見える
         // ログイン画面: 入れたら、画面が真ん中のシアンの線へ畳まれて黒になる(続く ame-shell の起動アニメ「映る波紋」が黒から始まる)
         if (self.greeter and self.unlocking) {
             const W: f32 = @floatFromInt(s.width);

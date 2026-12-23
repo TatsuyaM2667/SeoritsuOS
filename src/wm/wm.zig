@@ -2144,7 +2144,10 @@ const seat_listener = c.struct_river_seat_v1_listener{
 // ---- bindings ----
 fn kbPressed(data: ?*anyopaque, _: ?*c.struct_river_xkb_binding_v1) callconv(.C) void {
     const kb: *KeyBind = @ptrCast(@alignCast(data.?));
-    if (kb.action == .exit) std.log.info("wm: セッション終了(Super+Shift+E)", .{});
+    if (kb.action == .exit) {
+        std.log.info("wm: セッション終了(Super+Shift+E)", .{});
+        return @import("../desktop/intro.zig").leave(kb.wm.app, .logout); // 終了のアニメを見せてから
+    }
     kb.wm.push(kb.action);
 }
 fn kbReleased(_: ?*anyopaque, _: ?*c.struct_river_xkb_binding_v1) callconv(.C) void {}

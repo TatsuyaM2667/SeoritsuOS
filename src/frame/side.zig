@@ -305,15 +305,16 @@ fn runSession(f: *Frame, a: SessionAction) void {
     }
     f.sidev.confirm = null;
     f.closeAll();
+    const intro = @import("../desktop/intro.zig");
     switch (a) {
-        .lock => _ = app.lock.lock(),
-        .logout => app.riverCommand(&.{"exit"}),
+        .lock => _ = @import("../lock/closing.zig").lock(app),
+        .logout => intro.leave(app, .logout),
         .sleep => {
             _ = app.lock.lock();
             sys.power(.suspend_);
         },
-        .reboot => if (!@import("../desktop/character.zig").farewell(app, .reboot)) sys.power(.reboot), // キャラクターが攻撃のしぐさを見せてから
-        .poweroff => if (!@import("../desktop/character.zig").farewell(app, .poweroff)) sys.power(.poweroff),
+        .reboot => intro.leave(app, .reboot),
+        .poweroff => intro.leave(app, .poweroff),
     }
 }
 

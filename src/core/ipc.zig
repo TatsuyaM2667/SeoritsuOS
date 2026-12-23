@@ -557,7 +557,13 @@ fn handle(app: *App, line: []const u8, out: []u8) []const u8 {
         if (eq(u8, arg, "status") or arg.len == 0) return fa.status(out);
         return "error: face enroll|clear|status";
     } else if (eq(u8, cmd, "lock")) {
-        return app.lock.lock();
+        // lock now: アニメを見せずにすぐロックする(放置で自動ロックする道具などから)
+        return if (eq(u8, arg, "now")) app.lock.lock() else @import("../lock/closing.zig").lock(app);
+    } else if (eq(u8, cmd, "debug-leave")) {
+        // 試験用(AME_DEBUG のときだけ): 電源のボタンと同じ道筋を通す
+        if (std.posix.getenv("AME_DEBUG") == null) return "error: AME_DEBUG が必要です";
+        const intro = @import("../desktop/intro.zig");
+        intro.leave(app, std.meta.stringToEnum(intro.Leave, arg) orelse return "error: debug-leave logout|reboot|poweroff");
     } else if (eq(u8, cmd, "reload")) {
         app.loadConfig(false);
     } else if (eq(u8, cmd, "widgets")) {

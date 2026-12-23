@@ -116,12 +116,6 @@ pub const Plan = struct {
         for (need) |q| if (q) |x| if (std.mem.eql(u8, x.name(), self.items[i].name())) return true;
         return false;
     }
-
-    /// 手は 1 本で通す: 行き来の真ん中がある側(右手 −1・左手 +1)
-    pub fn side(self: *const Plan) f32 {
-        const x = pos(self.a)[0] + pos(if (self.drag) self.b else self.a)[0];
-        return if (x > W) 1 else -1;
-    }
 };
 
 /// list: 今のフォルダの中身(並びのまま)。src_dir・dst_dir: 最初と最後の引数が、今あるフォルダか

@@ -5,6 +5,9 @@
 // 時刻と曲線は、デザインの見本(claude.ai のキャンバス「SeoritsuOS ロゴ案」の「映る波紋 最終版」)の CSS と同じ。
 // 準備(壁紙が 2 枚描けて、枠が 1 回描けた)が遅いときは、1.00 秒の手前で輪が呼吸するように明滅して待つ(4 秒まで)。
 // 作りは ripple.zig と同じ全面のオーバーレイ。アニメの間だけ入力を受け、キーかクリックで最後まで飛ばす。
+//
+// 終了のアニメ「雨を巻き戻す」: ログアウト・再起動・電源オフの前(leave)は、雨が下から昇ってロゴを描き、上へ消えて、
+// 真っ黒になってから実行する(動きは lib/rain.zig)。ロックに入るときのアニメは lock/closing.zig(幕とロゴはここのもの)。
 // ame-river5-init が最初の起動だけ AME_INTRO=1 を付ける(落ちて再起動したときは出さない)。
 const std = @import("std");
 const c = @import("../c.zig");
@@ -16,7 +19,10 @@ const Output = appmod.Output;
 const surface = @import("../core/surface.zig");
 const Surface = surface.Surface;
 const loop = @import("../platform/loop.zig");
-const ease = @import("ame_lib").ease;
+const sys = @import("../platform/sys.zig");
+const lib = @import("ame_lib");
+const ease = lib.ease;
+const rain = lib.rain;
 const B = ease.Bezier;
 
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
@@ -30,6 +36,11 @@ const GIVE_UP: f32 = 10.0;
 const HOLD: f32 = 1.00;
 const END: f32 = 2.95;
 const BREATH: f32 = 1.2;
+/// 終了のアニメの長さ。intro short のときは短く
+const OUT_DUR: f32 = 3.2;
+const OUT_SHORT: f32 = 1.6;
+/// 黒のまま待つ上限: 電源を切れなかったとき(ほかの利用者がいるなど)に、画面を戻す
+const OUT_GIVE_UP_MS: u64 = 12_000;
 /// ロゴの下の文字(見本では SEORITSU)
 const WORD = "SeoritsuOS";
 
@@ -64,6 +75,8 @@ const part_px = [_][2]c_int{ .{ 512, 512 }, .{ 512, 512 }, .{ 512, 512 }, .{ 64,
 
 const View = struct { surf: *Surface, out: *Output };
 
+pub const Leave = enum { logout, reboot, poweroff };
+
 const State = struct {
     app: ?*App = null,
     armed: bool = false,
@@ -79,21 +92,103 @@ const State = struct {
     done: bool = false,
     /// 試すとき: AME_INTRO_AT=1.4 でその時刻の絵のまま止める(終わらない。キーかクリックで終わる)
     freeze: ?f32 = null,
-    parts: [4]c.GLuint = .{ 0, 0, 0, 0 },
+    /// 終了のアニメを流して、終わったらこれを実行する(null = 起動アニメ)
+    leave: ?Leave = null,
+    left: bool = false,
 };
 var st: State = .{};
+/// 絵(ロゴの部品)。終わるたびに片付け、次に使うときにまた作る
+var parts: [4]c.GLuint = .{ 0, 0, 0, 0 };
+/// 終了のアニメが描けなくても実行するためのタイマー
+var timer: ?loop.Timer = null;
+
+/// 設定が、起動アニメ(と、終了・ロックのアニメ)を出してよいことになっているか
+pub fn allowed(app: *App) bool {
+    return app.cfg.intro != .off and !app.cfg.reduce_motion and app.cfg.layout == .caelestia;
+}
 
 /// 起動時に 1 回(設定を読んだ後): AME_INTRO=1 なら出す準備をする。環境変数はすぐ消す(ここから起動するアプリに渡さない)
 pub fn arm(app: *App) void {
     const want = if (std.posix.getenv("AME_INTRO")) |v| std.mem.eql(u8, v, "1") else false;
     _ = unsetenv("AME_INTRO");
-    if (!want or app.cfg.intro == .off or app.cfg.reduce_motion or app.cfg.layout != .caelestia) return;
+    if (!want or !allowed(app)) return;
     st = .{ .app = app, .armed = true, .short = app.cfg.intro == .short };
     if (std.posix.getenv("AME_INTRO_AT")) |v| st.freeze = std.fmt.parseFloat(f32, v) catch null;
     _ = unsetenv("AME_INTRO_AT");
 }
 
-/// 起動アニメの最中か(枠と縦バーは、この間は intro の時刻で入る)
+// ---- 終了のアニメ: ログアウト・再起動・電源オフ ----
+
+/// ログアウト・再起動・電源オフ。キャラクターがいれば攻撃のしぐさ、それから終了のアニメ、真っ黒になったら実行する。
+/// 見せられないときは、すぐに実行する
+pub fn leave(app: *App, how: Leave) void {
+    if (active() and st.leave != null) return; // もう始まっている
+    if (how != .logout and @import("character.zig").farewell(app, if (how == .reboot) .reboot else .poweroff)) return; // しぐさが終わったら close が呼ばれる
+    close(app, how);
+}
+
+/// 終了のアニメを始める(攻撃のしぐさのあとは character.zig から)
+pub fn close(app: *App, how: Leave) void {
+    if (active() and st.leave != null) return;
+    if (active() or !allowed(app) or app.lock.locked or app.outputs.items.len == 0 or !armTimer(app)) return run(app, how);
+    st = .{ .app = app, .armed = true, .leave = how, .short = app.cfg.intro == .short };
+    for (app.outputs.items) |o| addOutput(app, o);
+    if (noViews()) {
+        st = .{};
+        timer.?.disarm();
+        run(app, how);
+    }
+}
+
+/// 終了のアニメの時刻(0 〜 rain.DUR。最後は真っ黒)
+fn outNow() f32 {
+    if (st.skip) return rain.DUR;
+    return @min(real() / (if (st.short) OUT_SHORT else OUT_DUR), 1) * rain.DUR;
+}
+
+fn armTimer(app: *App) bool {
+    const t = timer orelse blk: {
+        const t = loop.Timer.init() catch return false;
+        app.loop.add(t.fd, c.EPOLLIN, app, onTimer) catch {
+            _ = c.close(t.fd);
+            return false;
+        };
+        timer = t;
+        break :blk t;
+    };
+    t.arm(@intFromFloat(OUT_DUR * 1000 + 600), 0);
+    return true;
+}
+
+/// 終了のアニメが描けていなくても、時間が来たら実行する。実行して 12 秒たってもまだ動いていれば、画面を戻す
+fn onTimer(ctx: *anyopaque, _: c_int, _: u32) void {
+    const app: *App = @ptrCast(@alignCast(ctx));
+    if (timer) |t| t.ack();
+    if (st.leave == null) return;
+    if (!st.left) return fire(app);
+    st.leave = null;
+    st.done = true;
+    app.reap_pending = true;
+    app.notifs.post("SeoritsuOS", "終了できませんでした", "ほかの利用者や、終了を止めているアプリがないか確かめてください", 0);
+}
+
+/// 真っ黒になった: 1 回だけ実行する
+fn fire(app: *App) void {
+    if (st.left) return;
+    st.left = true;
+    if (timer) |t| t.arm(OUT_GIVE_UP_MS, 0);
+    run(app, st.leave orelse return);
+}
+
+fn run(app: *App, how: Leave) void {
+    switch (how) {
+        .logout => app.riverCommand(&.{"exit"}),
+        .reboot => sys.power(.reboot),
+        .poweroff => sys.power(.poweroff),
+    }
+}
+
+/// 起動アニメ(終了のアニメも)の最中か(枠と縦バーは、この間は intro の時刻で入る)
 pub fn active() bool {
     return st.armed and !st.finished;
 }
@@ -185,11 +280,12 @@ fn span(t: f32, start: f32, dur: f32, b: B) f32 {
     return ease.span(t, start, dur, b);
 }
 
-// ---- 枠と縦バーが読む値 ----
+// ---- 枠と縦バーが読む値(終了のアニメでは、初めの 0.35 秒で縦バーが左へ引っ込み、枠が消える)----
 
 /// 枠: 濃さと大きさ(1.04 → 1)。1.80 秒から
 pub fn frameIn() [2]f32 {
     if (!active()) return .{ 1, 1 };
+    if (st.leave != null) return .{ 1 - ease.seg(outNow(), 0, 0.35), 1 };
     const e = span(now(), 1.80, 0.6, c_frame);
     return .{ std.math.clamp(e, 0, 1), 1.04 - 0.04 * e };
 }
@@ -197,18 +293,19 @@ pub fn frameIn() [2]f32 {
 /// 縦バー: 左からのずれ(-70 → 0、少し行き過ぎて戻る)。1.92 秒から
 pub fn barDx() f32 {
     if (!active()) return 0;
+    if (st.leave != null) return -70 * ease.inOut(ease.seg(outNow(), 0, 0.35));
     return -70 * (1 - span(now(), 1.92, 0.65, c_bar));
 }
 
 /// 縦バーの中身(ワークスペースなど)の濃さ。2.10 秒から
 pub fn barAlpha() f32 {
-    if (!active()) return 1;
+    if (!active() or st.leave != null) return 1;
     return span(now(), 2.10, 0.4, out_);
 }
 
 /// 縦バーの小さいロゴの濃さ。大きいロゴが縮んで来た所で 2.60 秒から現れる
 pub fn miniAlpha() f32 {
-    if (!active()) return 1;
+    if (!active() or st.leave != null) return 1;
     return span(now(), 2.60, 0.35, out_);
 }
 
@@ -232,7 +329,7 @@ fn rasterSvg(src: []const u8, w: c_int, h: c_int) c.GLuint {
 }
 
 fn ensureParts() void {
-    for (&st.parts, part_src, part_px) |*t, src, sz| if (t.* == 0) {
+    for (&parts, part_src, part_px) |*t, src, sz| if (t.* == 0) {
         t.* = rasterSvg(src, sz[0], sz[1]);
     };
 }
@@ -249,6 +346,15 @@ fn draw(_: *anyopaque, s: *Surface, cv: *gfx.Canvas, _: f32) bool {
         // 枠と縦バーは intro の時刻で入るので、描き直してもらう
         app.redrawBars();
     }
+    const W: f32 = @floatFromInt(s.width);
+    const H: f32 = @floatFromInt(s.height);
+    if (st.leave != null) {
+        const t = outNow();
+        drawRain(cv, W, H, t);
+        if (t < rain.DUR) return true;
+        fire(app);
+        return false; // 黒のまま
+    }
     if (real() > GIVE_UP and st.freeze == null) st.skip = true;
     const t = now();
     if (t >= END) {
@@ -258,8 +364,6 @@ fn draw(_: *anyopaque, s: *Surface, cv: *gfx.Canvas, _: f32) bool {
     }
     ensureParts();
 
-    const W: f32 = @floatFromInt(s.width);
-    const H: f32 = @floatFromInt(s.height);
     const sc: f32 = @floatFromInt(s.scale);
     const k = H / 720; // 見本は 1280 x 720
     const cx = W / 2;
@@ -267,10 +371,7 @@ fn draw(_: *anyopaque, s: *Surface, cv: *gfx.Canvas, _: f32) bool {
     const L = 176 * k; // ロゴの大きさ
 
     // ---- 幕・六角形の穴・光の縁・輪の波紋(シェーダ)----
-    cv.flush();
     {
-        const g = &app.gpu;
-        const P = g.intro;
         const rmax = @sqrt(W * W + H * H) / 2 / 0.866 * 1.04;
         const rev = span(t, HOLD, 0.95, c_rev);
         const hole: f32 = if (t < HOLD) 0 else @max(rev * rmax, 0.001);
@@ -281,22 +382,9 @@ fn draw(_: *anyopaque, s: *Surface, cv: *gfx.Canvas, _: f32) bool {
         for (rings, 0..) |rg, i| {
             const p = (t - rg[1]) / 1.3;
             const e = c_rip.at(p);
-            rv[i] = if (p < 0 or p >= 1) .{ 0, 0 } else .{ rg[0] / 64 * L * (1 + 9 * e) * sc, 0.9 * (1 - e) };
+            rv[i] = if (p < 0 or p >= 1) .{ 0, 0 } else .{ rg[0] / 64 * L * (1 + 9 * e), 0.9 * (1 - e) };
         }
-        c.glEnable(c.GL_BLEND);
-        c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
-        c.glUseProgram(P);
-        c.glUniform2f(c.glGetUniformLocation(P, "u_res"), W * sc, H * sc);
-        c.glUniform2f(c.glGetUniformLocation(P, "u_c"), cx * sc, cy * sc);
-        c.glUniform1f(c.glGetUniformLocation(P, "u_hole"), hole * sc);
-        c.glUniform1f(c.glGetUniformLocation(P, "u_black"), 1);
-        c.glUniform2f(c.glGetUniformLocation(P, "u_front"), rev * rmax * sc, front_a);
-        c.glUniform2f(c.glGetUniformLocation(P, "u_r1"), rv[0][0], rv[0][1]);
-        c.glUniform2f(c.glGetUniformLocation(P, "u_r2"), rv[1][0], rv[1][1]);
-        c.glUniform1f(c.glGetUniformLocation(P, "u_px"), sc);
-        c.glBindVertexArray(g.empty_vao);
-        c.glDrawArrays(c.GL_TRIANGLES, 0, 3);
-        c.glBindVertexArray(0);
+        veil(app, cv, W, H, sc, .{ .c = .{ cx, cy }, .hole = hole, .front = .{ rev * rmax, front_a }, .r1 = rv[0], .r2 = rv[1] });
     }
 
     // ---- ロゴの移動(2.15 秒から縦バーの左上へ縮みながら消える)----
@@ -320,15 +408,15 @@ fn draw(_: *anyopaque, s: *Surface, cv: *gfx.Canvas, _: f32) bool {
         const e = c_drop.at(p);
         const a: f32 = if (p < 0.9) 1 else 1 - (p - 0.9) / 0.1;
         const dy = -330 * k * (1 - e);
-        cv.imageEx(st.parts[3], cx - 8 * k, cy - 26 * k + dy, 16 * k, 22 * k, 0, .{ 0, 0, 1, 1 }, 0, 0, 1, a);
+        cv.imageEx(parts[3], cx - 8 * k, cy - 26 * k + dy, 16 * k, 22 * k, 0, .{ 0, 0, 1, 1 }, 0, 0, 1, a);
     }
 
     if (ga > 0) {
         const br = breath();
         const items = [_]struct { tex: c.GLuint, e: f32, a: f32 }{
-            .{ .tex = st.parts[0], .e = span(t, 0.55, 0.5, c_ring), .a = br },
-            .{ .tex = st.parts[1], .e = span(t, 0.72, 0.5, c_ring), .a = br },
-            .{ .tex = st.parts[2], .e = span(t, 0.45, 0.35, c_dot), .a = 1 },
+            .{ .tex = parts[0], .e = span(t, 0.55, 0.5, c_ring), .a = br },
+            .{ .tex = parts[1], .e = span(t, 0.72, 0.5, c_ring), .a = br },
+            .{ .tex = parts[2], .e = span(t, 0.45, 0.35, c_dot), .a = 1 },
         };
         for (items) |it| {
             if (it.e <= 0) continue;
@@ -354,6 +442,103 @@ fn draw(_: *anyopaque, s: *Surface, cv: *gfx.Canvas, _: f32) bool {
     return true;
 }
 
+/// 幕。長さは画面の座標で、輪は .{ 半径, 濃さ }
+pub const Veil = struct {
+    c: [2]f32,
+    /// 六角形の穴の半径(0 = 穴なし)
+    hole: f32,
+    front: [2]f32 = .{ 0, 0 },
+    r1: [2]f32,
+    r2: [2]f32,
+    /// 幕の絵と、その明るさ(0 = 黒い幕)
+    tex: c.GLuint = 0,
+    bright: f32 = 0,
+    /// 輪を、この太さで光らせる(0 = 細い線)
+    line: f32 = 0,
+};
+
+pub fn veil(app: *App, cv: *gfx.Canvas, W: f32, H: f32, sc: f32, v: Veil) void {
+    cv.flush();
+    const g = &app.gpu;
+    const P = g.intro;
+    c.glEnable(c.GL_BLEND);
+    c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
+    c.glUseProgram(P);
+    c.glActiveTexture(c.GL_TEXTURE0);
+    c.glBindTexture(c.GL_TEXTURE_2D, v.tex);
+    c.glUniform1i(c.glGetUniformLocation(P, "u_tex"), 0);
+    c.glUniform2f(c.glGetUniformLocation(P, "u_res"), W * sc, H * sc);
+    c.glUniform2f(c.glGetUniformLocation(P, "u_c"), v.c[0] * sc, v.c[1] * sc);
+    c.glUniform1f(c.glGetUniformLocation(P, "u_hole"), v.hole * sc);
+    c.glUniform1f(c.glGetUniformLocation(P, "u_bright"), v.bright);
+    c.glUniform1f(c.glGetUniformLocation(P, "u_line"), v.line * sc);
+    c.glUniform2f(c.glGetUniformLocation(P, "u_front"), v.front[0] * sc, v.front[1]);
+    c.glUniform2f(c.glGetUniformLocation(P, "u_r1"), v.r1[0] * sc, v.r1[1]);
+    c.glUniform2f(c.glGetUniformLocation(P, "u_r2"), v.r2[0] * sc, v.r2[1]);
+    c.glUniform1f(c.glGetUniformLocation(P, "u_px"), sc);
+    c.glBindVertexArray(g.empty_vao);
+    c.glDrawArrays(c.GL_TRIANGLES, 0, 3);
+    c.glBindVertexArray(0);
+}
+
+/// ロゴ。濃さは、上の輪・下の映り込み・真ん中の点で別々に決める
+pub const Look = struct { ring: f32 = 1, mirror: f32 = 1, dot: f32 = 1, glow: f32 = 0 };
+
+pub fn logo(cv: *gfx.Canvas, x: f32, y: f32, size: f32, look: Look) void {
+    ensureParts();
+    const h = size / 2;
+    const l = x - h;
+    for (parts[0..2]) |tex| {
+        // ぼかした絵(小さいミップ)を重ねて、線のまわりを光らせる
+        if (look.glow > 0) cv.imageEx(tex, l, y - h, size, size, 0, .{ 0, 0, 1, 1 }, 4.5, 0, 1.6, look.glow * look.ring);
+        cv.imageEx(tex, l, y - h, size, h, 0, .{ 0, 0, 1, 0.5 }, 0, 0, 1, look.ring);
+        cv.imageEx(tex, l, y, size, h, 0, .{ 0, 0.5, 1, 1 }, 0, 0, 1, look.ring * look.mirror);
+    }
+    cv.imageEx(parts[2], l, y - h, size, size, 0, .{ 0, 0, 1, 1 }, 0, 0, 1, look.dot);
+}
+
+/// 落ちる一滴。y は丸い所の真ん中、r はその半径
+pub fn waterdrop(cv: *gfx.Canvas, x: f32, y: f32, r: f32) void {
+    ensureParts();
+    const k = r / 7; // 絵は 16 x 22 で、丸い所の真ん中が (8, 14.5)、半径 7
+    cv.shadow(x - r, y - r, r * 2, r * 2, r, r * 2, BLUE.alpha(0.7));
+    cv.imageEx(parts[3], x - 8 * k, y - 14.5 * k, 16 * k, 22 * k, 0, .{ 0, 0, 1, 1 }, 0, 0, 1, 1);
+}
+
+/// 終了のアニメの 1 枚(動きは lib/rain.zig)
+fn drawRain(cv: *gfx.Canvas, W: f32, H: f32, t: f32) void {
+    const seg = ease.seg;
+    const L = H * 0.26; // ロゴの大きさ
+    const s = L / 64;
+    const u = W / 400;
+    cv.rect(0, 0, W, H, 0, Color.hex(0x000000).alpha(ease.inOut(seg(t, 0.1, 0.9))));
+    for (0..rain.DROPS) |i| rainLine(cv, rain.drop(t, i, W, H, s), 1.3 * u, u);
+    const in = seg(t, 0.92, 1.12);
+    if (in > 0) logo(cv, W / 2, H / 2 - rain.rise(t, H), L, .{
+        .ring = in * (1 - seg(t, 1.25, 1.55)),
+        .mirror = 1 - seg(t, 1.15, 1.3),
+        .dot = in * (1 - seg(t, 1.4, 1.6)),
+        .glow = 1 - seg(t, 1.1, 1.4),
+    });
+    for (0..rain.SPARKS) |i| rainLine(cv, rain.spark(t, i, W, H, s), 1.2 * u, u);
+}
+
+fn rainLine(cv: *gfx.Canvas, l: rain.Line, w: f32, u: f32) void {
+    if (l.a <= 0) return;
+    const x = l.x - w / 2;
+    const y = l.y - w / 2;
+    cv.shadow(x, y, w, l.len + w, w / 2, 4 * u, BLUE.alpha(l.a * 0.5));
+    cv.rect(x, y, w, l.len + w, w / 2, BLUE.alpha(l.a));
+}
+
+/// ロゴの部品を捨てる(GL の文脈があるときに)
+pub fn freeParts() void {
+    for (&parts) |*t| if (t.* != 0) {
+        c.glDeleteTextures(1, t);
+        t.* = 0;
+    };
+}
+
 /// メインループから: 終わったら片付け、枠と縦バーをふつうの描き方に戻す
 pub fn reap(app: *App) void {
     if (!st.done) return;
@@ -362,10 +547,7 @@ pub fn reap(app: *App) void {
     // テクスチャは、まだある面の文脈で消す(ripple.zig と同じ)
     for (st.views) |v| if (v) |vv| {
         app.gpu.makeCurrent(vv.surf.egl_surf);
-        for (&st.parts) |*t| if (t.* != 0) {
-            c.glDeleteTextures(1, t);
-            t.* = 0;
-        };
+        freeParts();
         break;
     };
     for (&st.views) |*v| if (v.*) |vv| {

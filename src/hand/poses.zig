@@ -332,7 +332,7 @@ pub fn run(app: *App, bn: *const Binding) void {
                 .close => ipc.runCommand(app, "window close"),
                 .fullscreen => ipc.runCommand(app, "window fullscreen"),
                 .float => ipc.runCommand(app, "window float"),
-                .lock => _ = app.lock.lock(),
+                .lock => _ = @import("../lock/closing.zig").lock(app),
                 .play_pause => app.media.toggle(),
                 .next => app.media.next(),
                 .prev => app.media.prev(),
