@@ -1,4 +1,4 @@
-// テキスト: fontconfig でフォント選択 → HarfBuzz で整形 → FreeType で SDF ラスタライズ
+// テキスト: fontconfig でフォント選択 → HarfBuzz で整形 → FreeType で描いて SDF に変換(lib/sdf.zig)
 // → 1枚のグリフアトラス(GL_R8)に詰める。
 //
 // SDF にする理由: 1つのアトラスから任意サイズで滑らかに描け、拡大縮小アニメーションや
@@ -9,6 +9,7 @@
 const std = @import("std");
 
 const c = @import("../c.zig");
+const sdf = @import("ame_lib").sdf;
 
 pub const BASE_PX: f32 = 40; // SDF を生成する基準サイズ(大きいほど高品質だが生成が遅くアトラスを食う)
 const SPREAD: c_int = 6; // SDF の広がり(px)。グローの最大幅にもなる
@@ -284,11 +285,28 @@ pub const Fonts = struct {
         if (c.FT_Load_Glyph(face, gid, c.FT_LOAD_DEFAULT | c.FT_LOAD_NO_HINTING) != 0) return null;
         const slot = face.*.glyph;
         // アウトラインから直接 SDF を作る("sdf" ラスタライザ)と CJK で 1 字 6ms 以上かかるため、
-        // まず通常のアンチエイリアス描画をしてから、そのビットマップを SDF に変換する("bsdf")。
-        // 計測で約 1/10 の時間になり、品質差は UI の文字サイズでは見分けられない。
+        // まず通常のアンチエイリアス描画をしてから、そのビットマップを SDF に変換する。
+        // 変換は自前(lib/sdf.zig)。FreeType の "bsdf" は 1 字 1.5ms で、起動アニメが引っかかる元だった(自前は 0.1ms)。
         if (c.FT_Render_Glyph(slot, c.FT_RENDER_MODE_NORMAL) != 0) return null;
-        _ = c.FT_Render_Glyph(slot, c.FT_RENDER_MODE_SDF); // 失敗時(カラー絵文字等)は通常のビットマップのまま
-        const bm = slot.*.bitmap;
+        var bm = slot.*.bitmap;
+        var left = slot.*.bitmap_left;
+        var top = slot.*.bitmap_top;
+        var px: [sdf.MAX * sdf.MAX]u8 = undefined;
+        if (bm.pixel_mode == c.FT_PIXEL_MODE_GRAY and bm.width > 0 and bm.pitch > 0 and
+            sdf.make(bm.buffer, @intCast(bm.pitch), bm.width, bm.rows, SPREAD, &px))
+        {
+            bm.width += 2 * SPREAD;
+            bm.rows += 2 * SPREAD;
+            bm.pitch = @intCast(bm.width);
+            bm.buffer = &px;
+            left -= SPREAD;
+            top += SPREAD;
+        } else { // とても大きい字など。失敗時(カラー絵文字等)は通常のビットマップのまま
+            _ = c.FT_Render_Glyph(slot, c.FT_RENDER_MODE_SDF);
+            bm = slot.*.bitmap;
+            left = slot.*.bitmap_left;
+            top = slot.*.bitmap_top;
+        }
         const w: c_int = @intCast(bm.width);
         const h: c_int = @intCast(bm.rows);
         if (w == 0 or h == 0) return null; // 空白
@@ -324,8 +342,8 @@ pub const Fonts = struct {
             .v1 = @as(f32, @floatFromInt(self.pen_y + h)) / fa,
             .w = @floatFromInt(w),
             .h = @floatFromInt(h),
-            .left = @floatFromInt(slot.*.bitmap_left),
-            .top = @floatFromInt(slot.*.bitmap_top),
+            .left = @floatFromInt(left),
+            .top = @floatFromInt(top),
         };
         self.pen_x += w + 1;
         self.row_h = @max(self.row_h, h);

@@ -696,6 +696,7 @@ pub const App = struct {
     fn onWarmTimer(ctx: *anyopaque, _: c_int, _: u32) void {
         const self: *App = @ptrCast(@alignCast(ctx));
         self.warm_timer.ack();
+        if (@import("../desktop/intro.zig").active()) return; // 起動アニメが終わったら、また動かす(intro.zig の finish)
         if (!self.warm_started) {
             // 最初の1回でランチャーの一覧も読み、アプリ名を先読み対象に加える
             self.warm_started = true;

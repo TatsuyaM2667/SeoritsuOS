@@ -458,6 +458,8 @@ const State = struct {
     face_frame: f32 = -1,
     ebo: c.GLuint = 0,
     textures: []c.GLuint = &.{},
+    /// GPU へ送り終えたテクスチャの数
+    tex_n: usize = 0,
     bone_tex: c.GLuint = 0,
     bone_rows: c_int = 1,
     prog: c.GLuint = 0,
@@ -808,6 +810,35 @@ fn bake(m: *const pmx.Model, out: [][3]f32, parts: []const struct { []const u8, 
     }
 }
 
+/// テクスチャを 1 枚だけ GPU へ送る。全部送り終えていたら true(1 コマに 1 枚ずつ。まとめて送ると 0.1 秒ほど画面が止まる)
+fn uploadTexture() bool {
+    const l = st.loaded orelse return true;
+    if (st.textures.len != l.images.len) {
+        st.textures = ca.alloc(c.GLuint, l.images.len) catch return true;
+        @memset(st.textures, 0);
+    }
+    while (st.tex_n < l.images.len) {
+        const img = &l.images[st.tex_n];
+        const t = &st.textures[st.tex_n];
+        st.tex_n += 1;
+        const px = img.px orelse continue;
+        c.glGenTextures(1, t);
+        c.glBindTexture(c.GL_TEXTURE_2D, t.*);
+        c.glPixelStorei(c.GL_UNPACK_ALIGNMENT, 1);
+        c.glTexImage2D(c.GL_TEXTURE_2D, 0, c.GL_RGBA8, img.w, img.h, 0, c.GL_RGBA, c.GL_UNSIGNED_BYTE, px);
+        c.glGenerateMipmap(c.GL_TEXTURE_2D);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MIN_FILTER, c.GL_LINEAR_MIPMAP_LINEAR);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MAG_FILTER, c.GL_LINEAR);
+        // UV が 0〜1 をはみ出すモデルがあるので繰り返し
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_S, c.GL_REPEAT);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_T, c.GL_REPEAT);
+        c.stbi_image_free(px);
+        img.px = null;
+        return false;
+    }
+    return true;
+}
+
 fn upload() bool {
     const l = st.loaded orelse return false;
     const m = &l.model;
@@ -854,24 +885,6 @@ fn upload() bool {
     c.glBindBuffer(c.GL_ELEMENT_ARRAY_BUFFER, st.ebo);
     c.glBufferData(c.GL_ELEMENT_ARRAY_BUFFER, @intCast(m.indices.len * 4), m.indices.ptr, c.GL_STATIC_DRAW);
     c.glBindVertexArray(0);
-
-    // テクスチャ(UV が 0〜1 をはみ出すモデルがあるので繰り返し)
-    st.textures = ca.alloc(c.GLuint, l.images.len) catch return false;
-    for (l.images, st.textures) |*img, *t| {
-        t.* = 0;
-        const px = img.px orelse continue;
-        c.glGenTextures(1, t);
-        c.glBindTexture(c.GL_TEXTURE_2D, t.*);
-        c.glPixelStorei(c.GL_UNPACK_ALIGNMENT, 1);
-        c.glTexImage2D(c.GL_TEXTURE_2D, 0, c.GL_RGBA8, img.w, img.h, 0, c.GL_RGBA, c.GL_UNSIGNED_BYTE, px);
-        c.glGenerateMipmap(c.GL_TEXTURE_2D);
-        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MIN_FILTER, c.GL_LINEAR_MIPMAP_LINEAR);
-        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MAG_FILTER, c.GL_LINEAR);
-        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_S, c.GL_REPEAT);
-        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_T, c.GL_REPEAT);
-        c.stbi_image_free(px);
-        img.px = null;
-    }
 
     // ボーンの行列のテクスチャ
     const nb = @max(m.bone_list.len, 1);
@@ -949,11 +962,9 @@ fn unload(app: *App) void {
         if (st.face_vbo != 0) c.glDeleteBuffers(1, &st.face_vbo);
         ca.free(st.face_buf);
         c.glDeleteBuffers(1, &st.ebo);
-        for (st.textures) |t| if (t != 0) c.glDeleteTextures(1, &t);
         c.glDeleteTextures(1, &st.bone_tex);
         c.glDeleteProgram(st.prog);
         c.glDeleteProgram(st.comp);
-        ca.free(st.textures);
         ca.free(st.global);
         ca.free(st.done);
         ca.free(st.aglobal);
@@ -971,6 +982,8 @@ fn unload(app: *App) void {
         stopGait();
         stopMotion();
     }
+    for (st.textures) |t| if (t != 0) c.glDeleteTextures(1, &t); // 送っている途中のものも
+    ca.free(st.textures);
     if (st.loaded) |l| {
         for (l.images) |img| if (img.px) |px| c.stbi_image_free(px);
         ca.free(l.images);
@@ -3234,6 +3247,7 @@ fn ensureReady(app: *App) bool {
             t.join();
             st.thread = null;
         }
+        if (@import("intro.zig").active() or !uploadTexture()) return false; // 起動アニメの間は送らない(アニメが止まる)
         if (!upload()) {
             st.state.store(.failed, .release);
             return false;
@@ -3736,7 +3750,7 @@ pub fn draw(app: *App, out: *Output, pw: c_int, ph: c_int, ptr: ?[2]f32, cv: ?*g
     const behind = [3]f32{ at_head[0], at_head[1] + unit * 0.05, at_head[2] + unit * 0.16 };
     const px = [2]f32{ @floatFromInt(pw), @floatFromInt(ph) };
     visualizer.draw(app, true, cam.vp, cam.eye, spot, unit, behind, px);
-    render(app, out, pw, ph, cam, mul(translate(st.walk_x, st.walk_y, st.walk_z), rot(0, st.facing, 0)), 1);
+    render(app, out, pw, ph, cam, mul(translate(st.walk_x, st.walk_y, st.walk_z), rot(0, st.facing, 0)), ease(st.time / 0.6)); // 読み終えたら、ふわっと現れる
     visualizer.draw(app, false, cam.vp, cam.eye, spot, unit, behind, px);
     if (!partner_first) drawPartner(app, out, pw, ph, cam, xmin, xmax, height);
     occl_now = false;

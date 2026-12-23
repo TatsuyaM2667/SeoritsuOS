@@ -498,6 +498,11 @@ pub const Wallpaper = struct {
         _ = self.frame(s, dt, false, null);
     }
 
+    /// 最初の絵が出そろったか(動画なら、最初のコマを描いて配色も作った)。起動アニメがこれを待ってから始まる
+    pub fn settled(self: *const Wallpaper) bool {
+        return self.first_frames >= 2 and (self.player == null or self.video_scheme_done);
+    }
+
     fn frame(self: *Wallpaper, s: *Surface, dt: f32, to_screen: bool, cv: ?*gfx.Canvas) bool {
         const app = self.app;
         const cfg = &app.cfg;

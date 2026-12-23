@@ -3,7 +3,9 @@
 // 枠と縦バーはこの時刻を見て入り(frame.zig・vbar.zig)、ロゴは縦バーの左上へ縮んで小さいロゴと入れ替わる。
 //
 // 時刻と曲線は、デザインの見本(claude.ai のキャンバス「SeoritsuOS ロゴ案」の「映る波紋 最終版」)の CSS と同じ。
+// 始める前に、壁紙の最初の絵(動画なら最初のコマと配色)を黒い幕の下で済ませる(1 秒まで。途中で描くとアニメが止まる)。
 // 準備(壁紙が 2 枚描けて、枠が 1 回描けた)が遅いときは、1.00 秒の手前で輪が呼吸するように明滅して待つ(4 秒まで)。
+// キャラクターの準備と文字の先読みは、アニメが終わってから(character.zig・app.zig の onWarmTimer)。
 // 作りは ripple.zig と同じ全面のオーバーレイ。アニメの間だけ入力を受け、キーかクリックで最後まで飛ばす。
 //
 // 終了のアニメ「雨を巻き戻す」: ログアウト・再起動・電源オフの前(leave)は、雨が下から昇ってロゴを描き、上へ消えて、
@@ -30,6 +32,8 @@ extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 const MAX = 8;
 /// 準備が遅いときに待つ上限(実時間)
 const WAIT_MAX: f32 = 4.0;
+/// 一滴が落ちる前に、黒いまま待つ上限(ミリ秒)
+const DARK_MS: u64 = 1000;
 /// 何かあっても、これを過ぎたら片付ける(実時間)
 const GIVE_UP: f32 = 10.0;
 /// 輪が波紋になる時刻。準備が遅いときはここで待つ。short はここから始める
@@ -83,7 +87,9 @@ const State = struct {
     short: bool = false,
     finished: bool = false,
     views: [MAX]?View = [_]?View{null} ** MAX,
-    /// 最初の 1 枚を描いた時刻(0 = まだ)
+    /// 黒い幕を最初に描いた時刻(0 = まだ)
+    dark_ms: u64 = 0,
+    /// アニメが動き出した時刻(0 = まだ)
     start_ms: u64 = 0,
     /// 待った秒数(準備ができて動き出した後に、その分だけ時刻を遅らせる)
     held: f32 = 0,
@@ -209,7 +215,7 @@ pub fn addOutput(app: *App, o: *Output) void {
         .namespace = "ame-intro",
         .output = o.wl,
     }) catch {
-        if (noViews()) st.finished = true;
+        if (noViews()) finish(app);
         return;
     };
     s.output = o;
@@ -251,6 +257,16 @@ fn ready() bool {
         if (o.frame) |f| if (!f.drawn_once) return false;
     }
     return true;
+}
+
+/// 黒い幕のまま待つか: 壁紙の最初の絵がまだ
+fn dark() bool {
+    if (st.leave != null or st.skip or st.freeze != null) return false;
+    if (st.dark_ms == 0) st.dark_ms = loop.nowMs();
+    if (loop.nowMs() - st.dark_ms >= DARK_MS) return false;
+    const app = st.app orelse return false;
+    for (app.outputs.items) |o| if (o.wall) |w| if (!w.settled()) return true;
+    return false;
 }
 
 /// アニメの時刻(秒)。準備が遅ければ HOLD で止まる
@@ -341,6 +357,11 @@ fn draw(_: *anyopaque, s: *Surface, cv: *gfx.Canvas, _: f32) bool {
         out = vv.out;
     };
     const o = out orelse return false;
+    if (st.start_ms == 0 and dark()) {
+        ensureParts();
+        veil(app, cv, @floatFromInt(s.width), @floatFromInt(s.height), @floatFromInt(s.scale), .{ .c = .{ 0, 0 }, .hole = 0, .r1 = .{ 0, 0 }, .r2 = .{ 0, 0 } });
+        return true;
+    }
     if (st.start_ms == 0) {
         st.start_ms = loop.nowMs();
         // 枠と縦バーは intro の時刻で入るので、描き直してもらう
@@ -585,11 +606,17 @@ pub fn freeParts() void {
     };
 }
 
+/// もう出さない。後回しにしていた文字の先読みを始める
+fn finish(app: *App) void {
+    st.finished = true;
+    app.warm_timer.arm(200, 0);
+}
+
 /// メインループから: 終わったら片付け、枠と縦バーをふつうの描き方に戻す
 pub fn reap(app: *App) void {
     if (!st.done) return;
     st.done = false;
-    st.finished = true;
+    finish(app);
     // テクスチャは、まだある面の文脈で消す(ripple.zig と同じ)
     for (st.views) |v| if (v) |vv| {
         app.gpu.makeCurrent(vv.surf.egl_surf);
