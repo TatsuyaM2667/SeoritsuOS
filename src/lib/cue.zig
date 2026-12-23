@@ -48,6 +48,8 @@ pub const Queue = struct {
     load_t: f32 = -100,
     high: bool = false,
     seq: usize = 0,
+    /// 次に筒を逆へ回すまでに、ふつうの向きへ回す回数
+    ahead: u8 = 2,
 
     pub fn push(self: *Queue, ev: Event, t: f32) void {
         switch (ev) {
@@ -92,7 +94,14 @@ pub const Queue = struct {
         if (t - self.end_t < 0.3 + 0.15 * @as(f32, @floatFromInt(self.seq % 3))) return null;
         for (self.slot) |q| if (q != null) return null;
         defer self.seq += 1;
-        return PLAN[self.seq % PLAN.len];
+        const op = PLAN[self.seq % PLAN.len];
+        if (op != .spin) return op;
+        if (self.ahead > 0) {
+            self.ahead -= 1;
+            return op;
+        }
+        self.ahead = 2 + @as(u8, @intFromBool(@mod(t * 100, 2) < 1)); // 3 回か 4 回に 1 回。始めた時刻しだいなので、毎回は同じ順にならない
+        return .back;
     }
 };
 
@@ -152,16 +161,41 @@ test "出来事: 窓 > タグ > プロセス > 負荷 の順。拍は続けて�
     try t_.expect(q.next(false, 24) == null);
 }
 
+test "見回り: 筒を逆へ回すのは 3 回か 4 回に 1 回で、続けては逆へ回さない" {
+    var q = Queue{};
+    var run: usize = 0;
+    var seen = [_]usize{0} ** 5;
+    for (0..600) |i| {
+        const t = @as(f32, @floatFromInt(i)) * 3.017;
+        _ = q.next(true, t);
+        switch (q.patrol(t + 0.61).?) {
+            .spin => run += 1,
+            .back => {
+                seen[run] += 1;
+                run = 0;
+            },
+            else => {},
+        }
+        try t_.expect(run <= 3);
+    }
+    try t_.expect(seen[0] == 0 and seen[1] == 0 and seen[2] > 10 and seen[3] > 10);
+}
+
 test "見回り: 半分は筒を回し、休まず続け、出来事には譲る" {
     var q = Queue{};
     var spins: usize = 0;
+    var back: usize = 0;
     for (0..PLAN.len) |i| {
         const t = @as(f32, @floatFromInt(i)) * 3;
         _ = q.next(true, t);
         try t_.expect(q.patrol(t + 0.1) == null);
-        if (q.patrol(t + 0.61).? == .spin) spins += 1;
+        switch (q.patrol(t + 0.61).?) {
+            .spin => spins += 1,
+            .back => back += 1,
+            else => {},
+        }
     }
-    try t_.expect(spins * 2 >= PLAN.len);
+    try t_.expect((spins + back) * 2 >= PLAN.len and back == 2);
     _ = q.next(true, 100);
     q.push(.{ .tag = 1 }, 100);
     try t_.expect(q.patrol(100.7) == null);

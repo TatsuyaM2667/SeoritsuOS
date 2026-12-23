@@ -453,6 +453,8 @@ pub const Veil = struct {
     /// 幕の絵と、その明るさ(0 = 黒い幕)
     tex: c.GLuint = 0,
     bright: f32 = 0,
+    /// 幕の絵が、下の行から始まるか(GL で写し取った絵)
+    up: bool = false,
     /// 輪を、この太さで光らせる(0 = 細い線)
     line: f32 = 0,
 };
@@ -471,6 +473,7 @@ pub fn veil(app: *App, cv: *gfx.Canvas, W: f32, H: f32, sc: f32, v: Veil) void {
     c.glUniform2f(c.glGetUniformLocation(P, "u_c"), v.c[0] * sc, v.c[1] * sc);
     c.glUniform1f(c.glGetUniformLocation(P, "u_hole"), v.hole * sc);
     c.glUniform1f(c.glGetUniformLocation(P, "u_bright"), v.bright);
+    c.glUniform1f(c.glGetUniformLocation(P, "u_up"), if (v.up) 1 else 0);
     c.glUniform1f(c.glGetUniformLocation(P, "u_line"), v.line * sc);
     c.glUniform2f(c.glGetUniformLocation(P, "u_front"), v.front[0] * sc, v.front[1]);
     c.glUniform2f(c.glGetUniformLocation(P, "u_r1"), v.r1[0] * sc, v.r1[1]);
@@ -503,6 +506,49 @@ pub fn waterdrop(cv: *gfx.Canvas, x: f32, y: f32, r: f32) void {
     const k = r / 7; // 絵は 16 x 22 で、丸い所の真ん中が (8, 14.5)、半径 7
     cv.shadow(x - r, y - r, r * 2, r * 2, r, r * 2, BLUE.alpha(0.7));
     cv.imageEx(parts[3], x - 8 * k, y - 14.5 * k, 16 * k, 22 * k, 0, .{ 0, 0, 1, 1 }, 0, 0, 1, 1);
+}
+
+/// ロックを外したときのアニメの長さ(秒)
+pub const OPEN_DUR: f32 = 1.4;
+
+/// ロックを外したときのアニメの 1 枚(gfx/ripple.zig から): 起動アニメの短い版。ロック画面の写し tex の真ん中にロゴが開き、
+/// 輪が波紋になって広がった内側からデスクトップが見え、ロゴは縦バーの小さいロゴへ縮む。t = 0 はロック画面と同じ絵
+pub fn open(app: *App, s: *Surface, o: *Output, cv: *gfx.Canvas, tex: c.GLuint, t: f32) void {
+    const W: f32 = @floatFromInt(s.width);
+    const H: f32 = @floatFromInt(s.height);
+    const k = H / 720;
+    const L = 150 * k;
+    const cx = W / 2;
+    const cy = H / 2;
+    const rmax = @sqrt(W * W + H * H) / 2 / 0.866 * 1.04;
+    const hole = @max(span(t, 0.4, 0.75, c_rev), 0) * rmax;
+    const p = ease.seg(t, 0.4, 1.15);
+    var rv: [2][2]f32 = undefined;
+    for ([_]f32{ 18, 28 }, [_]f32{ 0.4, 0.5 }, &rv) |r, at, *v| {
+        const e = c_rip.at(ease.seg(t, at, at + 0.9));
+        v.* = if (t < at) .{ 0, 0 } else .{ r / 64 * L * (1 + 9 * e), 0.9 * (1 - e) };
+    }
+    veil(app, cv, W, H, @floatFromInt(s.scale), .{
+        .c = .{ cx, cy },
+        .hole = hole,
+        .front = .{ hole, if (hole > 0) 0.95 * (1 - p) else 0 },
+        .r1 = rv[0],
+        .r2 = rv[1],
+        .tex = tex,
+        .bright = 1 - 0.55 * ease.inOut(ease.seg(t, 0, 0.3)), // 時計や文字の上でもロゴが見えるように、少し暗く
+        .up = true,
+    });
+    const m = span(t, 0.85, 0.5, c_move);
+    const a = std.math.clamp(1 - m, 0, 1);
+    const to = if (o.frame) |f| (if (f.logo_at[2] > 0) f.logo_at else .{ 40 * k, 40 * k, 30 * k }) else [3]f32{ 40 * k, 40 * k, 30 * k };
+    const hz = span(t, 0, 0.4, c_hz);
+    if (hz > 0) cv.rect(cx - W / 2 * hz, cy - 0.5, W * hz, 1, 0, BLUE.alpha(0.5 * a));
+    ensureParts();
+    for (parts[0..3], [_]f32{ span(t, 0.06, 0.34, c_ring), span(t, 0.14, 0.34, c_ring), span(t, 0, 0.25, c_dot) }) |part, e| {
+        if (e <= 0) continue;
+        const sz = (L + (to[2] - L) * m) * e;
+        cv.imageEx(part, cx + (to[0] - cx) * m - sz / 2, cy + (to[1] - cy) * m - sz / 2, sz, sz, 0, .{ 0, 0, 1, 1 }, 0, 0, 1, std.math.clamp(e, 0, 1) * a);
+    }
 }
 
 /// 終了のアニメの 1 枚(動きは lib/rain.zig)

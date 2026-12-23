@@ -407,7 +407,7 @@ pub fn step(in: In) void {
             if (op != .pluck and op != .pull) if (h.goal == null) splash(h.th, 0.5) else hit(op);
         }
         switch (op) {
-            .spin => if (h.contact) s.spin.hold(s.grab + h.th, dt),
+            .spin, .back => if (h.contact) s.spin.hold(s.grab + h.th, dt),
             .tap => if (h.contact and s.was_contact and h.drag >= 0.5 and s.tap < 0.5) tapped(),
             .type => typing(h.drag),
             .flip => if (h.contact or d > lib.touchAt(.flip)) {
@@ -436,15 +436,16 @@ pub fn step(in: In) void {
         } else if (!busy) if (s.forced) |op| {
             s.forced = null;
             switch (op) {
-                .spin, .press, .flip, .tap => {},
+                .spin, .back, .press, .flip, .tap => {},
                 else => s.now = .{ .op = op, .tag = tagOf(in.focus) orelse 0, .t = t },
             }
             if (in.quiet) hit(op) else begin(op);
         } else if (!in.quiet) if (s.cues.patrol(t)) |op| begin(op);
     }
-    const holding = if (s.op == .spin) s.was_contact else false;
+    const turning = if (s.op) |op| lib.spins(op) else false;
+    const holding = turning and s.was_contact;
     if (!holding and s.fm == null) s.spin.step(dt);
-    if (s.op == .spin and s.turned > 0) s.turned = @max(0, s.turned - dt * 2); // 裏のまま回したら、表へ戻す
+    if (turning and s.turned > 0) s.turned = @max(0, s.turned - dt * 2); // 裏のまま回したら、表へ戻す
     for (&s.press, 0..) |*p, i| {
         const to: f32 = if ((s.op == .press or s.op == .tap) and s.was_contact and i == s.sel and (s.op == .press or @mod(s.tap + 0.1, 0.5) < 0.2)) 1 else 0;
         p.* += (to - p.*) * (1 - @exp(-dt * 14));

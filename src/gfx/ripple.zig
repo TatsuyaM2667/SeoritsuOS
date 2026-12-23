@@ -6,6 +6,7 @@
 //   3. オーバーレイが 1 回描けたら、ロックを外す(見た目は同じなので切り替わりは見えない)
 //   4. 中心から波紋が広がり、波が通り過ぎた所からデスクトップが透けて見える(gfx.zig の ripple_fs)。
 //      広がりきったらオーバーレイを片付ける
+// 起動アニメを出す設定なら、4 は水の波紋の代わりに、起動アニメの短い版(desktop/intro.zig の open)。
 const std = @import("std");
 const c = @import("../c.zig");
 const gfx = @import("gfx.zig");
@@ -15,6 +16,7 @@ const Output = appmod.Output;
 const surface = @import("../core/surface.zig");
 const Surface = surface.Surface;
 const loop = @import("../platform/loop.zig");
+const intro = @import("../desktop/intro.zig");
 
 const MAX = 8;
 /// 波紋が画面の端まで届く時間
@@ -34,6 +36,8 @@ const State = struct {
     /// ロックを外した時刻(0 = まだ。それまでは写しをそのまま映す)
     start_ms: u64 = 0,
     done: bool = false,
+    /// 起動アニメの短い版を流す
+    logo: bool = false,
 };
 var st: State = .{};
 
@@ -45,7 +49,7 @@ pub fn active() bool {
 /// 写しを受け取ってオーバーレイを出す。出せなければ false(テクスチャは呼んだ側が捨てる)
 pub fn start(app: *App, snaps: []const Snap) bool {
     if (active() or snaps.len == 0) return false;
-    st = .{ .app = app };
+    st = .{ .app = app, .logo = intro.allowed(app) };
     var n: usize = 0;
     for (snaps) |sn| {
         if (n >= MAX) break;
@@ -93,7 +97,18 @@ fn draw(_: *anyopaque, s: *Surface, cv: *gfx.Canvas, _: f32) bool {
     // 最初の 1 枚が全部の出力で描けたら、ロックを外してもらう
     if (first and st.start_ms == 0 and ready()) app.reap_pending = true;
 
-    const t: f32 = if (st.start_ms == 0) 0 else std.math.clamp(@as(f32, @floatFromInt(loop.nowMs() - st.start_ms)) / DUR_MS, 0, 1);
+    const t: f32 = if (st.start_ms == 0) 0 else std.math.clamp(@as(f32, @floatFromInt(loop.nowMs() - st.start_ms)) / (if (st.logo) intro.OPEN_DUR * 1000 else DUR_MS), 0, 1);
+    if (st.logo) intro.open(app, s, v.snap.out, cv, v.snap.tex, t * intro.OPEN_DUR) else waves(app, s, cv, v.snap.tex, t);
+    if (t >= 1) {
+        st.done = true;
+        app.reap_pending = true;
+        return false;
+    }
+    return true;
+}
+
+/// 水の波紋の 1 枚(t = 0 … 1)
+fn waves(app: *App, s: *Surface, cv: *gfx.Canvas, tex: c.GLuint, t: f32) void {
     cv.flush();
     const pw: f32 = @floatFromInt(@as(i32, @intCast(s.width)) * s.scale);
     const ph: f32 = @floatFromInt(@as(i32, @intCast(s.height)) * s.scale);
@@ -111,16 +126,10 @@ fn draw(_: *anyopaque, s: *Surface, cv: *gfx.Canvas, _: f32) bool {
     c.glUniform1f(c.glGetUniformLocation(g.ripple, "u_t"), t);
     c.glUniform1i(c.glGetUniformLocation(g.ripple, "u_tex"), 0);
     c.glActiveTexture(c.GL_TEXTURE0);
-    c.glBindTexture(c.GL_TEXTURE_2D, v.snap.tex);
+    c.glBindTexture(c.GL_TEXTURE_2D, tex);
     c.glBindVertexArray(g.empty_vao);
     c.glDrawArrays(c.GL_TRIANGLES, 0, 3);
     c.glBindVertexArray(0);
-    if (t >= 1) {
-        st.done = true;
-        app.reap_pending = true;
-        return false;
-    }
-    return true;
 }
 
 /// メインループから: 広がりきったら片付ける
@@ -129,6 +138,7 @@ pub fn reap(app: *App) void {
     st.done = false;
     for (&st.views) |*v| if (v.*) |vv| {
         app.gpu.makeCurrent(vv.surf.egl_surf);
+        if (st.logo) intro.freeParts();
         var tex = vv.snap.tex;
         c.glDeleteTextures(1, &tex);
         vv.surf.destroy();

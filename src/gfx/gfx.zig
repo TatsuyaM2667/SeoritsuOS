@@ -809,11 +809,11 @@ const ripple_fs =
 
 /// 起動アニメ「映る波紋」(intro.zig)の幕: 黒い幕に、真ん中から広がる六角形(上が尖る)の穴をあけ、穴の縁に光の線、
 /// 内と外の輪の波紋(六角形の線)を描く。ロックに入るとき(lock/closing.zig)は、黒の代わりに撮った画面(u_tex × u_bright)を幕にし、
-/// 輪を太さ u_line で光らせる。座標は画素(上が 0)。u_*.x = 外接円の半径、.y = 濃さ、u_px = 線の太さの倍率(出力の拡大率)
+/// 輪を太さ u_line で光らせる。解除のとき(gfx/ripple.zig)の絵は GL で写したものなので上下が逆(u_up = 1)。座標は画素(上が 0)。u_*.x = 外接円の半径、.y = 濃さ、u_px = 線の太さの倍率(出力の拡大率)
 const intro_fs =
     \\#version 300 es
     \\precision highp float;
-    \\in vec2 v_uv; uniform vec2 u_res; uniform vec2 u_c; uniform float u_hole; uniform float u_bright; uniform sampler2D u_tex; uniform float u_line;
+    \\in vec2 v_uv; uniform vec2 u_res; uniform vec2 u_c; uniform float u_hole; uniform float u_bright; uniform sampler2D u_tex; uniform float u_line; uniform float u_up;
     \\uniform vec2 u_front; uniform vec2 u_r1; uniform vec2 u_r2; uniform float u_px; out vec4 o;
     \\// 上下が尖った正六角形の距離(R = 外接円の半径)
     \\float hexd(vec2 p, float R){
@@ -836,7 +836,7 @@ const intro_fs =
     \\void main(){
     \\  vec2 p = vec2(v_uv.x, 1.0 - v_uv.y) * u_res - u_c;
     \\  float d = u_hole > 0.0 ? hexd(p, u_hole) : 1e6;
-    \\  vec4 col = vec4(texture(u_tex, vec2(v_uv.x, 1.0 - v_uv.y)).rgb * u_bright, 1.0) * clamp(d + 0.5, 0.0, 1.0);
+    \\  vec4 col = vec4(texture(u_tex, vec2(v_uv.x, mix(1.0 - v_uv.y, v_uv.y, u_up))).rgb * u_bright, 1.0) * clamp(d + 0.5, 0.0, 1.0);
     \\  float w = u_line > 0.0 ? u_line : 1.3 * u_px;
     \\  col = over(stroke(p, u_r1, w, vec3(0.478, 0.722, 1.0)), col);
     \\  col = over(stroke(p, u_r2, w, vec3(0.478, 0.722, 1.0)), col);

@@ -129,8 +129,8 @@ pub fn draw(app: *App, back: bool, vp: [16]f32, at: [3]f32, unit: f32, head: [3]
     c.glUniform1f(loc("u_h"), view[1]);
     c.glUniform3f(loc("u_ice"), ice.r, ice.g, ice.b);
     c.glUniform3f(loc("u_pale"), pale.r, pale.g, pale.b);
-    // 手前の半分は、パネルの字を読めるように薄く
-    c.glUniform1f(loc("u_alpha"), e * @as(f32, if (back) 1 else 0.6));
+    // 手前の半分は、パネルの字を読めるように薄く(つながった幕は、境目が見えないようにシェーダで少しずつ)
+    c.glUniform1f(loc("u_alpha"), e * @as(f32, if (back or v.shown == .curtain) 1 else 0.6));
     const kind = loc("u_kind");
     c.glDisable(c.GL_DEPTH_TEST);
     c.glEnable(c.GL_BLEND);
@@ -143,7 +143,7 @@ pub fn draw(app: *App, back: bool, vp: [16]f32, at: [3]f32, unit: f32, head: [3]
         },
         .curtain => {
             c.glUniform1i(kind, 1);
-            c.glDrawArraysInstanced(c.GL_TRIANGLE_STRIP, 0, 2 * 64, 4);
+            c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 2 * 257);
         },
         .halo => {
             if (back) {
@@ -207,15 +207,17 @@ const vs =
     \\    v_c = vec4(col, clamp(0.1 + 0.12 * u_m.w + 0.25 * kk + 0.75 * lit * (0.45 + 0.55 * a) + 0.7 * tw + 0.8 * ring, 0.0, 1.0));
     \\    point(vec3(sin(g) * r, y, -cos(g) * r) * 0.86, 0.042 * big);
     \\  } else if (u_kind == 1) {
-    \\    int j = gl_VertexID / 2; float up = float(gl_VertexID % 2), i = float(gl_InstanceID);
-    \\    float u = float(j) / 63.0, f = i * PI * 0.5 + u_s.y + u * 1.15, a = (spec(u - 0.025) + 2.0 * spec(u) + spec(u + 0.025)) * 0.25; // 上の縁をなめらかに
-    \\    float r = 1.05 + 0.08 * sin(f * 3.0 + t * 1.4 + i), end = sqrt(max(sin(PI * u), 0.0));
-    \\    float h = (0.18 + 1.05 * a * (0.85 + 0.15 * sin(u * 7.0 + t * 2.0))) * end;
-    \\    float shu = gl_InstanceID == 2 ? min(u_m.y, 0.9) : 0.0;
-    \\    v_c = vec4(mix(mix(u_ice, u_pale, 0.25 * u_m.x), SHU, shu), end * (0.55 + 0.45 * u_m.x + 0.6 * a));
+    \\    // 1 周つながった幕。低音 → 高音 → 低音と折り返して 2 往復するので、どこにも切れ目ができない(角度の係数は整数にする)
+    \\    int j = gl_VertexID / 2; float up = float(gl_VertexID % 2);
+    \\    float th = float(j) / 256.0 * 2.0 * PI, f = th + u_s.y, u = abs(mod(th / PI * 2.0, 2.0) - 1.0);
+    \\    float a = (spec(u - 0.025) + 2.0 * spec(u) + spec(abs(u + 0.025))) * 0.25; // 上の縁をなめらかに
+    \\    float r = 1.05 + 0.08 * sin(f * 3.0 + t * 1.4);
+    \\    float h = 0.18 + 1.05 * a * (0.85 + 0.15 * sin(th * 5.0 + t * 2.0));
+    \\    float shu = min(u_m.y, 0.9) * smoothstep(0.2, 0.9, cos(th));
+    \\    v_c = vec4(mix(mix(u_ice, u_pale, 0.25 * u_m.x), SHU, shu), 0.55 + 0.45 * u_m.x + 0.6 * a);
     \\    gl_Position = put(vec3(sin(f) * r, h * up, -cos(f) * r));
     \\    float sp = fract(float(j) * 0.37 + floor(t * 16.0) * 0.23) > 0.7 ? u_m.z : 0.0;
-    \\    v_q = vec4(u, up, h, end * (0.45 + 0.55 * a + 0.8 * sp));
+    \\    v_q = vec4(th, up, h, 0.45 + 0.55 * a + 0.8 * sp);
     \\  } else if (u_kind == 2) {
     \\    float id = float(gl_VertexID * step_), f = hash(id) * 2.0 * PI, w = hash(id + 7000.0) * 2.0 * PI, d = sqrt(hash(id + 9000.0));
     \\    float g = f + u_s.y, a = spec(mir(g)), th = (0.03 + 0.13 * a) * d, r = 0.92 * (1.0 + 0.1 * u_m.x) + cos(w) * th * 1.6;
@@ -244,11 +246,12 @@ const fs =
     \\  vec3 col = v_c.rgb; float al;
     \\  if (u_kind == 1) {
     \\    // 裾から上へ薄れ、縦のすじが揺れる。上の縁は細い光の線
-    \\    float ray = 0.75 + 0.25 * sin(v_q.x * 70.0 + sin(v_q.x * 19.0 + u_s.x) * 2.0 + u_s.x * 1.3);
+    \\    float ray = 0.75 + 0.25 * sin(v_q.x * 60.0 + sin(v_q.x * 16.0 + u_s.x) * 2.0 + u_s.x * 1.3);
     \\    float body = v_c.a * (0.3 + 0.7 * pow(1.0 - v_q.y, 1.4)) * ray * 0.8;
     \\    float px = max(fwidth(v_q.y), 1e-5), d = (1.0 - v_q.y) / px;
     \\    float edge = (exp(-d * d * 0.25) + 0.55 * exp(-d * 0.09)) * v_q.w * smoothstep(0.0, 0.05, v_q.z);
-    \\    col = mix(col, mix(u_pale, col, 0.6), edge / max(edge + body, 1e-4)); al = body + edge;
+    \\    col = mix(col, mix(u_pale, col, 0.6), edge / max(edge + body, 1e-4));
+    \\    al = min(body + edge, 1.0) * mix(0.6, 1.0, smoothstep(-0.5, 0.5, v_z * u_s.z));
     \\  } else if (u_kind == 3) {
     \\    float r = length(v_q.xy), f = atan(v_q.x, v_q.y) - u_s.x * 0.4, px = fwidth(r);
     \\    float ring = 1.0 - smoothstep(0.004, 0.004 + 1.5 * px, abs(r - 0.2));

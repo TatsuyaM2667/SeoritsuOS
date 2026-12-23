@@ -62,7 +62,8 @@ pub fn ease(x: f32) f32 {
 }
 
 /// 筒: 回す・押す・めくる・続けて触る。鍵盤: 打つ。糸: はじく・引く・和音。光の道: 拍を振る・抑える・両腕を広げる
-pub const Op = enum { spin, press, flip, tap, type, pluck, pull, chord, beat, calm, open };
+/// spin は画面の右へ、back は左へ払って回す
+pub const Op = enum { spin, back, press, flip, tap, type, pluck, pull, chord, beat, calm, open };
 pub const Shape = enum { relax, point, pinch, flat, palm, keys };
 
 /// 使うのはいつも右手(画面の左、−)。左手は頬杖をついている
@@ -146,7 +147,7 @@ const HOVER: f32 = 0.05;
 
 fn dragTime(op: Op) f32 {
     return switch (op) {
-        .spin => 0.42,
+        .spin, .back => 0.42,
         .press => 0.34,
         .flip => 0.6,
         .tap => 1.3,
@@ -163,7 +164,7 @@ fn dragTime(op: Op) f32 {
 /// 動きごとの速さ
 fn speed(op: Op) f32 {
     return switch (op) {
-        .spin => 1.4,
+        .spin, .back => 1.4,
         .press, .flip, .tap => 1.2,
         .pluck => 1.5,
         .beat => 1.4,
@@ -181,10 +182,16 @@ pub fn duration(op: Op) f32 {
     return (TOUCH + dragTime(op) + 0.95) / speed(op);
 }
 
-/// 指先が触れる角度(始まり, 終わり)。回すときは、いつも画面の右へ払う
+/// 筒を払って回す動きか
+pub fn spins(op: Op) bool {
+    return op == .spin or op == .back;
+}
+
+/// 指先が触れる角度(始まり, 終わり)
 fn path(op: Op) [2]f32 {
     return switch (op) {
         .spin => .{ -0.52, 0.12 },
+        .back => .{ 0.12, -0.52 },
         .press => .{ -0.12, -0.12 },
         .flip => .{ -0.3, -0.02 },
         else => .{ 0, 0 },
@@ -228,7 +235,7 @@ pub fn hand(op: Op, sec: f32) Hand {
     const end = TOUCH + drag;
     const k = std.math.clamp((d - TOUCH) / drag, 0, 1);
     // 払う指は触れたときから動いている(だんだん速く)。めくる・押すは、ゆっくり始めてゆっくり終わる
-    const e = if (op == .spin) k * (0.4 + 0.6 * k) else ease(k);
+    const e = if (spins(op)) k * (0.4 + 0.6 * k) else ease(k);
     const contact = d >= TOUCH and d < end;
     const away = ease((d - end) / 0.3);
     var o = Hand{
@@ -240,7 +247,7 @@ pub fn hand(op: Op, sec: f32) Hand {
         .contact = contact,
         .drag = if (d < TOUCH) 0 else e,
         .shape = if (d < 0.3 or d > end + 0.3) .relax else switch (op) {
-            .spin => .flat,
+            .spin, .back => .flat,
             .press, .tap => .point,
             .type => .keys,
             .flip, .pull => .pinch,
@@ -248,7 +255,7 @@ pub fn hand(op: Op, sec: f32) Hand {
             .calm, .open => .palm,
         },
     };
-    if (op == .spin or op == .press or op == .flip) return o;
+    if (spins(op) or op == .press or op == .flip) return o;
     if (op == .pluck) { // 腕は動かさず、ひざの上で指を持ち上げて、はじく
         o.reach = 0;
         o.shoulder = 0;
@@ -396,22 +403,24 @@ test "筒: 離すと、どれかのパネルが正面に来て止まる" {
 }
 
 test "筒: 指で払うと、払った向きへ 1 枚以上回り、行き過ぎて戻らない" {
-    var s = Spin{};
-    const dt: f32 = 1.0 / 60.0;
-    var d: f32 = 0;
-    const th0 = hand(.spin, touchAt(.spin)).th;
-    while (d < duration(.spin) + 2) : (d += dt) {
-        const h = hand(.spin, d);
-        const was = s.a;
-        if (h.contact) s.hold(h.th - th0, dt) else s.step(dt);
-        if (d < touchAt(.spin) - dt) try t_.expectEqual(@as(f32, 0), s.a); // 触れる前は動かない
-        if (d > touchAt(.spin) + 0.05 and !s.still()) try t_.expect(s.a >= was - 1e-3);
+    for ([_]Op{ .spin, .back }, [_]f32{ 1, -1 }) |op, side| {
+        var s = Spin{};
+        const dt: f32 = 1.0 / 60.0;
+        var d: f32 = 0;
+        const th0 = hand(op, touchAt(op)).th;
+        while (d < duration(op) + 2) : (d += dt) {
+            const h = hand(op, d);
+            const was = s.a;
+            if (h.contact) s.hold(h.th - th0, dt) else s.step(dt);
+            if (d < touchAt(op) - dt) try t_.expectEqual(@as(f32, 0), s.a); // 触れる前は動かない
+            if (d > touchAt(op) + 0.05 and !s.still()) try t_.expect(side * (s.a - was) >= -1e-3);
+        }
+        try t_.expect(s.still() and s.front() != 0 and side * s.a > 0);
     }
-    try t_.expect(s.still() and s.front() != 0);
 }
 
 test "手: 触れている間だけ面の上にあり、離れるときも跳ばない" {
-    for ([_]Op{ .spin, .press, .flip }) |op| {
+    for ([_]Op{ .spin, .back, .press, .flip }) |op| {
         var prev = hand(op, 0);
         var d: f32 = 0;
         var touched = false;

@@ -8,7 +8,7 @@ pub const BARS = 48;
 pub const Style = enum {
     /// 足元に広がる水の輪
     bloom,
-    /// 体を囲む 4 枚の光の幕
+    /// 体をぐるりと囲む、つながった光の幕
     curtain,
     /// 腰の傾いた輪と、頭の後ろの光の輪
     halo,
