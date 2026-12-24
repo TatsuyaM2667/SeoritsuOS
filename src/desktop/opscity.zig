@@ -2276,6 +2276,13 @@ fn drawList(cv: *gfx.Canvas, r: [4]f32, u: f32, hit: HitFn) void {
 var list_max: f32 = 0;
 
 /// 現在地にいちばん近い都市を選び、現在地が都市の中(15km 以内)ならそこを真ん中に
+/// 決まった都市で開く(「日本」の地図から降りる)
+pub fn open(app: *App, i: usize) void {
+    auto_done = true;
+    on = true;
+    selectCity(app, i);
+}
+
 fn goHere(app: *App) void {
     auto_done = true;
     const h = hz.here orelse return;

@@ -6,6 +6,7 @@
 //   {"k":"live",…}            今の状態(lib/jma.zig の Live。気象庁ホームページから 1 分ごと)
 //   {"k":"cams",…}            火山の監視カメラの一覧
 //   {"k":"road",…}            国道の交通量(lib/roads.zig の Roads。10 分ごと)
+//   {"k":"inc",…}             火災・事故・事件の種類と市区町村(lib/incident.zig の Incidents。15 分ごと)
 //   {"k":"load","i":…,"n":…}   地形を取っている間の進み
 //   {"k":"err","s":…}          取れなかった(1 分後にやり直す)
 // 親が終わる(pipe が閉じる)とすぐ終わる。
@@ -13,6 +14,8 @@ const std = @import("std");
 const np = @import("ame_lib").nippon;
 const jma = @import("ame_lib").jma;
 const roads = @import("ame_lib").roads;
+const incident = @import("ame_lib").incident;
+const citydata = @import("ame_lib").citydata;
 extern "c" fn stbi_load_from_memory(p: [*]const u8, n: c_int, w: *c_int, h: *c_int, comp: *c_int, want: c_int) ?[*]u8;
 
 const UA = "Mozilla/5.0 (X11; Linux x86_64) ame-intel";
@@ -96,6 +99,7 @@ pub fn main() !void {
     }
     emit(.{ .k = "geo", .path = geo });
     (try std.Thread.spawn(.{}, traffic, .{})).detach();
+    (try std.Thread.spawn(.{}, news, .{dir})).detach();
     const place = try Place.load(dir);
     var have_cams = false;
     while (true) {
@@ -288,6 +292,15 @@ fn point(v: std.json.Value) ?[2]f32 {
     const lo = number(v.array.items[0]) orelse return null;
     return np.world(number(v.array.items[1]) orelse return null, lo);
 }
+/// city.json の 1 つ(北東と南西の角)の真ん中(km)
+fn middle(b: std.json.Value) ?[2]f32 {
+    const ne = np.get(b, "ne") orelse return null;
+    const sw = np.get(b, "sw") orelse return null;
+    if (ne != .array or sw != .array or ne.array.items.len < 2 or sw.array.items.len < 2) return null;
+    const la = (number(ne.array.items[0]) orelse return null) + (number(sw.array.items[0]) orelse return null);
+    const lo = (number(ne.array.items[1]) orelse return null) + (number(sw.array.items[1]) orelse return null);
+    return np.world(la / 2, lo / 2);
+}
 fn number(v: std.json.Value) ?f64 {
     return switch (v) {
         .float => |f| f,
@@ -358,12 +371,7 @@ const Place = struct {
         while (it.next()) |e| {
             if (e.value_ptr.* != .array or e.value_ptr.array.items.len == 0) continue;
             const b = np.get(box, np.text(e.value_ptr.array.items[0])) orelse continue;
-            const ne = np.get(b, "ne") orelse continue;
-            const sw = np.get(b, "sw") orelse continue;
-            if (ne != .array or sw != .array or ne.array.items.len < 2 or sw.array.items.len < 2) continue;
-            const la = (number(ne.array.items[0]) orelse continue) + (number(sw.array.items[0]) orelse continue);
-            const lo = (number(ne.array.items[1]) orelse continue) + (number(sw.array.items[1]) orelse continue);
-            try p.city.put(std.fmt.parseInt(u32, e.key_ptr.*, 10) catch continue, np.world(la / 2, lo / 2));
+            try p.city.put(std.fmt.parseInt(u32, e.key_ptr.*, 10) catch continue, middle(b) orelse continue);
         }
         return p;
     }
@@ -574,4 +582,57 @@ fn traffic1() !void {
     }
     if (out.items.len == 0) return error.NoTraffic;
     emit(roads.Roads{ .t = t, .p = out.items });
+}
+
+// ---------------------------------------------------------------------------
+// 火災・事故・事件(Google ニュースの RSS の見出し。種類・市区町村・時刻だけを画面へ送る)
+// ---------------------------------------------------------------------------
+
+/// 3 回で約 70KB
+const NEWS_EVERY = 900;
+
+fn news(dir: []const u8) void {
+    while (true) {
+        const ok = if (news1(dir)) |_| true else |e| blk: {
+            std.log.warn("火災・事故・事件: {s}", .{@errorName(e)});
+            break :blk false;
+        };
+        wait(if (ok) NEWS_EVERY else 120);
+    }
+}
+
+fn news1(dir: []const u8) !void {
+    var ar = std.heap.ArenaAllocator.init(ca);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var munis = std.ArrayList(incident.Muni).init(a);
+    const box = try std.json.parseFromSliceLeaky(std.json.Value, a, try std.fs.cwd().readFileAlloc(a, try std.fmt.allocPrint(a, "{s}/city.json", .{dir}), 4 << 20), .{});
+    if (box != .object) return error.BadList;
+    var it = box.object.iterator();
+    while (it.next()) |e| {
+        const code = std.fmt.parseInt(u32, e.key_ptr.*, 10) catch continue;
+        const p = middle(e.value_ptr.*) orelse continue;
+        const name = incident.trimName(np.text(np.get(e.value_ptr.*, "name")));
+        // 分かれている市は、最初の区分(たいてい市街のある側)を市の位置に
+        if (munis.items.len > 0) {
+            const last = munis.items[munis.items.len - 1];
+            if (last.code / 100000 == code / 100000 and std.mem.eql(u8, last.name, name)) continue;
+        }
+        try munis.append(.{ .code = code, .name = name, .x = p[0], .z = p[1] });
+    }
+    var all = std.ArrayList(citydata.News).init(a);
+    for ([_][2][]const u8{
+        .{ "fire", "(火事 OR 火災 OR 全焼) when:2d" },
+        .{ "accident", "(衝突 OR 交通事故 OR はねられ OR 横転) when:2d" },
+        .{ "crime", "(逮捕 OR 強盗 OR 刺され OR 窃盗) when:2d" },
+    }) |q| {
+        const xml = if (std.posix.getenv("AME_NIPPON_DIR")) |x|
+            std.fs.cwd().readFileAlloc(a, try std.fmt.allocPrint(a, "{s}/{s}.xml", .{ x, q[0] }), 4 << 20) catch continue
+        else
+            try fetch(a, try std.fmt.allocPrint(a, "https://news.google.com/rss/search?q={%}&hl=ja&gl=JP&ceid=JP:ja", .{std.Uri.Component{ .raw = q[1] }}), 4 << 20);
+        try all.appendSlice(try citydata.parseRss(a, xml));
+    }
+    if (all.items.len == 0) return error.NoNews;
+    const now = std.time.timestamp();
+    emit(incident.Incidents{ .t = now, .c = try incident.collect(a, all.items, munis.items, now - 2 * 86400, 80) });
 }

@@ -27,6 +27,7 @@ pub const hazard = @import("hazard.zig");
 pub const nippon = @import("nippon.zig");
 pub const jma = @import("jma.zig");
 pub const roads = @import("roads.zig");
+pub const incident = @import("incident.zig");
 pub const vuln = @import("vuln.zig");
 pub const ease = @import("ease.zig");
 pub const rain = @import("rain.zig");
@@ -66,6 +67,7 @@ test {
     _ = nippon;
     _ = jma;
     _ = roads;
+    _ = incident;
     _ = vuln;
     _ = ease;
     _ = flip;

@@ -12,6 +12,7 @@ const sys = @import("../platform/sys.zig");
 const np = @import("ame_lib").nippon;
 const jma = @import("ame_lib").jma;
 const roads = @import("ame_lib").roads;
+const incident = @import("ame_lib").incident;
 const hz = @import("opshazard.zig");
 const App = @import("../core/app.zig").App;
 const surface = @import("../core/surface.zig");
@@ -134,6 +135,15 @@ fn handle(line: []const u8) void {
         next_build = 0;
         return;
     }
+    if (std.mem.startsWith(u8, line, "{\"k\":\"inc\"")) {
+        var na = std.heap.ArenaAllocator.init(ca);
+        const v = std.json.parseFromSliceLeaky(incident.Incidents, na.allocator(), line, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return na.deinit();
+        if (inc_ar) |*o| o.deinit();
+        inc_ar = na;
+        inc = v;
+        next_build = 0;
+        return;
+    }
     const Line = struct { k: []const u8, path: []const u8 = "", i: u32 = 0, n: u32 = 1, s: []const u8 = "" };
     const p = std.json.parseFromSlice(Line, ca, line, .{ .ignore_unknown_fields = true }) catch return;
     defer p.deinit();
@@ -168,6 +178,10 @@ fn handle(line: []const u8) void {
 // ---------------------------------------------------------------------------
 // 火山の監視カメラ: 近づいたら、今の画像を窓に出す(ame-nippon cam <番号> から受け取り、保存しない)
 // ---------------------------------------------------------------------------
+
+/// 火災・事故・事件(新しい順)
+var inc_ar: ?std.heap.ArenaAllocator = null;
+var inc: incident.Incidents = .{};
 
 /// 国道の交通量
 var road_ar: ?std.heap.ArenaAllocator = null;
@@ -804,6 +818,9 @@ fn freeAll() void {
     if (item_ar) |*a| a.deinit();
     item_ar = null;
     items = &.{};
+    if (inc_ar) |*a| a.deinit();
+    inc_ar = null;
+    inc = .{};
     if (road_ar) |*a| a.deinit();
     road_ar = null;
     road = .{};
@@ -871,7 +888,7 @@ var panel_t: f32 = -100;
 var panel_step: f32 = 0;
 
 /// 巡る先 1 つ。文は items の arena か live の arena か、決まった文字列
-const Kind = enum { all, place, road, volcano, quake, warn, erupt, tsunami, eew };
+const Kind = enum { all, place, road, fire, accident, crime, volcano, quake, warn, erupt, tsunami, eew };
 const Item = struct {
     kind: Kind,
     name: []const u8,
@@ -962,7 +979,7 @@ fn build(app: *App, t: f32) void {
 
 fn goTo(it: Item) void {
     cur = it;
-    if (calm(it.kind)) road_next = it.kind != .road;
+    if (calm(it.kind)) quiet_next = (group(it.kind) % 3) + 1;
     fly.on = false;
     user_t = -100;
     live_new = true;
@@ -971,25 +988,36 @@ fn goTo(it: Item) void {
 }
 
 fn calm(k: Kind) bool {
-    return k == .place or k == .all or k == .road;
+    return group(k) != 0;
+}
+/// 巡る順のまとまり: 0 = 気象庁の知らせ、1 = 監視カメラのある火山、2 = 火災・事故・事件、3 = 国道
+fn group(k: Kind) usize {
+    return switch (k) {
+        .all, .place => 1,
+        .fire, .accident, .crime => 2,
+        .road => 3,
+        else => 0,
+    };
 }
 
-var road_next = true;
+var quiet_next: usize = 1;
 
-/// 次に行く所: 出来事とそれ以外を交互に(まだ見ていない出来事が先)。それ以外は、火山と国道を交互に。それぞれ、見た回数の少ないもの、その中で重く新しいもの
+/// 次に行く所: 出来事とそれ以外を交互に(まだ見ていない出来事が先)。それ以外は、火山・火災や事故・国道の順に。それぞれ、見た回数の少ないもの、その中で重く新しいもの
 fn pick() Item {
-    var best = [3]?Item{ null, null, null };
-    var bv = [_]u32{std.math.maxInt(u32)} ** 3;
+    var best = [_]?Item{null} ** 4;
+    var bv = [_]u32{std.math.maxInt(u32)} ** 4;
     for (items) |it| {
         if (it.key == cur.key and items.len > 1) continue;
         const v: u32 = visits.get(it.key) orelse 0;
-        const k: usize = if (!calm(it.kind)) 0 else if (it.kind == .road) 2 else 1;
+        const k = group(it.kind);
         if (v < bv[k]) {
             bv[k] = v;
             best[k] = it;
         }
     }
-    const quiet = if (road_next) best[2] orelse best[1] else best[1] orelse best[2];
+    const quiet = for (0..3) |i| {
+        if (best[(quiet_next - 1 + i) % 3 + 1]) |b| break b;
+    } else null;
     const event = best[0] orelse return quiet orelse OVERVIEW;
     const place = quiet orelse return event;
     return if (bv[0] == 0 or calm(cur.kind)) event else place;
@@ -999,6 +1027,9 @@ fn kindName(k: Kind) []const u8 {
     return switch (k) {
         .all, .place => "",
         .road => "交通",
+        .fire => "火災",
+        .accident => "事故",
+        .crime => "事件",
         .volcano => "火山",
         .quake => "地震",
         .warn => "警報",
@@ -1007,10 +1038,20 @@ fn kindName(k: Kind) []const u8 {
         .eew => "緊急地震速報",
     };
 }
+fn incKind(n: incident.Incident) Kind {
+    return switch (n.kind) {
+        .fire => .fire,
+        .accident => .accident,
+        else => .crime,
+    };
+}
 fn kindColor(k: Kind) Color {
     return switch (k) {
         .all, .place => DIM,
         .road => GOLD,
+        .fire => Color.hex(0xff7a1a),
+        .accident => Color.hex(0xffd21a),
+        .crime => Color.hex(0xff3355),
         .volcano => AMBER,
         .quake => Color.hex(0xff8a4a),
         .warn, .eew => RED,
@@ -1085,6 +1126,11 @@ fn collect(a: std.mem.Allocator, now: i64) !void {
         for (out.items) |it| {
             if ((it.kind == .volcano or it.kind == .erupt) and std.math.hypot(w[0] - it.p[0], w[1] - it.p[1]) < 12) break;
         } else try out.append(.{ .kind = .place, .name = p.name, .p = w, .h = p.h, .pri = 10, .key = keyOf(.place, p.name, 0) });
+    }
+    // 巡るのは新しい 10 件(印は全部)。見出しの文は出さない
+    for (inc.c[0..@min(inc.c.len, 10)]) |n| {
+        const k = incKind(n);
+        try out.append(.{ .kind = k, .name = try std.fmt.allocPrint(a, "{s} {s}", .{ n.pref, n.name }), .sub = kindName(k), .info = try std.fmt.allocPrint(a, "{s} ごろの報道 · 見出し {d} 件から推定 · 光は市区町村の位置(現場ではない)", .{ try when(a, n.t), n.n }), .p = .{ n.x, n.z }, .dist = 70, .pitch = 0.5, .pri = 11, .t = n.t, .key = keyOf(k, "", n.code) });
     }
     for (road_stops[0..road_n]) |code| {
         const q = roads.find(road.p, code) orelse continue;
@@ -1293,12 +1339,32 @@ fn lift(x: f32, z: f32, h: f32, ex: f32) [3]f32 {
 // 描く
 // ---------------------------------------------------------------------------
 
-/// 札を押した: 0 = 戻る(ops.zig が処理する)、500 = 次のカメラ、1000 + n = 一覧の n 番目
+/// 見ている所から 12km 以内にある、いちばん近い PLATEAU の都市
+fn cityNear() ?usize {
+    if (cam.dist > 300) return null;
+    var best: ?usize = null;
+    var bd: f32 = 12;
+    for (city.cities[0..city.n_cities], 0..) |*ct, i| {
+        const w = np.world(ct.lat, ct.lon);
+        const d = std.math.hypot(w[0] - cam.p[0], w[1] - cam.p[1]);
+        if (d < bd) {
+            bd = d;
+            best = i;
+        }
+    }
+    return best;
+}
+
+/// 札を押した: 0 = 戻る(ops.zig が処理する)、500 = 次のカメラ、600 = 街へ降りる、1000 + n = 一覧の n 番目
 pub fn click(app: *App, i: usize) void {
     if (i == 500) {
         shot.sel += 1;
         user_t = last_t;
     }
+    if (i == 600) if (cityNear()) |n| {
+        setOn(app, false);
+        return city.open(app, n);
+    };
     if (i < 1000 or i - 1000 >= items.len) return;
     goTo(items[i - 1000]);
     if (app.cfg.reduce_motion) {
@@ -1353,6 +1419,12 @@ pub fn draw(app: *App, cv: *gfx.Canvas, area: [4]f32, u: f32, t: f32, hit: city.
     }
     hud(cv, area, u, t, eye, at, app.cfg.reduce_motion);
     city.scope(cv, area, u);
+    if (tex != 0 and dem == null) if (cityNear()) |n| {
+        var lb: [96]u8 = undefined;
+        const bx = area[0] + area[2] - 214 * u;
+        button(cv, bx, area[1] + 114 * u, 190 * u, 24 * u, u, std.fmt.bufPrint(&lb, "▼ {s}の街へ降りる", .{city.cities[n].name}) catch "", false);
+        hit(bx, area[1] + 114 * u, 190 * u, 24 * u, 600);
+    };
     if (panel < 0.02) return;
     cv.save();
     defer cv.restore();
@@ -1565,6 +1637,23 @@ fn marks(cv: *gfx.Canvas, vp: city.Mat, view: [4]f32, ex: f32, u: f32, t: f32) v
         _ = cv.text(p[0], p[1] + 4 * u, 11 * u, k, "▲", .{ .bold = true, .alignment = .center });
         _ = city.freeSpot(p[0] - 7 * u, p[1] - 7 * u, 14 * u, 14 * u);
     }
+    // 火災・事故・事件: 市区町村の位置に立つ短い光。同じ所に種類が重なったら横にずらす
+    for (inc.c) |n| {
+        const k = incKind(n);
+        var p = city.project(vp, lift(n.x, n.z, ground(n.x, n.z), ex), view) orelse continue;
+        p[0] += (@as(f32, @floatFromInt(@intFromEnum(n.kind))) - 1) * 5 * u;
+        // 左上の見出しには重ねない
+        if (!within(view, p, 26 * u) or (p[1] < view[1] + 150 * u and p[0] < view[0] + view[2] * 0.45)) continue;
+        const col = kindColor(k);
+        // 新しいほど明るく、6 時間以内は明滅する
+        const f = std.math.clamp(1 - @as(f32, @floatFromInt(now - n.t)) / (2 * 86400), 0.35, 1);
+        const g = if (now - n.t < 6 * 3600) 0.32 + 0.16 * @sin(t * 2.4 + p[0]) else 0.24;
+        const top = p[1] - 18 * u;
+        cv.line(p[0], p[1], p[0], top, 1.5 * u, col.alpha(0.75 * f));
+        cv.rect(p[0] - 7 * u, top - 7 * u, 14 * u, 14 * u, 7 * u, col.alpha(g * f));
+        cv.rect(p[0] - 2.5 * u, top - 2.5 * u, 5 * u, 5 * u, 2.5 * u, col.alpha(f));
+        if (cam.dist < 420 and city.freeSpot(p[0] + 7 * u, top - 7 * u, 24 * u, 14 * u)) _ = cv.text(p[0] + 8 * u, top + 4 * u, 10 * u, col.alpha(f), kindName(k), .{ .bold = true });
+    }
     // 監視カメラのある火山: 光の点。近づくと名前も
     for (cams, 0..) |cm, i| {
         if (i > 0 and volcanoOf(cams[i - 1]) == volcanoOf(cm)) continue;
@@ -1610,12 +1699,12 @@ fn hud(cv: *gfx.Canvas, v: [4]f32, u: f32, t: f32, eye: [3]f32, at: [3]f32, stil
     const xr = v[0] + v[2] - 24 * u;
     const mid = v[0] + v[2] / 2;
     const bot = v[1] + v[3];
-    var lb: [160]u8 = undefined;
+    var lb: [320]u8 = undefined;
     _ = cv.text(x, v[1] + 30 * u, 10 * u, DIM, if (fly.on) (std.fmt.bufPrint(&lb, "日本 · 巡回{s}{s} · 触ると止まる", .{ if (cur.kind == .place or cur.kind == .all) "" else " · ", kindName(cur.kind) }) catch "") else "日本 · 手動", .{ .bold = true });
     // 巡っている間は出来事の名前と文、手で動かしている間は見ている所にいちばん近い地域
     if (fly.on) {
         _ = cv.text(x, v[1] + 74 * u, 42 * u, INK, cur.name, .{ .bold = true, .max_w = mid - x - 120 * u });
-        _ = cv.text(x, v[1] + 98 * u, 15 * u, if (cur.kind == .tsunami or cur.kind == .road) kindColor(cur.kind) else RED, cur.sub, .{ .bold = true, .max_w = mid - x });
+        _ = cv.text(x, v[1] + 98 * u, 15 * u, if (cur.kind == .tsunami or group(cur.kind) > 1) kindColor(cur.kind) else RED, cur.sub, .{ .bold = true, .max_w = mid - x });
         _ = cv.text(x, v[1] + 116 * u, 11 * u, INK.alpha(0.8), cur.info, .{ .max_w = mid - x });
     } else if (cam.dist > 1500) {
         _ = cv.text(x, v[1] + 74 * u, 42 * u, INK, OVERVIEW.name, .{ .bold = true });
@@ -1668,8 +1757,12 @@ fn hud(cv: *gfx.Canvas, v: [4]f32, u: f32, t: f32, eye: [3]f32, at: [3]f32, stil
     }
     if (cams.len > 0) {
         cv.rect(kx + 2 * u, bot - 28 * u, 5 * u, 5 * u, 2.5 * u, INK);
-        _ = cv.text(kx + 13 * u, bot - 22 * u, 10 * u, INK.alpha(0.8), "監視カメラのある火山", .{ .bold = true });
+        kx += 14 * u + cv.text(kx + 13 * u, bot - 22 * u, 10 * u, INK.alpha(0.8), "監視カメラのある火山", .{ .bold = true }) + 12 * u;
     }
+    if (inc.c.len > 0) for ([_]Kind{ .fire, .accident, .crime }) |k| {
+        cv.rect(kx + 2 * u, bot - 28 * u, 5 * u, 5 * u, 2.5 * u, kindColor(k));
+        kx += 14 * u + cv.text(kx + 13 * u, bot - 22 * u, 10 * u, INK.alpha(0.8), kindName(k), .{ .bold = true }) + 8 * u;
+    };
 
     city.compass(cv, mid, v[1] + 24 * u, u, @mod(std.math.atan2(at[0] - eye[0], -(at[2] - eye[2])) * 180 / std.math.pi + 360, 360));
 
@@ -1685,7 +1778,7 @@ fn hud(cv: *gfx.Canvas, v: [4]f32, u: f32, t: f32, eye: [3]f32, at: [3]f32, stil
     const ls: u32 = @intCast(@mod((if (live.stale != 0) live.stale else live.t) + 9 * 3600, 86400));
     _ = cv.text(xr, v[1] + 100 * u, 10 * u, if (old) RED else DIM, if (live.t == 0) "出来事を受信待ち" else if (live.stale != 0 and live.stale < 1000) "一部の情報を受信できません" else std.fmt.bufPrint(&lb, "{s}{d:0>2}:{d:0>2} 時点", .{ if (old) "一部を更新できません " else "気象庁 ", ls / 3600, ls % 3600 / 60 }) catch "", .{ .bold = old, .alignment = .right });
 
-    if (items.len > 0 and items[0].pri >= 70) _ = cv.text(xr, bot - 38 * u, 11 * u, INK, "避難の判断は、気象庁・自治体の最新の情報で", .{ .bold = true, .alignment = .right });
+    if (items.len > 0 and items[0].pri >= 70) _ = cv.text(xr, bot - 51 * u, 11 * u, INK, "避難の判断は、気象庁・自治体の最新の情報で", .{ .bold = true, .alignment = .right });
 
     if (tex == 0 or dem != null) {
         const my = v[1] + v[3] / 2;
@@ -1697,6 +1790,11 @@ fn hud(cv: *gfx.Canvas, v: [4]f32, u: f32, t: f32, eye: [3]f32, at: [3]f32, stil
         }
     }
     if (panel > 0.02) _ = cv.text(mid, v[1] + 66 * u, 10 * u, DIM.alpha(panel), "ドラッグで移動 · 右ドラッグで回転 · ホイールで寄る", .{ .alignment = .center });
+    if (inc.t != 0) {
+        const m: u32 = @intCast(@mod(@divFloor(inc.t, 60) + 9 * 60, 1440));
+        const late = std.time.timestamp() - inc.t > 3600;
+        _ = cv.text(xr, bot - 36 * u, 9 * u, if (late) RED else DIM, std.fmt.bufPrint(&lb, "火災・事故・事件: Google ニュースの見出しから種類と市区町村だけを推定(直近 2 日、{d:0>2}:{d:0>2} 時点)。誤りや漏れがあります{s}", .{ m / 60, m % 60, if (late) "(更新できません)" else "" }) catch "", .{ .alignment = .right });
+    }
     if (road.p.len > 0) {
         const m: u32 = @intCast(@mod(@divFloor(road.t, 60) + 9 * 60, 1440));
         const late = std.time.timestamp() - road.t > 3600;
