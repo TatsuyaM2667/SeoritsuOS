@@ -24,6 +24,7 @@ pub const elect = @import("elect.zig");
 pub const citydata = @import("citydata.zig");
 pub const plateau = @import("plateau.zig");
 pub const hazard = @import("hazard.zig");
+pub const nippon = @import("nippon.zig");
 pub const vuln = @import("vuln.zig");
 pub const ease = @import("ease.zig");
 pub const rain = @import("rain.zig");
@@ -60,6 +61,7 @@ test {
     _ = citydata;
     _ = plateau;
     _ = hazard;
+    _ = nippon;
     _ = vuln;
     _ = ease;
     _ = flip;

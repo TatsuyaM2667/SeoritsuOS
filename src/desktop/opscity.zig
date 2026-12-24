@@ -29,15 +29,15 @@ const ORANGE = Color.hex(0xff6a1f);
 // 都市の一覧(tools/platcities.zig が作る。番号・県・都市・緯度・経度)
 // ---------------------------------------------------------------------------
 
-const City = struct { code: []const u8, pref: []const u8, name: []const u8, lat: f64, lon: f64 };
+pub const City = struct { code: []const u8, pref: []const u8, name: []const u8, lat: f64, lon: f64 };
 const TSV = @embedFile("plateau_cities.tsv");
-var cities: [400]City = undefined;
-var n_cities: usize = 0;
+pub var cities: [400]City = undefined;
+pub var n_cities: usize = 0;
 var city_sel: usize = 0;
 /// 現在地からいちばん近い都市を選んだ(または自分で選んだ)。一度だけ自動で選ぶ
 var auto_done = false;
 
-fn loadCities() void {
+pub fn loadCities() void {
     if (n_cities > 0) return;
     var it = std.mem.tokenizeScalar(u8, TSV, '\n');
     while (it.next()) |l| {
@@ -843,8 +843,8 @@ var list_rect: [4]f32 = .{ 0, 0, 0, 0 };
 var list_scroll: f32 = 0;
 var list_target: f32 = 0;
 
-const Mat = [16]f32;
-fn mul(a: Mat, b: Mat) Mat {
+pub const Mat = [16]f32;
+pub fn mul(a: Mat, b: Mat) Mat {
     var r: Mat = undefined;
     for (0..4) |col| for (0..4) |row| {
         var s: f32 = 0;
@@ -853,13 +853,13 @@ fn mul(a: Mat, b: Mat) Mat {
     };
     return r;
 }
-fn perspective(fovy: f32, aspect: f32, near: f32, far: f32) Mat {
+pub fn perspective(fovy: f32, aspect: f32, near: f32, far: f32) Mat {
     const f = 1 / @tan(fovy / 2);
     // y を反転: FBO の絵は下から上へ並ぶので、cv.image で貼ったときに上下が合うように
     return .{ f / aspect, 0, 0, 0, 0, -f, 0, 0, 0, 0, (far + near) / (near - far), -1, 0, 0, 2 * far * near / (near - far), 0 };
 }
 /// roll: 視線のまわりの傾き(正で右側が上がる = 左へ傾く)
-fn lookAt(eye: [3]f32, at: [3]f32, roll: f32) Mat {
+pub fn lookAt(eye: [3]f32, at: [3]f32, roll: f32) Mat {
     const f = norm(.{ at[0] - eye[0], at[1] - eye[1], at[2] - eye[2] });
     const rt0 = norm(cross(f, .{ 0, 1, 0 }));
     const up0 = cross(rt0, f);
@@ -881,7 +881,7 @@ fn norm(v: [3]f32) [3]f32 {
 }
 
 /// 世界の点 → 画面(論理座標)。後ろなら null
-fn project(vp: Mat, p: [3]f32, area: [4]f32) ?[2]f32 {
+pub fn project(vp: Mat, p: [3]f32, area: [4]f32) ?[2]f32 {
     var r: [4]f32 = undefined;
     for (0..4) |row| r[row] = vp[row] * p[0] + vp[4 + row] * p[1] + vp[8 + row] * p[2] + vp[12 + row];
     if (r[3] <= 1) return null;
@@ -1003,7 +1003,7 @@ const FS_N =
     \\  o = vec4(c * a, a);
     \\}
 ;
-const VS_P =
+pub const VS_P =
     \\#version 300 es
     \\layout(location=0) in vec4 a_p;
     \\layout(location=1) in vec4 a_c;
@@ -1011,7 +1011,7 @@ const VS_P =
     \\out vec4 v_c;
     \\void main(){ v_c = a_c; gl_Position = u_vp * vec4(a_p.xyz, 1.0); gl_PointSize = clamp(a_p.w * u_px / gl_Position.w, 2.0, 48.0); }
 ;
-const FS_P =
+pub const FS_P =
     \\#version 300 es
     \\precision mediump float;
     \\in vec4 v_c;
@@ -1079,7 +1079,7 @@ var pts_vbo: c.GLuint = 0;
 var quad_vao: c.GLuint = 0;
 var quad_vbo: c.GLuint = 0;
 var fb: c.GLuint = 0;
-var fb_tex: c.GLuint = 0;
+pub var fb_tex: c.GLuint = 0;
 var fb_depth: c.GLuint = 0;
 var fb_w: c_int = 0;
 var fb_h: c_int = 0;
@@ -1150,17 +1150,22 @@ fn ensureFb(w: c_int, h: c_int) void {
     c.glFramebufferRenderbuffer(c.GL_FRAMEBUFFER, c.GL_DEPTH_ATTACHMENT, c.GL_RENDERBUFFER, fb_depth);
 }
 
+/// 描く先を捨てる
+pub fn freeFb() void {
+    if (fb == 0) return;
+    c.glDeleteFramebuffers(1, &fb);
+    c.glDeleteTextures(1, &fb_tex);
+    c.glDeleteRenderbuffers(1, &fb_depth);
+    fb = 0;
+    fb_tex = 0;
+    fb_w = 0;
+}
+
 fn freeAll() void {
     gen +%= 1;
     for (&meshes) |*g| freeMesh(g);
     freeMesh(&net_gl);
-    if (fb != 0) {
-        c.glDeleteFramebuffers(1, &fb);
-        c.glDeleteTextures(1, &fb_tex);
-        c.glDeleteRenderbuffers(1, &fb_depth);
-        fb = 0;
-        fb_w = 0;
-    }
+    freeFb();
     net_pts.clearAndFree();
     net_cum.clearAndFree();
     net_lines.clearAndFree();
@@ -1391,8 +1396,8 @@ fn nextCity(app: *App) void {
 
 /// 札どうしが重ならないように、描いた札の四角を覚えておく
 var placed: [64][4]f32 = undefined;
-var n_placed: usize = 0;
-fn freeSpot(x: f32, y: f32, w: f32, h: f32) bool {
+pub var n_placed: usize = 0;
+pub fn freeSpot(x: f32, y: f32, w: f32, h: f32) bool {
     for (placed[0..n_placed]) |q| if (x < q[0] + q[2] and x + w > q[0] and y < q[1] + q[3] and y + h > q[1]) return false;
     if (n_placed < placed.len) {
         placed[n_placed] = .{ x, y, w, h };
@@ -1856,22 +1861,8 @@ fn moverPos(m: *const Mover, dur: f32) [2]f32 {
 
 fn render3D(cv: *gfx.Canvas, view: [4]f32, vp: Mat, eye: [3]f32, t: f32, hold: bool, mirror: bool, sky: Color, fog: f32) void {
     if (hold) return cv.image(fb_tex, view[0], view[1], view[2], view[3], 0);
-    cv.flush();
-    var prev_fb: c.GLint = 0;
-    var prev_vp: [4]c.GLint = undefined;
-    c.glGetIntegerv(c.GL_FRAMEBUFFER_BINDING, &prev_fb);
-    c.glGetIntegerv(c.GL_VIEWPORT, &prev_vp);
-    const w: c_int = @intFromFloat(@max(view[2] * cv.scale, 1));
-    const h: c_int = @intFromFloat(@max(view[3] * cv.scale, 1));
-    ensureFb(w, h);
-    c.glBindFramebuffer(c.GL_FRAMEBUFFER, fb);
-    c.glViewport(0, 0, w, h);
-    c.glClearColor(sky.r, sky.g, sky.b, 1);
-    c.glClearDepthf(1);
-    c.glClear(c.GL_COLOR_BUFFER_BIT | c.GL_DEPTH_BUFFER_BIT);
-    c.glEnable(c.GL_DEPTH_TEST);
-    c.glDepthFunc(c.GL_LEQUAL);
-    c.glDisable(c.GL_BLEND);
+    const prev = beginFb(cv, view, sky);
+    const h = prev.h;
 
     for ([_]c.GLuint{ prog_g, prog_b, prog_e, prog_n }) |pr| {
         c.glUseProgram(pr);
@@ -2047,14 +2038,62 @@ fn render3D(cv: *gfx.Canvas, view: [4]f32, vp: Mat, eye: [3]f32, t: f32, hold: b
         c.glBufferData(c.GL_ARRAY_BUFFER, @intCast(pbuf.items.len * 4), pbuf.items.ptr, c.GL_STREAM_DRAW);
         c.glDrawArrays(c.GL_POINTS, 0, @intCast(pbuf.items.len / 8));
     }
+    endFb(cv, view, prev);
+}
+
+const Prev = struct { fb: c.GLint, vp: [4]c.GLint, h: c_int };
+/// 3D を描く先(画面の外)に切り替えて、空の色で消す
+pub fn beginFb(cv: *gfx.Canvas, view: [4]f32, sky: Color) Prev {
+    cv.flush();
+    const w: c_int = @intFromFloat(@max(view[2] * cv.scale, 1));
+    var p: Prev = .{ .fb = 0, .vp = undefined, .h = @intFromFloat(@max(view[3] * cv.scale, 1)) };
+    c.glGetIntegerv(c.GL_FRAMEBUFFER_BINDING, &p.fb);
+    c.glGetIntegerv(c.GL_VIEWPORT, &p.vp);
+    ensureFb(w, p.h);
+    c.glBindFramebuffer(c.GL_FRAMEBUFFER, fb);
+    c.glViewport(0, 0, w, p.h);
+    c.glClearColor(sky.r, sky.g, sky.b, 1);
+    c.glClearDepthf(1);
+    c.glClear(c.GL_COLOR_BUFFER_BIT | c.GL_DEPTH_BUFFER_BIT);
+    c.glEnable(c.GL_DEPTH_TEST);
+    c.glDepthFunc(c.GL_LEQUAL);
+    c.glDisable(c.GL_BLEND);
+    return p;
+}
+/// 元の描く先に戻して、描いたものを画面に貼る
+pub fn endFb(cv: *gfx.Canvas, view: [4]f32, p: Prev) void {
     c.glDepthMask(c.GL_TRUE);
     c.glDisable(c.GL_DEPTH_TEST);
     c.glBindVertexArray(0);
-    c.glBindFramebuffer(c.GL_FRAMEBUFFER, @intCast(prev_fb));
-    c.glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+    c.glBindFramebuffer(c.GL_FRAMEBUFFER, @intCast(p.fb));
+    c.glViewport(p.vp[0], p.vp[1], p.vp[2], p.vp[3]);
     c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
     cv.image(fb_tex, view[0], view[1], view[2], view[3], 0);
     cv.rectBorder(view[0], view[1], view[2], view[3], 0, .{ .a = 0 }, Color.hex(0x9aa0a8).alpha(0.3), 1);
+}
+
+/// 方位の目盛り(正面 hdg 度が真ん中)
+pub fn compass(cv: *gfx.Canvas, mid: f32, cy: f32, u: f32, hdg: f32) void {
+    var lb: [8]u8 = undefined;
+    var k: f32 = -7;
+    while (k <= 7) : (k += 1) {
+        const deg = @round(hdg / 10) * 10 + k * 10;
+        const off = (deg - hdg) / 70;
+        const a = 1 - @abs(off);
+        if (a <= 0) continue;
+        const cx = mid + off * 220 * u;
+        const n: i32 = @intFromFloat(@mod(deg, 360));
+        const big = @mod(n, 30) == 0;
+        cv.rect(cx, cy, 1 * u, if (big) 9 * u else 5 * u, 0, INK.alpha(0.7 * a));
+        if (big) _ = cv.text(cx, cy + 22 * u, 10 * u, (if (n == 0) RED else INK).alpha(a), switch (n) {
+            0 => "N",
+            90 => "E",
+            180 => "S",
+            270 => "W",
+            else => std.fmt.bufPrint(&lb, "{d:0>3}", .{@as(u32, @intCast(n))}) catch "",
+        }, .{ .bold = true, .alignment = .center });
+    }
+    cv.rect(mid - 1 * u, cy - 8 * u, 2 * u, 14 * u, 0, RED);
 }
 
 /// 街に重ねる計器。左上 = 地名、中央上 = 方位、右上 = 時刻と位置、左下 = 巡る区域、中央下 = 字幕、右下 = 建物の数
@@ -2082,28 +2121,8 @@ fn hud(cv: *gfx.Canvas, v: [4]f32, u: f32, t: f32, eye: [3]f32, at: [3]f32, nigh
     }
     _ = cv.text(x, v[1] + 96 * u, 14 * u, RED, std.fmt.bufPrint(&lb, "{s}{s}{s}{s}", .{ pref, if (st.len > 0) " — " else "", st, if (st.len > 0) "付近" else "" }) catch "", .{ .bold = true });
 
-    // 方位の目盛り(正面が真ん中)
-    const hdg = @mod(std.math.atan2(at[0] - eye[0], -(at[2] - eye[2])) * 180 / std.math.pi + 360, 360);
     const cy = v[1] + 24 * u;
-    var k: f32 = -7;
-    while (k <= 7) : (k += 1) {
-        const deg = @round(hdg / 10) * 10 + k * 10;
-        const off = (deg - hdg) / 70;
-        const a = 1 - @abs(off);
-        if (a <= 0) continue;
-        const cx = mid + off * 220 * u;
-        const n: i32 = @intFromFloat(@mod(deg, 360));
-        const big = @mod(n, 30) == 0;
-        cv.rect(cx, cy, 1 * u, if (big) 9 * u else 5 * u, 0, INK.alpha(0.7 * a));
-        if (big) _ = cv.text(cx, cy + 22 * u, 10 * u, (if (n == 0) RED else INK).alpha(a), switch (n) {
-            0 => "N",
-            90 => "E",
-            180 => "S",
-            270 => "W",
-            else => std.fmt.bufPrint(&lb, "{d:0>3}", .{@as(u32, @intCast(n))}) catch "",
-        }, .{ .bold = true, .alignment = .center });
-    }
-    cv.rect(mid - 1 * u, cy - 8 * u, 2 * u, 14 * u, 0, RED);
+    compass(cv, mid, cy, u, @mod(std.math.atan2(at[0] - eye[0], -(at[2] - eye[2])) * 180 / std.math.pi + 360, 360));
 
     // 時刻・天気・位置・高さ・速さ
     const jst = std.time.timestamp() + 9 * 3600;
@@ -2326,7 +2345,7 @@ fn selectCity(app: *App, i: usize) void {
     start(app);
 }
 
-const BTN_RIGHT = 0x111;
+pub const BTN_RIGHT = 0x111;
 
 pub fn pointer(ev: surface.PointerEvent, t: f32) bool {
     if (ev.kind != .leave) panel_t = t;
@@ -2648,7 +2667,7 @@ fn drawSide(cv: *gfx.Canvas, r: [4]f32, u: f32, t: f32, hit: HitFn) void {
 // 照準の枠: 四隅の括弧
 // ---------------------------------------------------------------------------
 
-fn scope(cv: *gfx.Canvas, v: [4]f32, u: f32) void {
+pub fn scope(cv: *gfx.Canvas, v: [4]f32, u: f32) void {
     const m = 8 * u;
     const L = 22 * u;
     for ([_][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 1 } }) |cn| {

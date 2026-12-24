@@ -221,7 +221,7 @@ pub fn build(b: *std.Build) void {
     }
     b.installArtifact(ctl);
 
-    const cmds = [_][]const u8{ "ame-lyrics", "ame-ai", "ame-agent", "ame-config", "ame-weather", "ame-airpods", "ame-handtrack", "ame-keyring", "amaterasu", "ame-tajikara", "ame-yatagarasu", "ame-pvkit", "ame-intel", "ame-track", "ame-elect", "ame-city", "ame-hazard", "ame-vuln", "ame-cal" };
+    const cmds = [_][]const u8{ "ame-lyrics", "ame-ai", "ame-agent", "ame-config", "ame-weather", "ame-airpods", "ame-handtrack", "ame-keyring", "amaterasu", "ame-tajikara", "ame-yatagarasu", "ame-pvkit", "ame-intel", "ame-track", "ame-elect", "ame-city", "ame-hazard", "ame-vuln", "ame-cal", "ame-nippon" };
     // --- 画面を持たない小さな道具(標準入出力でやりとりする。src/cmd/。libc だけ)---
     for (cmds) |name| {
         const t = b.addExecutable(.{
@@ -236,6 +236,11 @@ pub fn build(b: *std.Build) void {
         if (std.mem.eql(u8, name, "ame-handtrack")) t.root_module.addImport("ame-hand", hand_dep.module("ame-hand"));
         // D-Bus(libdbus。ame-shell 本体と同じもの)を使う道具
         if (usesDbus(name)) useDbus(b, t, sr, pre, bsd);
+        // ame-nippon は標高タイル(PNG)を開く
+        if (std.mem.eql(u8, name, "ame-nippon")) {
+            t.addIncludePath(b.path("third_party"));
+            t.addCSourceFile(.{ .file = b.path("third_party/stb_image_impl.c"), .flags = &.{ "-O2", "-fno-sanitize=undefined" } });
+        }
         // ame-yatagarasu は暗号(TLS)だけ OpenSSL に任せる
         if (std.mem.eql(u8, name, "ame-yatagarasu")) {
             t.linkSystemLibrary("ssl");

@@ -25,6 +25,7 @@ const video = @import("video.zig");
 const trk = @import("opstrack.zig");
 const el = @import("opselect.zig");
 const city = @import("opscity.zig");
+const jp = @import("opsjapan.zig");
 const hz = @import("opshazard.zig");
 const surface = @import("../core/surface.zig");
 const wasm = @import("../widget/wasm.zig");
@@ -153,7 +154,7 @@ const List = struct { off: f32 = 0, target: f32 = 0, max: f32 = 0, rect: [4]f32 
 var lists: [3]List = [_]List{.{}} ** 3;
 
 // クリックできる所(描くたびに作り直す)
-const HitKind = enum { item, live, front, home, mode, elect, city, hazard };
+const HitKind = enum { item, live, front, home, mode, elect, city, hazard, japan };
 const Hit = struct { x: f32, y: f32, w: f32, h: f32, kind: HitKind, idx: usize };
 var hits: [192]Hit = undefined;
 var n_hits: usize = 0;
@@ -589,6 +590,7 @@ pub fn leave(app: *App, out: *Output) void {
     trk.setMode(app, .news);
     el.setOn(app, false);
     city.setOn(app, false);
+    jp.setOn(app, false);
     for (&items) |*it| if (it.tex != 0) {
         c.glDeleteTextures(1, &it.tex);
         it.tex = 0;
@@ -1589,10 +1591,11 @@ pub fn draw(app: *App, out: *Output, cv: *gfx.Canvas, W: f32, H: f32) void {
     const bottom = H - pad - tick_h - 12 * u;
     const side_w = @max((W - lx) * 0.25, 300 * u);
 
-    // 都市(PLATEAU の 3D 地図): 見出しと株価の帯の間を全部使う別のページ
-    if (city.on) {
+    // 都市(PLATEAU の 3D 地図)と日本(列島の 3D 地図): 見出しと株価の帯の間を全部使う別のページ
+    if (city.on or jp.on) {
         riseBegin(cv, pe(fl, 2), u);
-        city.draw(app, cv, .{ lx, top, W - pad - lx, bottom - top }, u, t, cityHit);
+        const page = [4]f32{ lx, top, W - pad - lx, bottom - top };
+        if (jp.on) jp.draw(app, cv, page, u, t, jpHit) else city.draw(app, cv, page, u, t, cityHit);
         drawTicker(app, cv, lx, H - pad - tick_h, W - pad - lx, tick_h, dt);
         cv.restore();
         return;
@@ -1751,15 +1754,15 @@ pub fn draw(app: *App, out: *Output, cv: *gfx.Canvas, W: f32, H: f32) void {
     {
         // 全体・戦線はニュースの地図へ、航空・船舶はその地図へ(もう一度押すとニュースへ)
         const bw = 84 * u;
-        var bx = gcx - 3.5 * 94 * u;
+        var bx = gcx - 4 * 94 * u;
         const by = top + 4 * u;
-        for ([_]struct { []const u8, HitKind, usize }{ .{ "全体", .home, 0 }, .{ "戦線", .front, 0 }, .{ "航空", .mode, 1 }, .{ "船舶", .mode, 2 }, .{ "災害", .hazard, 99 }, .{ "選挙", .elect, 99 }, .{ "都市", .city, 99 } }) |b| {
+        for ([_]struct { []const u8, HitKind, usize }{ .{ "全体", .home, 0 }, .{ "戦線", .front, 0 }, .{ "航空", .mode, 1 }, .{ "船舶", .mode, 2 }, .{ "災害", .hazard, 99 }, .{ "日本", .japan, 99 }, .{ "選挙", .elect, 99 }, .{ "都市", .city, 99 } }) |b| {
             if (b[1] == .front and fr_npts == 0) continue;
             const on = (b[1] == .mode and @intFromEnum(trk.mode) == b[2] and !el.on) or (b[1] == .elect and el.on) or (b[1] == .hazard and hz.on);
-            const bc = if (b[1] == .mode) trk.landColorOf(@enumFromInt(b[2])) else if (b[1] == .elect) Color.hex(0xd8343f) else if (b[1] == .city) Color.hex(0x22e0ff) else if (b[1] == .hazard) Color.hex(0xff6a3d) else ORANGE;
+            const bc = if (b[1] == .mode) trk.landColorOf(@enumFromInt(b[2])) else if (b[1] == .elect) Color.hex(0xd8343f) else if (b[1] == .city) Color.hex(0x22e0ff) else if (b[1] == .japan) Color.hex(0xffb340) else if (b[1] == .hazard) Color.hex(0xff6a3d) else ORANGE;
             cv.rect(bx, by, bw, 24 * u, 0, bc.alpha(if (on) 0.55 else 0.18));
             cv.rectBorder(bx, by, bw, 24 * u, 0, .{ .a = 0 }, bc.alpha(0.7), 1 * u);
-            _ = cv.text(bx + bw / 2, by + 17 * u, 12 * u, if (on) INK else if (b[1] == .mode or b[1] == .elect or b[1] == .city or b[1] == .hazard) bc.lighten(0.3) else AMBER, b[0], .{ .bold = true, .alignment = .center });
+            _ = cv.text(bx + bw / 2, by + 17 * u, 12 * u, if (on) INK else if (b[1] == .mode or b[1] == .elect or b[1] == .city or b[1] == .hazard or b[1] == .japan) bc.lighten(0.3) else AMBER, b[0], .{ .bold = true, .alignment = .center });
             addHit(bx, by, bw, 24 * u, b[1], b[2]);
             bx += 94 * u;
         }
@@ -1896,7 +1899,8 @@ fn inRect(x: f32, y: f32, r: [4]f32) bool {
 pub fn pointer(app: *App, ev: surface.PointerEvent) void {
     const t = app.timeSec();
     if (city.on and ev.kind != .press and city.pointer(ev, t)) return;
-    const on_globe = !city.on and inRect(ev.x, ev.y, g_last.area) and std.math.hypot(ev.x - g_last.cx, ev.y - g_last.cy) < g_last.r * 1.05;
+    if (jp.on and ev.kind != .press and jp.pointer(ev, t)) return;
+    const on_globe = !city.on and !jp.on and inRect(ev.x, ev.y, g_last.area) and std.math.hypot(ev.x - g_last.cx, ev.y - g_last.cy) < g_last.r * 1.05;
     switch (ev.kind) {
         .motion, .enter => {
             if (dragging) {
@@ -1933,6 +1937,10 @@ pub fn pointer(app: *App, ev: surface.PointerEvent) void {
             }
             if (city.on) {
                 _ = city.pointer(ev, t);
+                return;
+            }
+            if (jp.on) {
+                _ = jp.pointer(ev, t);
                 return;
             }
             if (on_globe) {
@@ -1977,6 +1985,10 @@ fn cityHit(x: f32, y: f32, w: f32, h: f32, i: usize) void {
     addHit(x, y, w, h, .city, i);
 }
 
+fn jpHit(x: f32, y: f32, w: f32, h: f32, i: usize) void {
+    addHit(x, y, w, h, .japan, i);
+}
+
 fn electHit(x: f32, y: f32, w: f32, h: f32, i: usize) void {
     addHit(x, y, w, h, .elect, i);
 }
@@ -1984,7 +1996,7 @@ fn electHit(x: f32, y: f32, w: f32, h: f32, i: usize) void {
 fn activate(app: *App, h: Hit) void {
     const t = app.timeSec();
     // 災害以外の地図の札を押したら災害の重ねを消す
-    if (h.kind == .home or h.kind == .mode or h.kind == .front or (h.kind == .elect and h.idx == 99) or (h.kind == .city and h.idx == 99)) hz.on = false;
+    if (h.kind == .home or h.kind == .mode or h.kind == .front or (h.kind == .elect and h.idx == 99) or ((h.kind == .city or h.kind == .japan) and h.idx == 99)) hz.on = false;
     switch (h.kind) {
         .hazard => {
             if (h.idx == 99) {
@@ -2000,6 +2012,14 @@ fn activate(app: *App, h: Hit) void {
                 trk.setMode(app, .news);
                 city.setOn(app, h.idx == 99);
             } else city.click(app, h.idx);
+        },
+        .japan => {
+            // 99 = 日本の札(開く)、0 = 戻る、1000 + n = 巡る所
+            if (h.idx == 99 or h.idx == 0) {
+                el.setOn(app, false);
+                trk.setMode(app, .news);
+                jp.setOn(app, h.idx == 99);
+            } else jp.click(app, h.idx);
         },
         .elect => {
             if (h.idx == 99) {
