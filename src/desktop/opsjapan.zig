@@ -11,6 +11,7 @@ const Color = @import("../gfx/anim.zig").Color;
 const sys = @import("../platform/sys.zig");
 const np = @import("ame_lib").nippon;
 const jma = @import("ame_lib").jma;
+const roads = @import("ame_lib").roads;
 const hz = @import("opshazard.zig");
 const App = @import("../core/app.zig").App;
 const surface = @import("../core/surface.zig");
@@ -23,6 +24,7 @@ const RED = Color.hex(0xff3b28);
 const INK = Color.hex(0xf7efe8);
 const DIM = Color.hex(0xa08b80);
 const AMBER = Color.hex(0xffb340);
+const GOLD = Color.hex(0xffe08a);
 const ORANGE = Color.hex(0xff6a1f);
 const SKY = Color.hex(0x050304);
 const SPAN: f32 = @floatCast(np.SPAN);
@@ -120,6 +122,18 @@ fn handle(line: []const u8) void {
         next_build = 0;
         return;
     }
+    if (std.mem.startsWith(u8, line, "{\"k\":\"road\"")) {
+        var na = std.heap.ArenaAllocator.init(ca);
+        const v = std.json.parseFromSliceLeaky(roads.Roads, na.allocator(), line, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return na.deinit();
+        if (road_ar) |*o| o.deinit();
+        road_ar = na;
+        road = v;
+        road_new = true;
+        // 巡る所は最初に決めて、あとは台数だけ新しくする(見ている途中で行き先が入れ替わらないように)
+        if (road_n == 0) road_n = roads.stops(road.p, 70, &road_stops);
+        next_build = 0;
+        return;
+    }
     const Line = struct { k: []const u8, path: []const u8 = "", i: u32 = 0, n: u32 = 1, s: []const u8 = "" };
     const p = std.json.parseFromSlice(Line, ca, line, .{ .ignore_unknown_fields = true }) catch return;
     defer p.deinit();
@@ -154,6 +168,17 @@ fn handle(line: []const u8) void {
 // ---------------------------------------------------------------------------
 // 火山の監視カメラ: 近づいたら、今の画像を窓に出す(ame-nippon cam <番号> から受け取り、保存しない)
 // ---------------------------------------------------------------------------
+
+/// 国道の交通量
+var road_ar: ?std.heap.ArenaAllocator = null;
+var road: roads.Roads = .{};
+var road_new = false;
+var road_stops: [12]i32 = undefined;
+var road_n: usize = 0;
+/// 柱の濃さ(災害を見ている間は薄く)
+var road_a: f32 = 0;
+/// 昇る光の時刻(動きを減らす設定では止まる)
+var road_t: f32 = 0;
 
 /// 同じ火山のカメラは続いて並ぶ
 var cams_ar: ?std.heap.ArenaAllocator = null;
@@ -572,6 +597,26 @@ const VS_MARK =
     \\  gl_PointSize = clamp(u_px / gl_Position.w, 2.5, 22.0);
     \\}
 ;
+/// 国道の交通量の柱: 位置(km)・標高・±(台数 + 1)。正が上端、負が根元。
+/// 線で描けば柱、点で描けば先端の光と、柱を昇る光の粒(車の多い所ほど速い)
+const VS_ROAD =
+    \\#version 300 es
+    \\precision highp float;
+    \\layout(location=0) in vec4 a_p;
+    \\uniform mat4 u_vp; uniform vec2 u_c; uniform float u_ex; uniform vec3 u_eye; uniform float u_fog; uniform float u_px; uniform float u_time; uniform float u_a; uniform float u_dot;
+    \\out vec4 v_c;
+    \\void main(){
+    \\  float n = abs(a_p.w) - 1.0; float r = clamp(n / 320.0, 0.0, 1.0);
+    \\  float up = fract(u_time * (0.12 + r * 0.5) + fract(a_p.x * 7.13 + a_p.y * 3.7));
+    \\  float f = a_p.w > 0.0 ? 1.0 : u_dot * up;
+    \\  vec2 d = a_p.xy - u_c;
+    \\  vec3 p = vec3(a_p.x, (a_p.z + (150.0 + min(n, 600.0) * 15.0) * f) * 0.001 * u_ex - dot(d, d) / 12742.0, a_p.y);
+    \\  gl_Position = u_vp * vec4(p, 1.0);
+    \\  float a = a_p.w > 0.0 ? 0.55 + 0.45 * r : mix(0.15, (1.0 - up) * (0.3 + 0.6 * r), u_dot);
+    \\  v_c = vec4(mix(vec3(1.0, 0.36, 0.08), vec3(1.0, 0.90, 0.62), r), a * u_a * (1.0 - clamp((length(p - u_eye) * u_fog - 0.35) * 1.2, 0.0, 1.0)));
+    \\  gl_PointSize = clamp(u_px * (0.5 + r) * (a_p.w > 0.0 ? 1.0 : 0.6) / gl_Position.w, 1.5, 16.0);
+    \\}
+;
 const FS_LINE =
     \\#version 300 es
     \\precision mediump float;
@@ -611,6 +656,9 @@ const VS_PLUME =
     \\}
 ;
 
+/// 線の柱と、点の光
+var prog_road: c.GLuint = 0;
+var prog_road_dot: c.GLuint = 0;
 var prog_wall: c.GLuint = 0;
 var prog_plume: c.GLuint = 0;
 var prog_land: c.GLuint = 0;
@@ -630,6 +678,7 @@ var lights: Buf = .{};
 var bars: Buf = .{};
 var dots: Buf = .{};
 var walls: Buf = .{};
+var road_buf: Buf = .{};
 /// 地域の格子(タイルごとに 1 枚)と、地域の番号 → 色
 var reg: ?[]u8 = null;
 var reg_tex: c.GLuint = 0;
@@ -645,9 +694,11 @@ fn initGL() bool {
     prog_line = gfx.program(VS_MARK, FS_LINE) catch 0;
     prog_light = gfx.program(VS_MARK, city.FS_P) catch 0;
     prog_wall = gfx.program(VS_WALL, FS_LINE) catch 0;
+    prog_road = gfx.program(VS_ROAD, FS_LINE) catch 0;
+    prog_road_dot = gfx.program(VS_ROAD, city.FS_P) catch 0;
     prog_plume = gfx.program(VS_PLUME, city.FS_P) catch 0;
     prog_land = gfx.program(VS_LAND, FS_LAND) catch 0;
-    if (prog_wall == 0 or prog_plume == 0 or prog_sea == 0 or prog_line == 0 or prog_light == 0 or prog_land == 0) {
+    if (prog_road == 0 or prog_road_dot == 0 or prog_wall == 0 or prog_plume == 0 or prog_sea == 0 or prog_line == 0 or prog_light == 0 or prog_land == 0) {
         gl_failed = true;
         prog_land = 0;
         return false;
@@ -753,7 +804,12 @@ fn freeAll() void {
     if (item_ar) |*a| a.deinit();
     item_ar = null;
     items = &.{};
-    for ([_]*Buf{ &lines, &lights, &bars, &dots, &walls }) |b| {
+    if (road_ar) |*a| a.deinit();
+    road_ar = null;
+    road = .{};
+    road_n = 0;
+    road_a = 0;
+    for ([_]*Buf{ &lines, &lights, &bars, &dots, &walls, &road_buf }) |b| {
         if (b.vao != 0) {
             c.glDeleteVertexArrays(1, &b.vao);
             c.glDeleteBuffers(1, &b.vbo);
@@ -768,7 +824,7 @@ fn freeAll() void {
         }
         g.* = .{ .n = g.n };
     }
-    for ([_]*c.GLuint{ &prog_land, &prog_sea, &prog_line, &prog_light, &prog_wall, &prog_plume }) |p| {
+    for ([_]*c.GLuint{ &prog_land, &prog_sea, &prog_line, &prog_light, &prog_wall, &prog_plume, &prog_road, &prog_road_dot }) |p| {
         if (p.* != 0) c.glDeleteProgram(p.*);
         p.* = 0;
     }
@@ -815,7 +871,7 @@ var panel_t: f32 = -100;
 var panel_step: f32 = 0;
 
 /// 巡る先 1 つ。文は items の arena か live の arena か、決まった文字列
-const Kind = enum { all, place, volcano, quake, warn, erupt, tsunami, eew };
+const Kind = enum { all, place, road, volcano, quake, warn, erupt, tsunami, eew };
 const Item = struct {
     kind: Kind,
     name: []const u8,
@@ -906,6 +962,7 @@ fn build(app: *App, t: f32) void {
 
 fn goTo(it: Item) void {
     cur = it;
+    if (calm(it.kind)) road_next = it.kind != .road;
     fly.on = false;
     user_t = -100;
     live_new = true;
@@ -914,30 +971,34 @@ fn goTo(it: Item) void {
 }
 
 fn calm(k: Kind) bool {
-    return k == .place or k == .all;
+    return k == .place or k == .all or k == .road;
 }
 
-/// 次に行く所: 出来事とカメラのある火山を交互に(まだ見ていない出来事が先)。それぞれ、見た回数の少ないもの、その中で重く新しいもの
+var road_next = true;
+
+/// 次に行く所: 出来事とそれ以外を交互に(まだ見ていない出来事が先)。それ以外は、火山と国道を交互に。それぞれ、見た回数の少ないもの、その中で重く新しいもの
 fn pick() Item {
-    var best = [2]?Item{ null, null };
-    var bv = [2]u32{ std.math.maxInt(u32), std.math.maxInt(u32) };
+    var best = [3]?Item{ null, null, null };
+    var bv = [_]u32{std.math.maxInt(u32)} ** 3;
     for (items) |it| {
         if (it.key == cur.key and items.len > 1) continue;
         const v: u32 = visits.get(it.key) orelse 0;
-        const k = @intFromBool(calm(it.kind));
+        const k: usize = if (!calm(it.kind)) 0 else if (it.kind == .road) 2 else 1;
         if (v < bv[k]) {
             bv[k] = v;
             best[k] = it;
         }
     }
-    const event = best[0] orelse return best[1] orelse OVERVIEW;
-    const place = best[1] orelse return event;
+    const quiet = if (road_next) best[2] orelse best[1] else best[1] orelse best[2];
+    const event = best[0] orelse return quiet orelse OVERVIEW;
+    const place = quiet orelse return event;
     return if (bv[0] == 0 or calm(cur.kind)) event else place;
 }
 
 fn kindName(k: Kind) []const u8 {
     return switch (k) {
         .all, .place => "",
+        .road => "交通",
         .volcano => "火山",
         .quake => "地震",
         .warn => "警報",
@@ -949,6 +1010,7 @@ fn kindName(k: Kind) []const u8 {
 fn kindColor(k: Kind) Color {
     return switch (k) {
         .all, .place => DIM,
+        .road => GOLD,
         .volcano => AMBER,
         .quake => Color.hex(0xff8a4a),
         .warn, .eew => RED,
@@ -1024,6 +1086,12 @@ fn collect(a: std.mem.Allocator, now: i64) !void {
             if ((it.kind == .volcano or it.kind == .erupt) and std.math.hypot(w[0] - it.p[0], w[1] - it.p[1]) < 12) break;
         } else try out.append(.{ .kind = .place, .name = p.name, .p = w, .h = p.h, .pri = 10, .key = keyOf(.place, p.name, 0) });
     }
+    for (road_stops[0..road_n]) |code| {
+        const q = roads.find(road.p, code) orelse continue;
+        const p = roadAt(q);
+        const nm = regionAt(p);
+        try out.append(.{ .kind = .road, .name = if (nm) |n| try std.fmt.allocPrint(a, "{s}の国道", .{n.s[0..n.n]}) else "国道", .sub = try std.fmt.allocPrint(a, "5 分間に {d} 台", .{roads.total(q)}), .info = try roadText(a, q), .p = p, .dist = 95, .pitch = 0.5, .pri = 9, .key = keyOf(.road, "", code) });
+    }
     for (cams, 0..) |cm, i| {
         if (i > 0 and volcanoOf(cams[i - 1]) == volcanoOf(cm)) continue;
         for (out.items) |it| {
@@ -1038,6 +1106,31 @@ fn collect(a: std.mem.Allocator, now: i64) !void {
     }.lt);
     items = out.items;
 }
+fn roadAt(q: roads.Point) [2]f32 {
+    return .{ @as(f32, @floatFromInt(q[1])) / 1000, @as(f32, @floatFromInt(q[2])) / 1000 };
+}
+/// 「上り 230 · 下り 182 · 大型車 12% · 06:50 から 5 分間の参考値」
+fn roadText(a: std.mem.Allocator, q: roads.Point) ![]const u8 {
+    var b: [2][24]u8 = undefined;
+    var s: [2][]const u8 = undefined;
+    for (0..2) |i| s[i] = if (q[3 + i] < 0) "欠測" else std.fmt.bufPrint(&b[i], "{d}", .{q[3 + i]}) catch "";
+    const m: u32 = @intCast(@mod(@divFloor(road.t, 60) + 9 * 60, 1440));
+    return std.fmt.allocPrint(a, "上り {s} · 下り {s} · 大型車 {d}% · {d:0>2}:{d:0>2} から 5 分間の参考値", .{ s[0], s[1], @divTrunc(q[5] * 100, @max(roads.total(q), 1)), m / 60, m % 60 });
+}
+/// その所にいちばん近い地域
+fn regionAt(p: [2]f32) ?*align(1) const np.Name {
+    var near: ?*align(1) const np.Name = null;
+    var bd: f32 = 1e9;
+    for (np.readGeo(geo orelse return null).?.names) |*n| {
+        const d = std.math.hypot(n.x - p[0], n.z - p[1]);
+        if (n.big == 0 and d < bd) {
+            bd = d;
+            near = n;
+        }
+    }
+    return near;
+}
+
 /// 「宮城県沖の地震 · 大津波警報 1 · 津波警報 2」。数は予報区
 fn tsunamiText(a: std.mem.Allocator, s: jma.Tsunami) ![]const u8 {
     var o: []const u8 = try std.fmt.allocPrint(a, "{s}の地震", .{s.name});
@@ -1109,6 +1202,19 @@ fn makeLive() void {
         v.appendSlice(&.{ q[0], q[1], q[2], q[2], q[1], q[3] }) catch break;
     };
     setBuf(&walls, std.mem.sliceAsBytes(v.items));
+}
+
+fn makeRoads() void {
+    const v = ca.alloc([4]f32, road.p.len * 2) catch return;
+    defer ca.free(v);
+    for (road.p, 0..) |q, i| {
+        const p = roadAt(q);
+        const g = ground(p[0], p[1]);
+        const n: f32 = @floatFromInt(roads.total(q) + 1);
+        v[i * 2] = .{ p[0], p[1], g, -n };
+        v[i * 2 + 1] = .{ p[0], p[1], g, n };
+    }
+    setBuf(&road_buf, std.mem.sliceAsBytes(v));
 }
 
 /// 地域の格子(標高と同じ並び)
@@ -1226,6 +1332,9 @@ pub fn draw(app: *App, cv: *gfx.Canvas, area: [4]f32, u: f32, t: f32, hit: city.
 
     if (tex != 0 and dem == null) stepShot(app, area, u, t, dt);
 
+    road_a += ((if (fly.on and !calm(cur.kind) and cur.kind != .volcano) @as(f32, 0.22) else 1) - road_a) * @min(dt * 2.5, 1);
+    if (!app.cfg.reduce_motion) road_t = @mod(road_t + dt, 1000);
+
     const rise = if (app.cfg.reduce_motion) 1 else np.smooth((t - ready_t) / 2.5);
     const ex = exag(cam.dist) * rise;
     const at = [3]f32{ cam.p[0], ground(cam.p[0], cam.p[1]) * 0.001 * ex, cam.p[1] };
@@ -1280,6 +1389,10 @@ fn render(cv: *gfx.Canvas, view: [4]f32, vp: city.Mat, eye: [3]f32, ex: f32, t: 
         if (live_new) {
             live_new = false;
             makeLive();
+        }
+        if (road_new) {
+            road_new = false;
+            makeRoads();
         }
     }
     const prev = city.beginFb(cv, view, SKY);
@@ -1350,6 +1463,16 @@ fn render(cv: *gfx.Canvas, view: [4]f32, vp: city.Mat, eye: [3]f32, ex: f32, t: 
             c.glBindVertexArray(b[1].vao);
             c.glDrawArrays(b[2], 0, b[1].n);
         }
+        if (road_buf.n > 0) for ([_]struct { c.GLuint, c.GLenum, f32 }{ .{ prog_road, c.GL_LINES, 0 }, .{ prog_road_dot, c.GL_POINTS, 1 } }) |b| {
+            pr = use(b[0], &vp, eye, fog);
+            c.glUniform1f(c.glGetUniformLocation(pr, "u_ex"), ex);
+            c.glUniform1f(c.glGetUniformLocation(pr, "u_dot"), b[2]);
+            c.glUniform1f(c.glGetUniformLocation(pr, "u_a"), road_a);
+            c.glUniform1f(c.glGetUniformLocation(pr, "u_time"), road_t);
+            c.glUniform1f(c.glGetUniformLocation(pr, "u_px"), 3 * @as(f32, @floatFromInt(prev.h)) / (2 * @tan(@as(f32, 0.4))));
+            c.glBindVertexArray(road_buf.vao);
+            c.glDrawArrays(b[1], 0, road_buf.n);
+        };
         if (walls.n > 0) {
             pr = use(prog_wall, &vp, eye, fog);
             c.glUniform1f(c.glGetUniformLocation(pr, "u_dist"), cam.dist);
@@ -1492,21 +1615,31 @@ fn hud(cv: *gfx.Canvas, v: [4]f32, u: f32, t: f32, eye: [3]f32, at: [3]f32, stil
     // 巡っている間は出来事の名前と文、手で動かしている間は見ている所にいちばん近い地域
     if (fly.on) {
         _ = cv.text(x, v[1] + 74 * u, 42 * u, INK, cur.name, .{ .bold = true, .max_w = mid - x - 120 * u });
-        _ = cv.text(x, v[1] + 98 * u, 15 * u, if (cur.kind == .tsunami) kindColor(.tsunami) else RED, cur.sub, .{ .bold = true, .max_w = mid - x });
+        _ = cv.text(x, v[1] + 98 * u, 15 * u, if (cur.kind == .tsunami or cur.kind == .road) kindColor(cur.kind) else RED, cur.sub, .{ .bold = true, .max_w = mid - x });
         _ = cv.text(x, v[1] + 116 * u, 11 * u, INK.alpha(0.8), cur.info, .{ .max_w = mid - x });
     } else if (cam.dist > 1500) {
         _ = cv.text(x, v[1] + 74 * u, 42 * u, INK, OVERVIEW.name, .{ .bold = true });
-    } else if (geo) |b| {
-        var near: ?*align(1) const np.Name = null;
-        var bd: f32 = 1e9;
-        for (np.readGeo(b).?.names) |*n| {
-            const d = std.math.hypot(n.x - cam.p[0], n.z - cam.p[1]);
-            if (n.big == 0 and d < bd) {
+    } else {
+        if (regionAt(cam.p)) |n| _ = cv.text(x, v[1] + 74 * u, 42 * u, INK, n.s[0..n.n], .{ .bold = true });
+    }
+    // 手で動かしている間は、見ている所の近くの国道も
+    if (!fly.on and cam.dist < 300) {
+        var best: ?roads.Point = null;
+        var bd: f32 = 15;
+        for (road.p) |q| {
+            const p = roadAt(q);
+            const d = std.math.hypot(p[0] - cam.p[0], p[1] - cam.p[1]);
+            if (d < bd) {
                 bd = d;
-                near = n;
+                best = q;
             }
         }
-        if (near) |n| _ = cv.text(x, v[1] + 74 * u, 42 * u, INK, n.s[0..n.n], .{ .bold = true });
+        if (best) |q| {
+            var fb = std.heap.FixedBufferAllocator.init(&lb);
+            _ = cv.text(x, v[1] + 98 * u, 13 * u, GOLD, std.fmt.allocPrint(fb.allocator(), "近くの国道 · 5 分間に {d} 台", .{roads.total(q)}) catch "", .{ .bold = true });
+            fb.reset();
+            _ = cv.text(x, v[1] + 116 * u, 11 * u, INK.alpha(0.8), roadText(fb.allocator(), q) catch "", .{ .max_w = mid - x });
+        }
     }
     // 緊急の知らせの帯
     if (t < banner_t and (cur.key != banner_key or cur.kind == .eew or !fly.on)) {
@@ -1529,6 +1662,10 @@ fn hud(cv: *gfx.Canvas, v: [4]f32, u: f32, t: f32, eye: [3]f32, at: [3]f32, stil
         kx += 14 * u + cv.text(kx + 13 * u, bot - 22 * u, 10 * u, INK.alpha(0.8), k[1], .{ .bold = true }) + 12 * u;
     }
 
+    if (road.p.len > 0) {
+        cv.rect(kx + 3 * u, bot - 32 * u, 2 * u, 11 * u, 0, GOLD);
+        kx += 14 * u + cv.text(kx + 13 * u, bot - 22 * u, 10 * u, INK.alpha(0.8), "国道の交通量", .{ .bold = true }) + 12 * u;
+    }
     if (cams.len > 0) {
         cv.rect(kx + 2 * u, bot - 28 * u, 5 * u, 5 * u, 2.5 * u, INK);
         _ = cv.text(kx + 13 * u, bot - 22 * u, 10 * u, INK.alpha(0.8), "監視カメラのある火山", .{ .bold = true });
@@ -1548,7 +1685,7 @@ fn hud(cv: *gfx.Canvas, v: [4]f32, u: f32, t: f32, eye: [3]f32, at: [3]f32, stil
     const ls: u32 = @intCast(@mod((if (live.stale != 0) live.stale else live.t) + 9 * 3600, 86400));
     _ = cv.text(xr, v[1] + 100 * u, 10 * u, if (old) RED else DIM, if (live.t == 0) "出来事を受信待ち" else if (live.stale != 0 and live.stale < 1000) "一部の情報を受信できません" else std.fmt.bufPrint(&lb, "{s}{d:0>2}:{d:0>2} 時点", .{ if (old) "一部を更新できません " else "気象庁 ", ls / 3600, ls % 3600 / 60 }) catch "", .{ .bold = old, .alignment = .right });
 
-    if (items.len > 0 and items[0].pri >= 70) _ = cv.text(xr, bot - 26 * u, 11 * u, INK, "避難の判断は、気象庁・自治体の最新の情報で", .{ .bold = true, .alignment = .right });
+    if (items.len > 0 and items[0].pri >= 70) _ = cv.text(xr, bot - 38 * u, 11 * u, INK, "避難の判断は、気象庁・自治体の最新の情報で", .{ .bold = true, .alignment = .right });
 
     if (tex == 0 or dem != null) {
         const my = v[1] + v[3] / 2;
@@ -1560,6 +1697,11 @@ fn hud(cv: *gfx.Canvas, v: [4]f32, u: f32, t: f32, eye: [3]f32, at: [3]f32, stil
         }
     }
     if (panel > 0.02) _ = cv.text(mid, v[1] + 66 * u, 10 * u, DIM.alpha(panel), "ドラッグで移動 · 右ドラッグで回転 · ホイールで寄る", .{ .alignment = .center });
+    if (road.p.len > 0) {
+        const m: u32 = @intCast(@mod(@divFloor(road.t, 60) + 9 * 60, 1440));
+        const late = std.time.timestamp() - road.t > 3600;
+        _ = cv.text(xr, bot - 23 * u, 9 * u, if (late) RED else DIM, std.fmt.bufPrint(&lb, "交通量: 交通量 API(国土交通省)による {d:0>2}:{d:0>2} の参考値を加工して作成。内容は国土交通省が保証したものではありません{s}", .{ m / 60, m % 60, if (late) "(更新できません)" else "" }) catch "", .{ .alignment = .right });
+    }
     _ = cv.text(xr, bot - 10 * u, 9 * u, DIM, "地形: 国土地理院 地理院タイル(標高)を加工 maps.gsi.go.jp/development/ichiran.html · 境界・地名・警報・地震・津波・火山: 気象庁ホームページを加工して作成 · 緊急地震速報: P2P地震情報 · 灯り: PLATEAU の都市", .{ .alignment = .right });
 }
 

@@ -4,12 +4,15 @@
 //   {"k":"geo","path":…}       予報区の境の線と地名(気象庁ホームページの class10s.json・area.json を加工。30 日ごとに取り直す)
 //                              隣に reg.bin(地域を塗る格子)と coast.bin(津波予報区の海岸線)
 //   {"k":"live",…}            今の状態(lib/jma.zig の Live。気象庁ホームページから 1 分ごと)
+//   {"k":"cams",…}            火山の監視カメラの一覧
+//   {"k":"road",…}            国道の交通量(lib/roads.zig の Roads。10 分ごと)
 //   {"k":"load","i":…,"n":…}   地形を取っている間の進み
 //   {"k":"err","s":…}          取れなかった(1 分後にやり直す)
 // 親が終わる(pipe が閉じる)とすぐ終わる。
 const std = @import("std");
 const np = @import("ame_lib").nippon;
 const jma = @import("ame_lib").jma;
+const roads = @import("ame_lib").roads;
 extern "c" fn stbi_load_from_memory(p: [*]const u8, n: c_int, w: *c_int, h: *c_int, comp: *c_int, want: c_int) ?[*]u8;
 
 const UA = "Mozilla/5.0 (X11; Linux x86_64) ame-intel";
@@ -92,6 +95,7 @@ pub fn main() !void {
         break;
     }
     emit(.{ .k = "geo", .path = geo });
+    (try std.Thread.spawn(.{}, traffic, .{})).detach();
     const place = try Place.load(dir);
     var have_cams = false;
     while (true) {
@@ -531,4 +535,43 @@ fn shot(v: u32) !void {
     if (w > 1920 or h > 1920) return error.BadPicture;
     emit(jma.Shot{ .v = v, .w = @intCast(w), .h = @intCast(h), .t = jma.shotTime(p) });
     try std.io.getStdOut().writeAll(px[0 .. @as(usize, @intCast(w * h)) * 4]);
+}
+
+// ---------------------------------------------------------------------------
+// 国道の交通量(交通量 API。約 20 分遅れの 5 分間値)
+// ---------------------------------------------------------------------------
+
+/// 規約が短時間の大量アクセスを禁じている。2 回で約 320KB なので、10 分ごとに 1 度だけ
+const ROAD_EVERY = 600;
+
+fn traffic() void {
+    while (true) {
+        const ok = if (traffic1()) |_| true else |e| blk: {
+            std.log.warn("交通量: {s}", .{@errorName(e)});
+            break :blk false;
+        };
+        wait(if (ok) ROAD_EVERY else 120);
+    }
+}
+
+fn traffic1() !void {
+    var ar = std.heap.ArenaAllocator.init(ca);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const t = @divFloor(std.time.timestamp() - 25 * 60, 300) * 300;
+    const es = std.time.epoch.EpochSeconds{ .secs = @intCast(t + 9 * 3600) };
+    const day = es.getEpochDay().calculateYearDay();
+    const md = day.calculateMonthDay();
+    const ds = es.getDaySeconds();
+    const filter = try std.fmt.allocPrint(a, "道路種別='3' AND 時間コード={d:0>4}{d:0>2}{d:0>2}{d:0>2}{d:0>2} AND BBOX(ジオメトリ,122,20,154,46,'EPSG:4326')", .{ day.year, md.month.numeric(), md.day_index + 1, ds.getHoursIntoDay(), ds.getMinutesIntoHour() });
+    var out = std.ArrayList(roads.Point).init(a);
+    for ([_][]const u8{ "t_travospublic_measure_5m", "t_travospublic_measure_5m_img" }) |table| {
+        const b = if (std.posix.getenv("AME_NIPPON_DIR")) |dir|
+            std.fs.cwd().readFileAlloc(a, try std.fmt.allocPrint(a, "{s}/{s}.csv", .{ dir, table }), 8 << 20) catch continue
+        else
+            try fetch(a, try std.fmt.allocPrint(a, "https://api.jartic-open-traffic.org/geoserver?service=WFS&version=2.0.0&request=GetFeature&typeNames={s}&srsName=EPSG:4326&outputFormat=csv&exceptions=application/json&cql_filter={%}", .{ table, std.Uri.Component{ .raw = filter } }), 8 << 20);
+        try roads.parse(b, &out, np.world);
+    }
+    if (out.items.len == 0) return error.NoTraffic;
+    emit(roads.Roads{ .t = t, .p = out.items });
 }

@@ -2176,7 +2176,7 @@ fn hud(cv: *gfx.Canvas, v: [4]f32, u: f32, t: f32, eye: [3]f32, at: [3]f32, nigh
     if (n_bldg == 0 and n_queue == 0) _ = cv.text(mid, v[1] + v[3] / 2, 14 * u, DIM, if (pid > 0) "PLATEAU の建物を読み込み中(初回は 1km 四方ごとに数十秒)" else "ame-city を起動できません", .{ .alignment = .center });
     // 操作と出典
     if (panel > 0.02) _ = cv.text(mid, cy + 42 * u, 10 * u, DIM.alpha(panel), "ドラッグで移動 · 右ドラッグで回転 · ホイールで寄る", .{ .alignment = .center });
-    _ = cv.text(xr, bot - 10 * u, 9 * u, DIM, "3D都市モデル: 国土交通省 PLATEAU · 道路/線路 © OpenStreetMap contributors · 運行: 公共交通オープンデータセンター · 交通量: JARTIC · 航空機: adsb.lol · 天気: Open-Meteo", .{ .alignment = .right });
+    _ = cv.text(xr, bot - 10 * u, 9 * u, DIM, "3D都市モデル: 国土交通省 PLATEAU · 道路/線路 © OpenStreetMap contributors · 運行: 公共交通オープンデータセンター · 交通量: 交通量 API(国土交通省)の参考値を加工(内容の保証なし) · 航空機: adsb.lol · 天気: Open-Meteo", .{ .alignment = .right });
 }
 var n_shown: f32 = 0;
 
