@@ -12,6 +12,14 @@ pub const Style = enum {
     curtain,
     /// 体をぐるりと囲む、とげの立つ透明な磁性流体の輪
     ferro,
+    /// 足元から噴き上がり、外へ弧を描いて落ちる水の膜
+    fountain,
+    /// 音の高さごとに伸び縮みする、56 本の噴き上げ
+    jets,
+    /// 隣へ跳んで交差し、編み目の冠になる水
+    arches,
+    /// 体のまわりを、らせんに昇る水
+    vortex,
     /// 腰の傾いた輪と、頭の後ろの光の輪
     halo,
     off,
@@ -25,6 +33,10 @@ pub const Style = enum {
             .bloom => "水の輪",
             .curtain => "光の幕",
             .ferro => "磁性流体",
+            .fountain => "噴水の傘",
+            .jets => "噴水の柱",
+            .arches => "噴水のアーチ",
+            .vortex => "噴水の渦",
             .halo => "光の環",
             .off => "オフ",
         };
@@ -134,6 +146,9 @@ test "拍: 無音に戻ると消え、値は 0 … 1 に収まる" {
 }
 
 test "種類: 順に回って戻る" {
-    try t_.expectEqual(Style.off, Style.bloom.next().next().next().next());
+    // 次へ、次へ、で全部を回って最後にオフ
+    var x = Style.bloom;
+    for (1..std.enums.values(Style).len) |_| x = x.next();
+    try t_.expectEqual(Style.off, x);
     try t_.expectEqual(Style.bloom, Style.off.next());
 }

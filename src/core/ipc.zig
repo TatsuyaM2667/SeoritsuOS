@@ -449,7 +449,7 @@ fn handle(app: *App, line: []const u8, out: []u8) []const u8 {
         // 3D のキャラクター(PMX)を常駐させるワークスペース: character <モデルの .pmx> / off
         // (設定の character { model … } があればそちらが優先)
         const character = @import("../desktop/character.zig");
-        if (arg.len == 0) return "error: character <xxx.pmx | xxx.vrm> | off | pick | drum [spin|back|press|flip|tap|type|pluck|pull|chord|beat|calm|open] | event <出来事> | motion <xxx.vmd>|off | camera on|off|toggle | visualizer bloom|curtain|ferro|halo|off|next|default | act <コマンド行> | task begin <何を> | task end <終了コード> | ai begin|think|ask|done|end";
+        if (arg.len == 0) return "error: character <xxx.pmx | xxx.vrm> | off | pick | drum [spin|back|press|flip|tap|type|pluck|pull|chord|beat|calm|open] | event <出来事> | motion <xxx.vmd>|off | camera on|off|toggle | visualizer bloom|curtain|ferro|fountain|jets|arches|vortex|halo|off|next|default | act <コマンド行> | task begin <何を> | task end <終了コード> | ai begin|think|ask|done|end";
         // 秘書: 長く走る仕事の始まりと終わり(ターミナルの zsh が送る。ほかの道具からも使える)
         if (eq(u8, arg, "pick")) {
             app.charpick.toggle();
@@ -487,7 +487,7 @@ fn handle(app: *App, line: []const u8, out: []u8) []const u8 {
             const p = std.mem.trim(u8, rest[10..], " ");
             if (p.len == 0) return @tagName(vis.style(app));
             vis.choose(if (eq(u8, p, "default")) null else if (eq(u8, p, "next")) vis.style(app).next() else std.meta.stringToEnum(Style, p) orelse
-                return "error: character visualizer bloom(水の輪)|curtain(光の幕)|ferro(磁性流体)|halo(光の環)|off|next|default(設定に戻す)");
+                return "error: character visualizer bloom(水の輪)|curtain(光の幕)|ferro(磁性流体)|fountain(噴水の傘)|jets(噴水の柱)|arches(噴水のアーチ)|vortex(噴水の渦)|halo(光の環)|off|next|default(設定に戻す)");
             return @tagName(vis.style(app));
         }
         // 端末の今のフォルダはタブで区切って前に付ける(zsh が送る。無ければ窓は出さない): act [<フォルダ>\t]<コマンド行>

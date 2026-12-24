@@ -8,6 +8,7 @@ const std = @import("std");
 const c = @import("../c.zig");
 const gfx = @import("../gfx/gfx.zig");
 const pmx = @import("ame-character").pmx;
+const modelfile = @import("modelfile.zig");
 const lib = @import("ame_lib");
 
 const log = std.log.scoped(.scene);
@@ -291,16 +292,14 @@ pub fn drawMotion(t: f32, w: c_int, h: c_int, depth: c.GLuint, vp: ?[16]f32) voi
 }
 
 fn loadTex(dir: []const u8, rel: []const u8, max: c_int) c.GLuint {
-    const character = @import("character.zig");
     var rb: [1024]u8 = undefined;
-    const p = character.resolve(dir, rel, &rb) orelse {
+    const p = modelfile.resolve(dir, rel, &rb) orelse {
         log.info("テクスチャが見つかりません: {s}", .{rel});
         return 0;
     };
     var tw: c_int = 0;
     var th: c_int = 0;
-    var tn: c_int = 0;
-    const px = c.stbi_load(p.ptr, &tw, &th, &tn, 4) orelse return 0;
+    const px = modelfile.loadImage(p, &tw, &th) orelse return 0;
     defer c.stbi_image_free(px);
     while (tw > max or th > max) lib.pixels.halveInPlace(px, &tw, &th);
     const t = gfx.uploadImage(px, tw, th);
@@ -398,7 +397,7 @@ const Stage = struct {
     fn load(path_in: []const u8, max: c_int) ?Stage {
         var pb: [1024]u8 = undefined;
         const path = findPmx(path_in, &pb) orelse return null;
-        const data = std.fs.cwd().readFileAlloc(a, path, 512 << 20) catch |e| {
+        const data = modelfile.read(a, path) catch |e| {
             log.warn("{s} を読めません: {s}", .{ path, @errorName(e) });
             return null;
         };

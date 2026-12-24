@@ -23,7 +23,7 @@ const arms = @import("arms.zig");
 const sway = @import("sway.zig");
 const pv = @import("pv.zig");
 const sys = @import("../platform/sys.zig");
-const sjis = @import("../platform/sjis.zig");
+const modelfile = @import("modelfile.zig");
 const ach = @import("ame-character");
 const pmx = ach.pmx;
 const vmdcam = lib.vmdcam;
@@ -130,35 +130,6 @@ const Loaded = struct {
     images: []Image,
 };
 
-/// Windows 流のテクスチャの道(\ 区切り・大文字小文字を区別しない)を、このモデルのフォルダから探す
-pub fn resolve(dir: []const u8, rel: []const u8, buf: []u8) ?[:0]const u8 {
-    var cur = std.fmt.bufPrint(buf, "{s}", .{dir}) catch return null;
-    var it = std.mem.tokenizeAny(u8, rel, "\\/");
-    while (it.next()) |part| {
-        const base_len = cur.len;
-        const p = std.fmt.bufPrint(buf[base_len..], "/{s}", .{part}) catch return null;
-        cur = buf[0 .. base_len + p.len];
-        std.fs.cwd().access(cur, .{}) catch {
-            // 大文字小文字だけ違う名前・名前を変換せずに展開した zip の Shift-JIS(日本)・GBK(中国)のバイトの名前を探す
-            var d = std.fs.cwd().openDir(buf[0..base_len], .{ .iterate = true }) catch return null;
-            defer d.close();
-            var di = d.iterate();
-            const found = while (di.next() catch null) |ent| {
-                if (std.ascii.eqlIgnoreCase(ent.name, part)) break ent.name;
-                if (std.unicode.utf8ValidateSlice(ent.name)) continue;
-                var db: [512]u8 = undefined;
-                if (sjis.decode("SHIFT_JIS", ent.name, &db)) |x| if (std.ascii.eqlIgnoreCase(x, part)) break ent.name;
-                if (sjis.decode("GBK", ent.name, &db)) |x| if (std.ascii.eqlIgnoreCase(x, part)) break ent.name;
-            } else return null;
-            const q = std.fmt.bufPrint(buf[base_len..], "/{s}", .{found}) catch return null;
-            cur = buf[0 .. base_len + q.len];
-        };
-    }
-    if (cur.len >= buf.len) return null;
-    buf[cur.len] = 0;
-    return buf[0..cur.len :0];
-}
-
 fn loadThread(s: *State, path: []u8, max_tex: c_int) void {
     defer ca.free(path);
     const res = loadAll(path, max_tex) catch |e| {
@@ -177,7 +148,7 @@ fn drawn(m: *const pmx.Model, ti: usize) bool {
 }
 
 fn loadAll(path: []const u8, max_tex: c_int) !*Loaded {
-    const data = try std.fs.cwd().readFileAlloc(ca, path, 512 << 20);
+    const data = try modelfile.read(ca, path);
     defer ca.free(data);
     // VRM・glTF のバイナリ(.vrm・.glb)は、PMX と同じ形に直して読む。テクスチャはファイルの中に埋め込まれている
     const gltf = std.ascii.endsWithIgnoreCase(path, ".vrm") or std.ascii.endsWithIgnoreCase(path, ".glb");
@@ -214,11 +185,11 @@ fn loadAll(path: []const u8, max_tex: c_int) !*Loaded {
             continue;
         }
         var pb: [1024]u8 = undefined;
-        const p = resolve(dir, rel, &pb) orelse {
+        const p = modelfile.resolve(dir, rel, &pb) orelse {
             log.info("テクスチャが見つかりません: {s}", .{rel});
             continue;
         };
-        const px = c.stbi_load(p.ptr, &w, &h, &n, 4) orelse {
+        const px = modelfile.loadImage(p, &w, &h) orelse {
             log.info("テクスチャを読めません: {s}", .{rel});
             continue;
         };

@@ -193,6 +193,18 @@ pub fn build(b: *std.Build) void {
     iwato.linkSystemLibrary("xkbcommon");
     b.installArtifact(iwato);
 
+    // --- キャラクター・ステージを縮める道具(ame-pack。libwebp と libzstd は実行時に開く。src/pack_main.zig)---
+    const pack = b.addExecutable(.{ .name = "ame-pack", .root_source_file = b.path("src/pack_main.zig"), .target = target, .optimize = optimize, .strip = strip });
+    const pack_t = b.addTest(.{ .name = "pack-test", .root_source_file = b.path("src/pack_main.zig"), .target = target, .optimize = optimize });
+    for ([_]*std.Build.Step.Compile{ pack, pack_t }) |x| {
+        x.root_module.addImport("ame_lib", lib_mod);
+        x.root_module.addImport("ame-character", char_dep.module("ame-character"));
+        x.addIncludePath(b.path("third_party"));
+        x.addCSourceFile(.{ .file = b.path("third_party/stb_image_impl.c"), .flags = &.{ "-O2", "-fno-sanitize=undefined" } });
+        x.linkLibC();
+    }
+    b.installArtifact(pack);
+
     // --- 制御CLI(libc のみ。軽量に保つ) ---
     const ctl = b.addExecutable(.{
         .name = "ame-ctl",
@@ -378,6 +390,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addFmt(.{ .paths = &.{ "src", "tools", "widgets", "site/src", "site/gen", "build.zig" }, .check = true }).step);
     test_step.dependOn(&b.addRunArtifact(tests).step);
     // 部品(src/lib)のテスト。名前付きのモジュールのテストは読み込む側からは走らないので、別に走らせる
+    test_step.dependOn(&b.addRunArtifact(pack_t).step);
     const lt = b.addTest(.{ .root_source_file = b.path("src/lib/lib.zig"), .target = target, .optimize = optimize });
     lt.linkLibC();
     test_step.dependOn(&b.addRunArtifact(lt).step);

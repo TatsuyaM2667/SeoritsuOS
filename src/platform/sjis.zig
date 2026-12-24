@@ -1,6 +1,6 @@
 // Shift-JIS(MMD のモーションの骨の名前)→ UTF-8。libc の iconv(musl・FreeBSD とも SHIFT_JIS を持つ)
 const std = @import("std");
-const c = @import("../c.zig");
+const c = @cImport(@cInclude("iconv.h"));
 
 /// a で確保して返す。15 バイトで切れて最後の 1 文字が半分のときは、その半分を落とす
 pub fn toUtf8(a: std.mem.Allocator, in: []const u8) ![]u8 {
