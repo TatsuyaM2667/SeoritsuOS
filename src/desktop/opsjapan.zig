@@ -2,12 +2,16 @@
 // 地形と境界は ame-nippon が用意したファイルを読む(この画面の間だけ動かす)。計算は lib/nippon.zig。
 // 地形はタイルごとに 1 枚の標高のテクスチャで、頂点シェーダが格子を持ち上げる(遠いタイルほど粗い格子)。
 // 触るとその視点のまま止まり、15 秒触らないとまた巡る。
+// 出来事: 気象庁の警報・地震・津波・噴火(ame-nippon の live)と、緊急地震速報(opshazard の P2P地震情報)。
+// 重い順に、まだ見ていないものから巡り、緊急のものは割り込む。文は気象庁のまま出し、輪・柱・噴煙・津波の壁は「イメージ」と断る。
 const std = @import("std");
 const c = @import("../c.zig");
 const gfx = @import("../gfx/gfx.zig");
 const Color = @import("../gfx/anim.zig").Color;
 const sys = @import("../platform/sys.zig");
 const np = @import("ame_lib").nippon;
+const jma = @import("ame_lib").jma;
+const hz = @import("opshazard.zig");
 const App = @import("../core/app.zig").App;
 const surface = @import("../core/surface.zig");
 const city = @import("opscity.zig");
@@ -30,8 +34,12 @@ pub fn setOn(app: *App, v: bool) void {
         city.loadCities();
         cam = overview;
         dist_target = cam.dist;
-        fly = .{};
-        stop_i = 0;
+        // まず全体を 5 秒見せてから、出来事へ
+        fly = .{ .on = true, .staying = true, .el = STAY - 5 };
+        cur = OVERVIEW;
+        visits.clearRetainingCapacity();
+        first = true;
+        next_build = 0;
         user_t = -100;
         note_len = 0;
         load_i = 0;
@@ -53,8 +61,8 @@ pub fn setOn(app: *App, v: bool) void {
 
 var fd: c_int = -1;
 var pid: c_int = 0;
-var buf: [8192]u8 = undefined;
-var blen: usize = 0;
+/// 行の途中まで(live の行は、大きな地震で数十 KB になる)
+var inbuf: std.ArrayListUnmanaged(u8) = .{};
 /// 地形を取っている間の進み(取り終わったら 0)
 var load_i: u32 = 0;
 var load_n: u32 = 1;
@@ -69,26 +77,37 @@ fn stopReader(app: *App) void {
     }
     if (pid > 0) _ = c.kill(pid, c.SIGTERM);
     pid = 0;
-    blen = 0;
+    inbuf.clearAndFree(ca);
 }
 
 fn onRead(ctx: *anyopaque, f: c_int, _: u32) void {
     const app: *App = @ptrCast(@alignCast(ctx));
-    const n = c.read(f, buf[blen..].ptr, buf.len - blen);
+    var tmp: [32768]u8 = undefined;
+    const n = c.read(f, &tmp, tmp.len);
     if (n <= 0) {
         if (n < 0 and std.c._errno().* == @intFromEnum(std.posix.E.AGAIN)) return;
         return stopReader(app);
     }
-    blen += @intCast(n);
-    while (std.mem.indexOfScalar(u8, buf[0..blen], '\n')) |e| {
-        handle(buf[0..e]);
-        std.mem.copyForwards(u8, buf[0 .. blen - e - 1], buf[e + 1 .. blen]);
-        blen -= e + 1;
-    }
-    if (blen == buf.len) blen = 0;
+    if (inbuf.items.len > 8 << 20) inbuf.clearRetainingCapacity();
+    inbuf.appendSlice(ca, tmp[0..@intCast(n)]) catch return;
+    var at: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, inbuf.items, at, '\n')) |e| : (at = e + 1) handle(inbuf.items[at..e]);
+    std.mem.copyForwards(u8, inbuf.items, inbuf.items[at..]);
+    inbuf.shrinkRetainingCapacity(inbuf.items.len - at);
 }
 
 fn handle(line: []const u8) void {
+    if (std.mem.startsWith(u8, line, "{\"k\":\"live\"")) {
+        // 新しいものが読めてから、古いものを捨てる
+        var na = std.heap.ArenaAllocator.init(ca);
+        const v = std.json.parseFromSliceLeaky(jma.Live, na.allocator(), line, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return na.deinit();
+        if (live_ar) |*o| o.deinit();
+        live_ar = na;
+        live = v;
+        live_new = true;
+        next_build = 0;
+        return;
+    }
     const Line = struct { k: []const u8, path: []const u8 = "", i: u32 = 0, n: u32 = 1, s: []const u8 = "" };
     const p = std.json.parseFromSlice(Line, ca, line, .{ .ignore_unknown_fields = true }) catch return;
     defer p.deinit();
@@ -106,12 +125,25 @@ fn handle(line: []const u8) void {
             geo = b;
             geo_new = true;
         } else ca.free(b);
+        if (reg == null) reg = beside(v.path, "reg.bin");
+        if (coast.len == 0) if (beside(v.path, "coast.bin")) |cb| {
+            if (cb.len % @sizeOf(np.Coast) == 0) coast = cb else ca.free(cb);
+        };
+        live_new = true;
+        next_build = 0;
     } else if (std.mem.eql(u8, v.k, "load")) {
         load_i = @max(load_i, v.i);
         load_n = @max(v.n, 1);
     } else if (std.mem.eql(u8, v.k, "err")) {
         note_len = (std.fmt.bufPrint(&note, "地形を取れません({s})。1 分後にやり直します", .{v.s[0..@min(v.s.len, 20)]}) catch "").len;
     }
+}
+
+/// geo.bin の隣のファイル
+fn beside(path: []const u8, name: []const u8) ?[]u8 {
+    var d = std.fs.cwd().openDir(std.fs.path.dirname(path) orelse return null, .{}) catch return null;
+    defer d.close();
+    return d.readFileAlloc(ca, name, 32 << 20) catch null;
 }
 
 // ---------------------------------------------------------------------------
@@ -233,12 +265,38 @@ const VS_LAND =
     \\  gl_Position = u_vp * vec4(v_p, 1.0);
     \\}
 ;
+/// 地面と海に沿って広がる輪(地震の波)
+const RINGS = "\n" ++
+    \\uniform vec4 u_rg[4]; // 中心(km)・半径(km)・強さ
+    \\uniform vec3 u_rc[4]; uniform float u_rw;
+    \\vec3 rings(vec2 p){
+    \\  vec3 c = vec3(0.0);
+    \\  for (int i = 0; i < 4; i++) {
+    \\    float d = (length(p - u_rg[i].xy) - u_rg[i].z) / u_rw;
+    \\    c += u_rc[i] * u_rg[i].w * (exp(-d * d) + 0.22 * step(d, 0.0) * exp(min(d, 0.0) * 0.12));
+    \\  }
+    \\  return c;
+    \\}
+++ "\n";
+
 const FS_LAND =
     \\#version 300 es
     \\precision highp float; precision highp sampler2DArray;
     \\in vec2 v_uv; in vec3 v_p;
     \\uniform sampler2DArray u_h; uniform vec4 u_t; uniform vec3 u_eye; uniform vec3 u_sky; uniform float u_fog; uniform float u_iso;
+    \\uniform highp usampler2DArray u_r; uniform sampler2D u_pal; uniform float u_time;
     \\out vec4 o;
+++ RINGS ++
+    \\// 地域の色(格子 4 つをなめらかに混ぜる)
+    \\vec4 area(vec2 q){
+    \\  ivec2 i = ivec2(floor(q)); vec2 f = fract(q); vec4 s = vec4(0.0);
+    \\  for (int k = 0; k < 4; k++) {
+    \\    ivec2 d = ivec2(k & 1, k >> 1);
+    \\    uint id = texelFetch(u_r, ivec3(clamp(i + d, 0, 255), int(u_t.w)), 0).r;
+    \\    s += texelFetch(u_pal, ivec2(int(id), 0), 0) * (d.x == 1 ? f.x : 1.0 - f.x) * (d.y == 1 ? f.y : 1.0 - f.y);
+    \\  }
+    \\  return s;
+    \\}
     \\float H(vec2 d){ return max(texture(u_h, vec3(v_uv + d / 257.0, u_t.w)).r, 0.0); }
     \\void main(){
     \\  float h = texture(u_h, vec3(v_uv, u_t.w)).r;
@@ -259,6 +317,11 @@ const FS_LAND =
     \\  // 海岸線。寝かせて見る遠くの低い土地まで線になるので、そこでは弱める
     \\  float face = abs(normalize(v_p - u_eye).y);
     \\  col += vec3(1.0, 0.56, 0.26) * (1.0 - smoothstep(0.6, 1.8, h / fw)) * mix(0.18, 0.85, smoothstep(0.10, 0.42, face));
+    \\  // 警報の出ている地域。重いものは明滅
+    \\  vec4 w = area(v_uv * 257.0 - 1.0);
+    \\  w.a *= w.a > 0.55 ? 0.78 + 0.22 * sin(u_time * 3.0) : 1.0;
+    \\  col = mix(col, w.rgb * (0.16 + 0.9 * key + 0.5 * rim + 0.35 * line), w.a) + w.rgb * w.a * 0.05;
+    \\  col += rings(v_p.xz);
     \\  o = vec4(mix(col, u_sky, clamp((length(v_p - u_eye) * u_fog - 0.35) * 1.2, 0.0, 1.0)), 1.0);
     \\}
 ;
@@ -281,6 +344,7 @@ const FS_SEA =
     \\uniform vec4 u_g; // 経度 = x + y * 東、緯度の元 = z + w * 南
     \\uniform vec2 u_c; uniform vec3 u_eye; uniform vec3 u_sky; uniform float u_fog; uniform float u_time; uniform float u_dist;
     \\out vec4 o;
+++ RINGS ++
     \\float grid(vec2 g){ vec2 f = max(fwidth(g), 1e-5), a = abs(fract(g + 0.5) - 0.5) / f; return (1.0 - smoothstep(0.3, 1.3, min(a.x, a.y))) * (1.0 - smoothstep(0.1, 0.35, max(f.x, f.y))); }
     \\void main(){
     \\  float m = u_g.z + u_g.w * v_p.z;
@@ -290,6 +354,7 @@ const FS_SEA =
     \\  // 見ている所から広がる走査の輪
     \\  float r = length(v_p.xz - u_c), w = u_dist * 0.012;
     \\  col += vec3(1.0, 0.25, 0.06) * exp(-abs(r - mod(u_time * 0.16, 1.4) * u_dist) / w) * 0.16;
+    \\  col += rings(v_p.xz);
     \\  o = vec4(mix(col, u_sky, clamp((length(v_p - u_eye) * u_fog - 0.35) * 1.2, 0.0, 1.0)), 1.0);
     \\}
 ;
@@ -317,6 +382,40 @@ const FS_LINE =
     \\void main(){ o = vec4(v_c.rgb * v_c.a, v_c.a); }
 ;
 
+/// 津波予報の出ている海岸の、光の壁: 位置(km)・上端なら 1・段階
+const VS_WALL =
+    \\#version 300 es
+    \\precision highp float;
+    \\layout(location=0) in vec4 a_p;
+    \\uniform mat4 u_vp; uniform vec2 u_c; uniform float u_dist; uniform float u_time;
+    \\out vec4 v_c;
+    \\void main(){
+    \\  vec2 d = a_p.xy - u_c;
+    \\  float s = 0.75 + 0.25 * sin(u_time * 2.2 - length(d) * 6.0 / u_dist);
+    \\  gl_Position = u_vp * vec4(a_p.x, a_p.z * u_dist * (0.018 + 0.014 * a_p.w) * s - dot(d, d) / 12742.0, a_p.y, 1.0);
+    \\  // 注意報 = 黄、警報 = 赤、大津波警報 = 紫(気象庁の色分けに合わせる)、若干の海面変動 = 水色
+    \\  vec3 k = a_p.w > 2.5 ? vec3(0.85, 0.12, 1.0) : a_p.w > 1.5 ? vec3(1.0, 0.10, 0.08) : a_p.w > 0.5 ? vec3(1.0, 0.80, 0.10) : vec3(0.25, 0.75, 0.95);
+    \\  v_c = vec4(k, (1.0 - a_p.z) * (a_p.w > 0.5 ? 0.6 : 0.3));
+    \\}
+;
+/// 噴煙(決まった動きの点。本物の広がりではない)
+const VS_PLUME =
+    \\#version 300 es
+    \\precision highp float;
+    \\uniform mat4 u_vp; uniform vec3 u_o; uniform float u_time; uniform float u_px; uniform float u_size;
+    \\out vec4 v_c;
+    \\void main(){
+    \\  float i = float(gl_VertexID), a = i * 2.39996, l = fract(i * 0.61803 + u_time * 0.055);
+    \\  float r = (0.05 + 0.34 * l * l + 0.10 * l) * sqrt(fract(i * 0.7548));
+    \\  vec3 p = u_o + u_size * vec3(cos(a + l * 2.0) * r + 0.35 * l * l, l, sin(a + l * 2.0) * r);
+    \\  gl_Position = u_vp * vec4(p, 1.0);
+    \\  v_c = vec4(mix(vec3(1.0, 0.34, 0.08), vec3(0.30, 0.22, 0.19), smoothstep(0.0, 0.40, l)), 0.16 * min(l * 12.0, 1.0) * (1.0 - l));
+    \\  gl_PointSize = clamp(u_px * u_size * (0.10 + 0.32 * l) / gl_Position.w, 2.0, 90.0);
+    \\}
+;
+
+var prog_wall: c.GLuint = 0;
+var prog_plume: c.GLuint = 0;
 var prog_land: c.GLuint = 0;
 var prog_sea: c.GLuint = 0;
 var prog_line: c.GLuint = 0;
@@ -330,6 +429,15 @@ var grids = [_]Grid{ .{ .n = 256 }, .{ .n = 128 }, .{ .n = 64 } };
 const Buf = struct { vao: c.GLuint = 0, vbo: c.GLuint = 0, n: c_int = 0 };
 var lines: Buf = .{};
 var lights: Buf = .{};
+/// 市区町村の震度(柱と、その先の点)と、津波の壁
+var bars: Buf = .{};
+var dots: Buf = .{};
+var walls: Buf = .{};
+/// 地域の格子(タイルごとに 1 枚)と、地域の番号 → 色
+var reg: ?[]u8 = null;
+var reg_tex: c.GLuint = 0;
+var pal_tex: c.GLuint = 0;
+var coast: []u8 = &.{};
 var geo: ?[]u8 = null;
 var geo_new = false;
 
@@ -339,8 +447,10 @@ fn initGL() bool {
     prog_sea = gfx.program(VS_SEA, FS_SEA) catch 0;
     prog_line = gfx.program(VS_MARK, FS_LINE) catch 0;
     prog_light = gfx.program(VS_MARK, city.FS_P) catch 0;
+    prog_wall = gfx.program(VS_WALL, FS_LINE) catch 0;
+    prog_plume = gfx.program(VS_PLUME, city.FS_P) catch 0;
     prog_land = gfx.program(VS_LAND, FS_LAND) catch 0;
-    if (prog_sea == 0 or prog_line == 0 or prog_light == 0 or prog_land == 0) {
+    if (prog_wall == 0 or prog_plume == 0 or prog_sea == 0 or prog_line == 0 or prog_light == 0 or prog_land == 0) {
         gl_failed = true;
         prog_land = 0;
         return false;
@@ -432,9 +542,21 @@ fn freeAll() void {
     low_at = .{null} ** low_at.len;
     n_tiles = 0;
     n_up = 0;
-    if (tex != 0) c.glDeleteTextures(1, &tex);
-    tex = 0;
-    for ([_]*Buf{ &lines, &lights }) |b| {
+    for ([_]*c.GLuint{ &tex, &reg_tex, &pal_tex }) |x| {
+        if (x.* != 0) c.glDeleteTextures(1, x);
+        x.* = 0;
+    }
+    if (reg) |b| ca.free(b);
+    reg = null;
+    if (coast.len > 0) ca.free(coast);
+    coast = &.{};
+    if (live_ar) |*a| a.deinit();
+    live_ar = null;
+    live = .{};
+    if (item_ar) |*a| a.deinit();
+    item_ar = null;
+    items = &.{};
+    for ([_]*Buf{ &lines, &lights, &bars, &dots, &walls }) |b| {
         if (b.vao != 0) {
             c.glDeleteVertexArrays(1, &b.vao);
             c.glDeleteBuffers(1, &b.vbo);
@@ -449,7 +571,7 @@ fn freeAll() void {
         }
         g.* = .{ .n = g.n };
     }
-    for ([_]*c.GLuint{ &prog_land, &prog_sea, &prog_line, &prog_light }) |p| {
+    for ([_]*c.GLuint{ &prog_land, &prog_sea, &prog_line, &prog_light, &prog_wall, &prog_plume }) |p| {
         if (p.* != 0) c.glDeleteProgram(p.*);
         p.* = 0;
     }
@@ -460,24 +582,22 @@ fn freeAll() void {
 // 巡る所とカメラ
 // ---------------------------------------------------------------------------
 
-/// 出来事の無いときに巡る所(北から南へ)。標高は m
-const Stop = struct { name: []const u8, lat: f64, lon: f64, h: f32 };
-const stops = [_]Stop{
+/// 出来事の少ないときに巡る所。標高は m
+const Place = struct { name: []const u8, lat: f64, lon: f64, h: f32 };
+const places = [_]Place{
     .{ .name = "十勝岳", .lat = 43.418, .lon = 142.686, .h = 2077 },
     .{ .name = "有珠山", .lat = 42.544, .lon = 140.839, .h = 733 },
     .{ .name = "岩手山", .lat = 39.853, .lon = 141.001, .h = 2038 },
     .{ .name = "磐梯山", .lat = 37.601, .lon = 140.072, .h = 1816 },
     .{ .name = "浅間山", .lat = 36.406, .lon = 138.523, .h = 2568 },
     .{ .name = "富士山", .lat = 35.361, .lon = 138.727, .h = 3776 },
-    .{ .name = "伊豆大島 三原山", .lat = 34.724, .lon = 139.394, .h = 758 },
+    .{ .name = "伊豆大島", .lat = 34.724, .lon = 139.394, .h = 758 },
     .{ .name = "御嶽山", .lat = 35.893, .lon = 137.480, .h = 3067 },
     .{ .name = "阿蘇山", .lat = 32.884, .lon = 131.104, .h = 1592 },
     .{ .name = "雲仙岳", .lat = 32.761, .lon = 130.299, .h = 1483 },
     .{ .name = "桜島", .lat = 31.593, .lon = 130.657, .h = 1117 },
     .{ .name = "諏訪之瀬島", .lat = 29.638, .lon = 129.714, .h = 796 },
 };
-/// stops のどこか。stops.len = 全体を見渡す
-var stop_i: usize = 0;
 const overview = np.View{ .p = .{ 60, 60 }, .dist = 2300, .yaw = 0.12, .pitch = 0.98 };
 /// 1 か所で止まって見せる秒
 const STAY = 14;
@@ -497,16 +617,336 @@ var panel: f32 = 1;
 var panel_t: f32 = -100;
 var panel_step: f32 = 0;
 
-fn viewOf(i: usize) np.View {
-    if (i >= stops.len) return overview;
-    const s = stops[i];
-    // 来た向きと少しずつ違う方から見る
-    return .{ .p = np.world(s.lat, s.lon), .dist = 82, .yaw = @mod(0.5 + @as(f32, @floatFromInt(i)) * 0.7, 2.4) - 1.2, .pitch = 0.40 };
+/// 巡る先 1 つ。文は items の arena か live の arena か、決まった文字列
+const Kind = enum { all, place, volcano, quake, warn, erupt, tsunami, eew };
+const Item = struct {
+    kind: Kind,
+    name: []const u8,
+    /// 名前の下の赤い行(気象庁の文のまま)と、その下の細かい行
+    sub: []const u8 = "",
+    info: []const u8 = "",
+    p: [2]f32,
+    /// 標高(m。火山だけ)
+    h: f32 = 0,
+    dist: f32 = 82,
+    pitch: f32 = 0.40,
+    pri: u8,
+    t: i64 = 0,
+    key: u64,
+    /// 届いたら、巡回に割り込む
+    cut: bool = false,
+    /// live の中の何番目か(地震・噴火)
+    i: u16 = 0,
+
+    fn view(it: Item) np.View {
+        // 所ごとに違う向きから見る
+        return if (it.kind == .all) overview else .{ .p = it.p, .dist = it.dist, .yaw = @as(f32, @floatFromInt(it.key % 97)) / 97 * 2.2 - 1.1, .pitch = it.pitch };
+    }
+};
+const OVERVIEW = Item{ .kind = .all, .name = "日本列島", .p = overview.p, .pri = 5, .key = 1 };
+
+var live_ar: ?std.heap.ArenaAllocator = null;
+var live: jma.Live = .{};
+/// 地図の色と柱を作り直す
+var live_new = false;
+var item_ar: ?std.heap.ArenaAllocator = null;
+/// 重い順・新しい順
+var items: []Item = &.{};
+var cur: Item = OVERVIEW;
+/// 見た回数(少ないものから巡る)。割り込んだものは cut_seen
+var visits = std.AutoHashMap(u64, u16).init(ca);
+var cut_seen = std.AutoHashMap(u64, void).init(ca);
+var first = true;
+var next_build: f32 = 0;
+var hz_rev: u32 = 0;
+/// 緊急の知らせの帯を出しておく時刻まで
+var banner_t: f32 = -1;
+var banner: [200]u8 = undefined;
+var banner_len: usize = 0;
+var banner_key: u64 = 0;
+
+fn keyOf(kind: Kind, s: []const u8, n: i64) u64 {
+    return std.hash.Wyhash.hash(@as(u64, @intFromEnum(kind)) << 32 ^ @as(u64, @bitCast(n)), s) | 2;
+}
+
+/// live と緊急地震速報から、巡る先の一覧を作り直す
+fn build(app: *App, t: f32) void {
+    const now = std.time.timestamp();
+    var na = std.heap.ArenaAllocator.init(ca);
+    collect(na.allocator(), now) catch {
+        na.deinit();
+        next_build = t + 5;
+        return;
+    };
+    if (item_ar) |*o| o.deinit();
+    item_ar = na;
+    next_build = t + 20;
+    // 今の所の文も、新しい方へつなぎ替える(無くなっていたら次へ)
+    for (items) |it| {
+        if (it.key == cur.key) {
+            cur = it;
+            break;
+        }
+    } else {
+        cur = pick();
+        fly.on = false;
+    }
+    // 割り込み: 初めて見る緊急のもののうち、いちばん重いもの
+    var hot: ?Item = null;
+    for (items) |it| if (it.cut and !cut_seen.contains(it.key)) {
+        cut_seen.put(it.key, {}) catch {};
+        if (hot == null) hot = it;
+    };
+    if (hot) |it| {
+        banner_len = (std.fmt.bufPrint(&banner, "{s}  {s}  {s}", .{ kindName(it.kind), it.name, it.sub }) catch banner[0..0]).len;
+        banner_t = t + 30;
+        banner_key = it.key;
+        // 自分で動かしている最中は、帯だけ出して視点は奪わない
+        if (!first and !app.cfg.reduce_motion and drag == 0 and t - user_t > 5) goTo(it);
+    }
+    first = false;
+}
+
+fn goTo(it: Item) void {
+    cur = it;
+    fly.on = false;
+    user_t = -100;
+    live_new = true;
+    const v = visits.getOrPut(it.key) catch return;
+    v.value_ptr.* = if (v.found_existing) v.value_ptr.* +| 1 else 1;
+}
+
+/// 次に行く所: 見た回数の少ないもの、その中で重く新しいもの
+fn pick() Item {
+    var best = OVERVIEW;
+    var bv: u32 = std.math.maxInt(u32);
+    for (items) |it| {
+        if (it.key == cur.key and items.len > 1) continue;
+        const v: u32 = visits.get(it.key) orelse 0;
+        if (v < bv) {
+            bv = v;
+            best = it;
+        }
+    }
+    return best;
+}
+
+fn kindName(k: Kind) []const u8 {
+    return switch (k) {
+        .all, .place => "",
+        .volcano => "火山",
+        .quake => "地震",
+        .warn => "警報",
+        .erupt => "噴火",
+        .tsunami => "津波",
+        .eew => "緊急地震速報",
+    };
+}
+fn kindColor(k: Kind) Color {
+    return switch (k) {
+        .all, .place => DIM,
+        .volcano => AMBER,
+        .quake => Color.hex(0xff8a4a),
+        .warn, .eew => RED,
+        .erupt => ORANGE,
+        .tsunami => Color.hex(0x46c8ff),
+    };
+}
+
+/// "12/24 19:45"(日本時間)
+fn when(a: std.mem.Allocator, t: i64) ![]const u8 {
+    const e = std.time.epoch.EpochSeconds{ .secs = @intCast(@max(t + 9 * 3600, 0)) };
+    const md = e.getEpochDay().calculateYearDay().calculateMonthDay();
+    const s = e.getDaySeconds();
+    return std.fmt.allocPrint(a, "{d}/{d} {d:0>2}:{d:0>2}", .{ md.month.numeric(), md.day_index + 1, s.getHoursIntoDay(), s.getMinutesIntoHour() });
+}
+
+fn collect(a: std.mem.Allocator, now: i64) !void {
+    var out = std.ArrayList(Item).init(a);
+    // 緊急地震速報(3 分)。続報は同じ時刻なので、同じ 1 つのまま
+    for (hz.evs) |e| if (std.mem.eql(u8, e.ty, "EW") and now - e.t < 180) {
+        const sub = try std.fmt.allocPrint(a, "予想される最大震度 {s} · M{d:.1}", .{ if (e.note.len > 0) e.note else "不明", e.mag });
+        try out.append(.{ .kind = .eew, .name = try a.dupe(u8, e.name), .sub = sub, .info = try std.fmt.allocPrint(a, "{s} 発生 · 輪は P 波と S 波のおよその広がり(イメージ)", .{try when(a, e.t)}), .p = np.world(e.lat, e.lon), .dist = 520, .pitch = 0.85, .pri = 100, .t = e.t, .key = keyOf(.eew, "", e.t), .cut = true });
+    };
+    if (live.tsunami) |s| if (coastBox(s)) |b| {
+        try out.append(.{ .kind = .tsunami, .name = s.text, .sub = try tsunamiText(a, s), .info = try std.fmt.allocPrint(a, "{s} 発表 · 壁の高さはイメージ", .{try when(a, s.t)}), .p = .{ b[0], b[1] }, .dist = std.math.clamp(b[2] * 1.5, 260, 1900), .pitch = 0.80, .pri = if (s.lv >= 2) 95 else if (s.lv == 1) 70 else 35, .t = s.t, .key = keyOf(.tsunami, s.id, s.lv), .cut = s.lv >= 1 });
+    };
+    for (live.erupt, 0..) |e, i| {
+        const flash = std.mem.eql(u8, e.text, "噴火速報");
+        try out.append(.{ .kind = .erupt, .name = e.name, .sub = e.text, .info = try std.fmt.allocPrint(a, "{s} 発表 · 噴煙はイメージ", .{try when(a, e.t)}), .p = .{ e.x, e.z }, .pri = if (flash) 85 else 60, .t = e.t, .key = keyOf(.erupt, e.name, e.t), .cut = flash and now - e.t < 3600, .i = @intCast(i) });
+    }
+    for (live.warn) |w| if (w.lv >= 3) {
+        var area: []const u8 = "";
+        if (geo) |g| {
+            const names = np.readGeo(g).?.names;
+            var n: usize = 0;
+            for (w.at) |r| if (r[1] == w.lv and r[0] >= 1 and r[0] <= names.len) {
+                n += 1;
+                if (n > 3) continue;
+                const nm = &names[r[0] - 1];
+                const s = try a.dupe(u8, nm.s[0..nm.n]);
+                // 「静岡県 東部」の県名は、上の行にもう出ている
+                const short = if (std.mem.indexOfScalar(u8, s, ' ')) |x| s[x + 1 ..] else s;
+                area = try std.fmt.allocPrint(a, "{s}{s}{s}", .{ area, if (n > 1) "・" else "", short });
+            };
+            if (n > 3) area = try std.fmt.allocPrint(a, "{s} ほか", .{area});
+        }
+        try out.append(.{ .kind = .warn, .name = w.name, .sub = w.text, .info = try std.fmt.allocPrint(a, "{s} · {s} 発表", .{ area, try when(a, w.t) }), .p = .{ w.x, w.z }, .dist = 230, .pitch = 0.72, .pri = ([_]u8{ 45, 65, 90 })[@min(w.lv - 3, 2)], .t = w.t, .key = keyOf(.warn, w.name, w.lv), .cut = w.lv >= 5 });
+    };
+    var small: usize = 0;
+    for (live.quake, 0..) |q, i| {
+        // 震度 2 までは、新しいもの 4 つだけ
+        if (q.max < 3) {
+            small += 1;
+            if (small > 4) continue;
+        }
+        const dep = if (q.dep < 0) "" else if (q.dep == 0) " · ごく浅い" else try std.fmt.allocPrint(a, " · 深さ {d:.0}km", .{q.dep});
+        const mag = if (q.mag.len > 0 and std.ascii.isDigit(q.mag[0])) try std.fmt.allocPrint(a, " · M{s}", .{q.mag}) else if (q.mag.len > 0) try std.fmt.allocPrint(a, " · {s}", .{q.mag}) else "";
+        try out.append(.{ .kind = .quake, .name = q.name, .sub = try std.fmt.allocPrint(a, "最大震度 {s}{s}{s}", .{ jma.shindoName(q.max), mag, dep }), .info = try std.fmt.allocPrint(a, "{s} 発生 · 柱は市区町村の震度 · 輪はイメージ", .{try when(a, q.t)}), .p = .{ q.x, q.z }, .dist = std.math.clamp(@max(q.dep * 3.2, 150 + @as(f32, @floatFromInt(q.max)) * 30), 150, 900), .pitch = 0.55, .pri = if (q.max >= 5) 75 else if (q.max >= 3) 50 else 20, .t = q.t, .key = keyOf(.quake, q.id, 0), .cut = q.max >= 5 and now - q.t < 3600, .i = @intCast(i) });
+    }
+    vol: for (live.volcano) |v| {
+        // 噴火の知らせが出ていれば、そちらに
+        for (live.erupt) |e| if (std.math.hypot(e.x - v.x, e.z - v.z) < 12) continue :vol;
+        // 標高は、決まった所にあるものだけ
+        const h = for (places) |p| {
+            const w = np.world(p.lat, p.lon);
+            if (std.math.hypot(w[0] - v.x, w[1] - v.z) < 12) break p.h;
+        } else 0;
+        try out.append(.{ .kind = .volcano, .name = v.name, .sub = v.text, .info = try std.fmt.allocPrint(a, "{d} 年 {s} から", .{ yearOf(v.t), try when(a, v.t) }), .p = .{ v.x, v.z }, .h = h, .pri = if (v.lv >= 4) 80 else if (v.lv == 3) 40 else 30, .t = v.t, .key = keyOf(.volcano, v.name, v.lv), .cut = v.lv >= 4 and now - v.t < 3600 });
+    }
+    for (places) |p| {
+        const w = np.world(p.lat, p.lon);
+        for (out.items) |it| {
+            if ((it.kind == .volcano or it.kind == .erupt) and std.math.hypot(w[0] - it.p[0], w[1] - it.p[1]) < 12) break;
+        } else try out.append(.{ .kind = .place, .name = p.name, .p = w, .h = p.h, .pri = 10, .key = keyOf(.place, p.name, 0) });
+    }
+    try out.append(OVERVIEW);
+    std.mem.sort(Item, out.items, {}, struct {
+        fn lt(_: void, x: Item, y: Item) bool {
+            return if (x.pri != y.pri) x.pri > y.pri else x.t > y.t;
+        }
+    }.lt);
+    items = out.items;
+}
+/// 「宮城県沖の地震 · 大津波警報 1 · 津波警報 2(予報区の数)」
+fn tsunamiText(a: std.mem.Allocator, s: jma.Tsunami) ![]const u8 {
+    var o: []const u8 = try std.fmt.allocPrint(a, "{s}の地震", .{s.name});
+    var lv: u16 = 4;
+    while (lv > 0) {
+        lv -= 1;
+        var n: usize = 0;
+        for (s.at) |z| n += @intFromBool(z[1] == lv);
+        if (n > 0) o = try std.fmt.allocPrint(a, "{s} · {s} {d}", .{ o, ([_][]const u8{ "若干の海面変動", "津波注意報", "津波警報", "大津波警報" })[lv], n });
+    }
+    return std.fmt.allocPrint(a, "{s}(予報区の数)", .{o});
+}
+fn yearOf(t: i64) u16 {
+    const e = std.time.epoch.EpochSeconds{ .secs = @intCast(@max(t + 9 * 3600, 0)) };
+    return e.getEpochDay().calculateYearDay().year;
+}
+
+fn coasts() []align(1) const np.Coast {
+    return std.mem.bytesAsSlice(np.Coast, coast);
+}
+/// 津波のいちばん重い区分の海岸: 真ん中と、広がり(km)
+fn coastBox(s: jma.Tsunami) ?[3]f32 {
+    var lo = [2]f32{ 1e9, 1e9 };
+    var hi = [2]f32{ -1e9, -1e9 };
+    for (coasts()) |x| for (s.at) |z| if (z[0] == x.code and z[1] == s.lv) for (0..2) |i| {
+        lo[i] = @min(lo[i], x.a[i]);
+        hi[i] = @max(hi[i], x.a[i]);
+    };
+    if (lo[0] > hi[0]) return null;
+    return .{ (lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, std.math.hypot(hi[0] - lo[0], hi[1] - lo[1]) };
+}
+
+/// 地域の色・震度の柱・津波の壁を GPU へ
+fn makeLive() void {
+    var pal = [_][4]u8{.{ 0, 0, 0, 0 }} ** 256;
+    for (live.warn) |w| for (w.at) |r| if (r[0] < 256) {
+        pal[r[0]] = switch (r[1]) {
+            2 => .{ 255, 176, 40, 34 },
+            3 => .{ 255, 44, 20, 130 },
+            4 => .{ 196, 44, 255, 165 },
+            5 => .{ 236, 96, 255, 235 },
+            else => continue,
+        };
+    };
+    if (pal_tex == 0) c.glGenTextures(1, &pal_tex);
+    c.glBindTexture(c.GL_TEXTURE_2D, pal_tex);
+    c.glTexImage2D(c.GL_TEXTURE_2D, 0, c.GL_RGBA8, 256, 1, 0, c.GL_RGBA, c.GL_UNSIGNED_BYTE, &pal);
+    c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MIN_FILTER, c.GL_NEAREST);
+    c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MAG_FILTER, c.GL_NEAREST);
+
+    var v = std.ArrayList([4]f32).init(ca);
+    defer v.deinit();
+    var top = std.ArrayList([4]f32).init(ca);
+    defer top.deinit();
+    if (cur.kind == .quake and cur.i < live.quake.len) for (live.quake[cur.i].c) |m| {
+        const g = ground(m[0], m[1]);
+        const w = (m[2] - 1) / 8;
+        const h = g + 700 + m[2] * 1100;
+        v.appendSlice(&.{ .{ m[0], m[1], g, w }, .{ m[0], m[1], h, w } }) catch break;
+        top.append(.{ m[0], m[1], h, w }) catch break;
+    };
+    setBuf(&bars, std.mem.sliceAsBytes(v.items));
+    setBuf(&dots, std.mem.sliceAsBytes(top.items));
+
+    v.clearRetainingCapacity();
+    if (live.tsunami) |s| for (coasts()) |x| for (s.at) |z| if (z[0] == x.code) {
+        const l: f32 = @floatFromInt(z[1]);
+        const q = [4][4]f32{ .{ x.a[0], x.a[1], 0, l }, .{ x.b[0], x.b[1], 0, l }, .{ x.a[0], x.a[1], 1, l }, .{ x.b[0], x.b[1], 1, l } };
+        v.appendSlice(&.{ q[0], q[1], q[2], q[2], q[1], q[3] }) catch break;
+    };
+    setBuf(&walls, std.mem.sliceAsBytes(v.items));
+}
+
+/// 地域の格子(標高と同じ並び)
+fn makeRegions() void {
+    const b = reg orelse return;
+    defer {
+        ca.free(b);
+        reg = null;
+    }
+    const d = np.readRegions(b, n_tiles) orelse return;
+    c.glGenTextures(1, &reg_tex);
+    c.glBindTexture(c.GL_TEXTURE_2D_ARRAY, reg_tex);
+    c.glPixelStorei(c.GL_UNPACK_ALIGNMENT, 1);
+    c.glTexStorage3D(c.GL_TEXTURE_2D_ARRAY, 1, c.GL_R8UI, np.TILE, np.TILE, @intCast(n_tiles));
+    c.glTexSubImage3D(c.GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, np.TILE, np.TILE, @intCast(n_tiles), c.GL_RED_INTEGER, c.GL_UNSIGNED_BYTE, d.ptr);
+    c.glTexParameteri(c.GL_TEXTURE_2D_ARRAY, c.GL_TEXTURE_MIN_FILTER, c.GL_NEAREST);
+    c.glTexParameteri(c.GL_TEXTURE_2D_ARRAY, c.GL_TEXTURE_MAG_FILTER, c.GL_NEAREST);
+}
+
+/// 地面に沿って広がる輪。緊急地震速報は P 波(約 7km/s)と S 波(約 4km/s)、地震は 3 重の波紋
+fn setRings(pr: c.GLuint, t: f32) void {
+    var g = [_][4]f32{.{ 0, 0, 0, 0 }} ** 4;
+    var k = [_][3]f32{.{ 0, 0, 0 }} ** 4;
+    var w: f32 = 1;
+    if (cur.kind == .eew) {
+        const age = @as(f32, @floatFromInt(std.time.milliTimestamp() - cur.t * 1000)) / 1000;
+        g[0] = .{ cur.p[0], cur.p[1], age * 7, 0.7 };
+        g[1] = .{ cur.p[0], cur.p[1], age * 4, 1.1 };
+        k[0] = .{ 0.20, 0.75, 1.0 };
+        k[1] = .{ 1.0, 0.12, 0.06 };
+        w = cam.dist * 0.006;
+    } else if (cur.kind == .quake and cur.i < live.quake.len) {
+        const r = 30 + @as(f32, @floatFromInt(live.quake[cur.i].max)) * 22;
+        for (0..3) |i| {
+            const f = @mod(t * 0.16 + @as(f32, @floatFromInt(i)) / 3, 1);
+            g[i] = .{ cur.p[0], cur.p[1], f * r, (1 - f) * 0.55 };
+            k[i] = .{ 1.0, 0.36, 0.12 };
+        }
+        w = cam.dist * 0.007;
+    }
+    c.glUniform4fv(c.glGetUniformLocation(pr, "u_rg"), 4, @ptrCast(&g));
+    c.glUniform3fv(c.glGetUniformLocation(pr, "u_rc"), 4, @ptrCast(&k));
+    c.glUniform1f(c.glGetUniformLocation(pr, "u_rw"), w);
 }
 
 fn stepFly(dt: f32) void {
     if (!fly.on) {
-        fly = .{ .on = true, .from = cam, .to = viewOf(stop_i) };
+        fly = .{ .on = true, .from = cam, .to = cur.view() };
         fly.len = np.flightTime(fly.from, fly.to);
     }
     fly.el += dt;
@@ -518,10 +958,8 @@ fn stepFly(dt: f32) void {
     }
     // 着いたら、ゆっくり回り込む(着いた直後はなめらかに回り始める)
     cam.yaw += dt * 0.035 * np.smooth(fly.el / 2);
-    if (fly.el > STAY) {
-        stop_i = (stop_i + 1) % (stops.len + 1);
-        fly.on = false;
-    }
+    // 緊急地震速報が出ている間は、そこに留まる
+    if (fly.el > STAY and cur.kind != .eew) goTo(pick());
 }
 
 /// 高さの強め方: 近くでは控えめ、列島の全体では大きく(そのままだと平らに見える)
@@ -539,14 +977,12 @@ fn lift(x: f32, z: f32, h: f32, ex: f32) [3]f32 {
 // 描く
 // ---------------------------------------------------------------------------
 
-/// 札を押した: 0 = 戻る(ops.zig が処理する)、1000 + n = 巡る所
+/// 札を押した: 0 = 戻る(ops.zig が処理する)、1000 + n = 一覧の n 番目
 pub fn click(app: *App, i: usize) void {
-    if (i < 1000) return;
-    stop_i = i - 1000;
-    fly.on = false;
-    user_t = -100;
+    if (i < 1000 or i - 1000 >= items.len) return;
+    goTo(items[i - 1000]);
     if (app.cfg.reduce_motion) {
-        cam = viewOf(stop_i);
+        cam = cur.view();
         dist_target = cam.dist;
     }
 }
@@ -557,6 +993,11 @@ pub fn draw(app: *App, cv: *gfx.Canvas, area: [4]f32, u: f32, t: f32, hit: city.
     const dt = if (hold) 0 else std.math.clamp(t - last_t, 0, 0.1);
     if (!hold) last_t = t;
     area_last = area;
+    if (hz_rev != hz.rev) {
+        hz_rev = hz.rev;
+        next_build = 0;
+    }
+    if (t >= next_build) build(app, t);
     const idle = drag == 0 and t - user_t > 15;
     panel += (@as(f32, if (!idle or t - panel_t < 6) 1 else 0) - panel) * @min(std.math.clamp(t - panel_step, 0, 0.1) * 8, 1);
     panel_step = t;
@@ -578,7 +1019,11 @@ pub fn draw(app: *App, cv: *gfx.Canvas, area: [4]f32, u: f32, t: f32, hit: city.
     const vp = city.mul(city.perspective(0.8, area[2] / @max(area[3], 1), cam.dist * 0.03, cam.dist * 4 + 1500), city.lookAt(eye, at, 0));
     if (initGL()) render(cv, area, vp, eye, ex, t, hold);
 
-    if (tex != 0 and dem == null) labels(cv, vp, area, ex, u);
+    if (tex != 0 and dem == null) {
+        city.n_placed = 0;
+        marks(cv, vp, area, ex, u, t);
+        labels(cv, vp, area, ex, u);
+    }
     hud(cv, area, u, t, eye, at, app.cfg.reduce_motion);
     city.scope(cv, area, u);
     if (panel < 0.02) return;
@@ -589,8 +1034,11 @@ pub fn draw(app: *App, cv: *gfx.Canvas, area: [4]f32, u: f32, t: f32, hit: city.
     button(cv, area[0], area[1], w, 26 * u, u, "◀ 作戦空間へ戻る", false);
     hit(area[0], area[1], w, 26 * u, 0);
     var y = area[1] + 32 * u;
-    for (0..stops.len + 1) |i| {
-        button(cv, area[0], y, w, 22 * u, u, if (i < stops.len) stops[i].name else "列島の全体", i == stop_i);
+    // 一覧: 重い順。色の点が種類
+    for (items, 0..) |it, i| {
+        if (y + 22 * u > area[1] + area[3] - 40 * u) break;
+        button(cv, area[0], y, w, 22 * u, u, it.name, it.key == cur.key);
+        if (it.kind != .place and it.kind != .all) cv.rect(area[0] + 8 * u, y + 8 * u, 6 * u, 6 * u, 3 * u, kindColor(it.kind));
         hit(area[0], y, w, 22 * u, 1000 + i);
         y += 25 * u;
     }
@@ -599,7 +1047,7 @@ pub fn draw(app: *App, cv: *gfx.Canvas, area: [4]f32, u: f32, t: f32, hit: city.
 fn button(cv: *gfx.Canvas, x: f32, y: f32, w: f32, h: f32, u: f32, s: []const u8, sel: bool) void {
     cv.rect(x, y, w, h, 0, Color.hex(0x0a0605).alpha(0.85));
     cv.rectBorder(x, y, w, h, 0, .{ .a = 0 }, if (sel) ORANGE.alpha(0.9) else DIM.alpha(0.4), 1 * u);
-    _ = cv.text(x + w / 2, y + h / 2 + 4 * u, 11 * u, if (sel) INK else DIM.lighten(0.25), s, .{ .bold = true, .alignment = .center });
+    _ = cv.text(x + w / 2, y + h / 2 + 4 * u, 11 * u, if (sel) INK else DIM.lighten(0.25), s, .{ .bold = true, .alignment = .center, .max_w = w - 34 * u });
 }
 
 fn render(cv: *gfx.Canvas, view: [4]f32, vp: city.Mat, eye: [3]f32, ex: f32, t: f32, hold: bool) void {
@@ -608,6 +1056,13 @@ fn render(cv: *gfx.Canvas, view: [4]f32, vp: city.Mat, eye: [3]f32, ex: f32, t: 
     if (geo_new) {
         geo_new = false;
         if (geo) |b| setBuf(&lines, std.mem.sliceAsBytes(np.readGeo(b).?.verts));
+    }
+    if (tex != 0 and dem == null) {
+        if (reg != null) makeRegions();
+        if (live_new) {
+            live_new = false;
+            makeLive();
+        }
     }
     const prev = city.beginFb(cv, view, SKY);
     // 霧: 見ている所までの 3 倍ほど先で空に溶ける
@@ -622,6 +1077,7 @@ fn render(cv: *gfx.Canvas, view: [4]f32, vp: city.Mat, eye: [3]f32, ex: f32, t: 
     c.glUniform4f(c.glGetUniformLocation(pr, "u_g"), @floatCast(w0[1]), per, m0, -per * std.math.pi / 180);
     c.glUniform1f(c.glGetUniformLocation(pr, "u_time"), @mod(t, 1000));
     c.glUniform1f(c.glGetUniformLocation(pr, "u_dist"), cam.dist);
+    setRings(pr, t);
     c.glBindVertexArray(grids[2].vao);
     c.glDrawElements(c.GL_TRIANGLES, grids[2].count, c.GL_UNSIGNED_INT, null);
     c.glEnable(c.GL_DEPTH_TEST);
@@ -633,6 +1089,15 @@ fn render(cv: *gfx.Canvas, view: [4]f32, vp: city.Mat, eye: [3]f32, ex: f32, t: 
         c.glUniform1i(c.glGetUniformLocation(pr, "u_h"), 0);
         c.glUniform1f(c.glGetUniformLocation(pr, "u_ex"), ex);
         c.glUniform1f(c.glGetUniformLocation(pr, "u_iso"), if (cam.dist < 260) 200 else 500);
+        c.glActiveTexture(c.GL_TEXTURE1);
+        c.glBindTexture(c.GL_TEXTURE_2D_ARRAY, reg_tex);
+        c.glUniform1i(c.glGetUniformLocation(pr, "u_r"), 1);
+        c.glActiveTexture(c.GL_TEXTURE2);
+        c.glBindTexture(c.GL_TEXTURE_2D, pal_tex);
+        c.glUniform1i(c.glGetUniformLocation(pr, "u_pal"), 2);
+        c.glActiveTexture(c.GL_TEXTURE0);
+        c.glUniform1f(c.glGetUniformLocation(pr, "u_time"), @mod(t, 1000));
+        setRings(pr, t);
         const ut = c.glGetUniformLocation(pr, "u_t");
         for (tiles[0..n_tiles], 0..) |id, i| {
             const o = np.corner(id[0], id[1]);
@@ -652,6 +1117,8 @@ fn render(cv: *gfx.Canvas, view: [4]f32, vp: city.Mat, eye: [3]f32, ex: f32, t: 
         for ([_]struct { c.GLuint, *Buf, c.GLenum, [4]f32, [4]f32 }{
             .{ prog_line, &lines, c.GL_LINES, .{ 1, 0.40, 0.14, 0.10 }, .{ 1, 0.46, 0.18, 0.42 } },
             .{ prog_light, &lights, c.GL_POINTS, .{ 1, 0.66, 0.30, 0.75 }, .{ 1, 0.66, 0.30, 0.75 } },
+            .{ prog_line, &bars, c.GL_LINES, .{ 1, 0.70, 0.25, 0.45 }, .{ 1, 0.05, 0.20, 1.0 } },
+            .{ prog_light, &dots, c.GL_POINTS, .{ 1, 0.70, 0.25, 0.80 }, .{ 1, 0.05, 0.20, 1.0 } },
         }) |b| {
             if (b[1].n == 0) continue;
             pr = use(b[0], &vp, eye, fog);
@@ -664,6 +1131,25 @@ fn render(cv: *gfx.Canvas, view: [4]f32, vp: city.Mat, eye: [3]f32, ex: f32, t: 
             c.glUniform4f(c.glGetUniformLocation(pr, "u_b"), b[4][0], b[4][1], b[4][2], b[4][3]);
             c.glBindVertexArray(b[1].vao);
             c.glDrawArrays(b[2], 0, b[1].n);
+        }
+        if (walls.n > 0) {
+            pr = use(prog_wall, &vp, eye, fog);
+            c.glUniform1f(c.glGetUniformLocation(pr, "u_dist"), cam.dist);
+            c.glUniform1f(c.glGetUniformLocation(pr, "u_time"), @mod(t, 1000));
+            c.glBindVertexArray(walls.vao);
+            c.glDrawArrays(c.GL_TRIANGLES, 0, walls.n);
+        }
+        for (live.erupt) |e| {
+            pr = use(prog_plume, &vp, eye, fog);
+            const o = lift(e.x, e.z, ground(e.x, e.z), ex);
+            // 煙は重ねても白く飛ばないように、上から塗る
+            c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
+            c.glUniform3f(c.glGetUniformLocation(pr, "u_o"), o[0], o[1], o[2]);
+            c.glUniform1f(c.glGetUniformLocation(pr, "u_size"), 16);
+            c.glUniform1f(c.glGetUniformLocation(pr, "u_time"), @mod(t, 1000));
+            c.glUniform1f(c.glGetUniformLocation(pr, "u_px"), @as(f32, @floatFromInt(prev.h)) / (2 * @tan(@as(f32, 0.4))));
+            c.glBindVertexArray(grids[2].vao);
+            c.glDrawArrays(c.GL_POINTS, 0, 420);
         }
     }
     city.endFb(cv, view, prev);
@@ -679,24 +1165,72 @@ fn use(pr: c.GLuint, vp: *const city.Mat, eye: [3]f32, fog: f32) c.GLuint {
     return pr;
 }
 
-/// 地名: 遠くでは都道府県(予報区)、近くではその中の地域。巡っている所には旗を立てる
-fn labels(cv: *gfx.Canvas, vp: city.Mat, view: [4]f32, ex: f32, u: f32) void {
-    city.n_placed = 0;
-    if (stop_i < stops.len) {
-        const s = stops[stop_i];
-        const w = np.world(s.lat, s.lon);
-        // 近づくほどはっきり
-        const a = std.math.clamp(1 - (cam.dist - 200) / 400, 0, 1) * std.math.clamp(1 - (std.math.hypot(w[0] - cam.p[0], w[1] - cam.p[1]) - 30) / 60, 0, 1);
-        if (a > 0.01) if (city.project(vp, lift(w[0], w[1], ground(w[0], w[1]), ex), view)) |p| {
-            const top = p[1] - 64 * u;
-            cv.line(p[0], p[1], p[0], top, 1 * u, ORANGE.alpha(a));
-            cv.rect(p[0] - 2 * u, p[1] - 2 * u, 4 * u, 4 * u, 2 * u, RED.alpha(a));
-            var lb: [32]u8 = undefined;
-            const tw = cv.text(p[0] + 7 * u, top + 12 * u, 16 * u, INK.alpha(a), s.name, .{ .bold = true });
-            _ = cv.text(p[0] + 7 * u, top + 27 * u, 10 * u, AMBER.alpha(a), std.fmt.bufPrint(&lb, "標高 {d:.0} m", .{s.h}) catch "", .{ .bold = true });
-            _ = city.freeSpot(p[0], top, tw + 14 * u, 34 * u);
+/// 出来事の印: 今の所の旗、震源と深さ、ほかの地震と火山
+fn marks(cv: *gfx.Canvas, vp: city.Mat, view: [4]f32, ex: f32, u: f32, t: f32) void {
+    const now = std.time.timestamp();
+    // 今の所の近くでは、はっきり
+    const near = std.math.clamp(1 - (std.math.hypot(cur.p[0] - cam.p[0], cur.p[1] - cam.p[1]) / cam.dist - 0.35) / 0.5, 0, 1) * std.math.clamp(1 - (cam.dist / @max(cur.dist, 1) - 1.8) / 2, 0, 1);
+    if (cur.kind == .quake and cur.i < live.quake.len and near > 0.01) {
+        const q = live.quake[cur.i];
+        const top = lift(q.x, q.z, ground(q.x, q.z), ex);
+        // 震源は地面の下。光が地表へ昇る
+        const hyp = [3]f32{ top[0], top[1] - ground(q.x, q.z) * 0.001 * ex - @max(q.dep, 0), top[2] };
+        if (city.project(vp, top, view)) |a| if (city.project(vp, hyp, view)) |b| {
+            cv.line(a[0], a[1], b[0], b[1], 1.5 * u, ORANGE.alpha(0.55 * near));
+            for (0..3) |i| {
+                const f = @mod(t * 0.45 + @as(f32, @floatFromInt(i)) / 3, 1);
+                const x = b[0] + (a[0] - b[0]) * f;
+                const y = b[1] + (a[1] - b[1]) * f;
+                cv.rect(x - 2.5 * u, y - 2.5 * u, 5 * u, 5 * u, 2.5 * u, AMBER.alpha(near * (0.3 + 0.7 * f)));
+            }
+            for ([_]f32{ 12, 7, 3.5 }, [_]f32{ 0.18, 0.4, 1 }) |r, al| cv.rect(b[0] - r * u, b[1] - r * u, 2 * r * u, 2 * r * u, r * u, RED.alpha(al * near));
+            if (q.dep > 0) {
+                var lb: [40]u8 = undefined;
+                _ = cv.text(b[0] + 16 * u, b[1] + 4 * u, 11 * u, AMBER.alpha(near), std.fmt.bufPrint(&lb, "震源 深さ {d:.0}km", .{q.dep}) catch "", .{ .bold = true });
+                _ = city.freeSpot(b[0] - 12 * u, b[1] - 12 * u, 130 * u, 24 * u);
+            }
         };
+    } else if (near > 0.01 and cur.kind != .all and cur.kind != .warn and cur.kind != .tsunami) {
+        if (city.project(vp, lift(cur.p[0], cur.p[1], ground(cur.p[0], cur.p[1]), ex), view)) |p| {
+            const top = p[1] - 64 * u;
+            cv.line(p[0], p[1], p[0], top, 1 * u, ORANGE.alpha(near));
+            cv.rect(p[0] - 2 * u, p[1] - 2 * u, 4 * u, 4 * u, 2 * u, RED.alpha(near));
+            var lb: [32]u8 = undefined;
+            const tw = cv.text(p[0] + 7 * u, top + 12 * u, 16 * u, INK.alpha(near), cur.name, .{ .bold = true });
+            if (cur.h > 0) _ = cv.text(p[0] + 7 * u, top + 27 * u, 10 * u, AMBER.alpha(near), std.fmt.bufPrint(&lb, "標高 {d:.0} m", .{cur.h}) catch "", .{ .bold = true });
+            _ = city.freeSpot(p[0], top, tw + 14 * u, 34 * u);
+        }
     }
+    for (live.quake, 0..) |q, i| {
+        if (cur.kind == .quake and cur.i == i and near > 0.5) continue;
+        const p = city.project(vp, lift(q.x, q.z, 0, ex), view) orelse continue;
+        if (!within(view, p, 10 * u)) continue;
+        const r = (3 + @as(f32, @floatFromInt(q.max)) * 1.8) * u;
+        const f = std.math.clamp(1 - @as(f32, @floatFromInt(now - q.t)) / (2 * 86400), 0.25, 1);
+        cv.rect(p[0] - r, p[1] - r, 2 * r, 2 * r, r, RED.alpha(0.22 * f));
+        cv.rectBorder(p[0] - r, p[1] - r, 2 * r, 2 * r, r, .{ .a = 0 }, kindColor(.quake).alpha(f), 1.2 * u);
+        if (q.max >= 3 and city.freeSpot(p[0] + r, p[1] - 8 * u, 52 * u, 14 * u)) {
+            var lb: [24]u8 = undefined;
+            _ = cv.text(p[0] + r + 3 * u, p[1] + 4 * u, 10 * u, INK.alpha(f), std.fmt.bufPrint(&lb, "震度 {s}", .{jma.shindoName(q.max)}) catch "", .{ .bold = true });
+        }
+    }
+    for (live.volcano) |v| {
+        if ((cur.kind == .volcano or cur.kind == .erupt) and std.math.hypot(cur.p[0] - v.x, cur.p[1] - v.z) < 12 and near > 0.5) continue;
+        const p = city.project(vp, lift(v.x, v.z, ground(v.x, v.z), ex), view) orelse continue;
+        if (!within(view, p, 10 * u)) continue;
+        const k = if (v.lv >= 4) Color.hex(0xd84cff) else if (v.lv == 3) RED else AMBER;
+        const g = 0.35 + 0.2 * @sin(t * 2.4 + p[0]);
+        cv.rect(p[0] - 9 * u, p[1] - 9 * u, 18 * u, 18 * u, 9 * u, k.alpha(g * 0.5));
+        _ = cv.text(p[0], p[1] + 4 * u, 11 * u, k, "▲", .{ .bold = true, .alignment = .center });
+        _ = city.freeSpot(p[0] - 7 * u, p[1] - 7 * u, 14 * u, 14 * u);
+    }
+}
+fn within(v: [4]f32, p: [2]f32, m: f32) bool {
+    return p[0] > v[0] + m and p[1] > v[1] + m and p[0] < v[0] + v[2] - m and p[1] < v[1] + v[3] - m;
+}
+
+/// 地名: 遠くでは都道府県(予報区)、近くではその中の地域
+fn labels(cv: *gfx.Canvas, vp: city.Mat, view: [4]f32, ex: f32, u: f32) void {
     const b = geo orelse return;
     const far = std.math.clamp((cam.dist - 480) / 160, 0, 1);
     for (np.readGeo(b).?.names) |n| {
@@ -722,26 +1256,46 @@ fn hud(cv: *gfx.Canvas, v: [4]f32, u: f32, t: f32, eye: [3]f32, at: [3]f32, stil
     const mid = v[0] + v[2] / 2;
     const bot = v[1] + v[3];
     var lb: [160]u8 = undefined;
-    _ = cv.text(x, v[1] + 30 * u, 10 * u, DIM, if (fly.on) "日本 · 巡回 · 触ると止まる" else "日本 · 手動", .{ .bold = true });
-    // 見ている所にいちばん近い地域と、その予報区
-    var near: ?np.Name = null;
-    if (geo) |b| {
-        const names = np.readGeo(b).?.names;
+    _ = cv.text(x, v[1] + 30 * u, 10 * u, DIM, if (fly.on) (std.fmt.bufPrint(&lb, "日本 · 巡回{s}{s} · 触ると止まる", .{ if (cur.kind == .place or cur.kind == .all) "" else " · ", kindName(cur.kind) }) catch "") else "日本 · 手動", .{ .bold = true });
+    // 巡っている間は出来事の名前と文、手で動かしている間は見ている所にいちばん近い地域
+    if (fly.on) {
+        _ = cv.text(x, v[1] + 74 * u, 42 * u, INK, cur.name, .{ .bold = true, .max_w = mid - x - 120 * u });
+        _ = cv.text(x, v[1] + 98 * u, 15 * u, if (cur.kind == .tsunami) kindColor(.tsunami) else RED, cur.sub, .{ .bold = true, .max_w = mid - x });
+        _ = cv.text(x, v[1] + 116 * u, 11 * u, INK.alpha(0.8), cur.info, .{ .max_w = mid - x });
+    } else if (cam.dist > 1500) {
+        _ = cv.text(x, v[1] + 74 * u, 42 * u, INK, OVERVIEW.name, .{ .bold = true });
+    } else if (geo) |b| {
+        var near: ?*align(1) const np.Name = null;
         var bd: f32 = 1e9;
-        for (names) |n| {
+        for (np.readGeo(b).?.names) |*n| {
             const d = std.math.hypot(n.x - cam.p[0], n.z - cam.p[1]);
             if (n.big == 0 and d < bd) {
                 bd = d;
                 near = n;
             }
         }
+        if (near) |n| _ = cv.text(x, v[1] + 74 * u, 42 * u, INK, n.s[0..n.n], .{ .bold = true });
     }
-    const whole = cam.dist > 1500;
-    const title = if (whole) "日本列島" else if (fly.on and stop_i < stops.len) stops[stop_i].name else if (near) |*n| n.s[0..n.n] else "";
-    _ = cv.text(x, v[1] + 74 * u, 42 * u, INK, title, .{ .bold = true });
-    if (!whole) if (near) |*n| {
-        _ = cv.text(x, v[1] + 96 * u, 14 * u, RED, std.fmt.bufPrint(&lb, "{s}付近", .{n.s[0..n.n]}) catch "", .{ .bold = true });
-    };
+    // 緊急の知らせの帯
+    if (t < banner_t and (cur.key != banner_key or cur.kind == .eew or !fly.on)) {
+        const s = banner[0..banner_len];
+        const w = @min(v[2] * 0.6, 760 * u);
+        const y = v[1] + 132 * u;
+        cv.rect(mid - w / 2, y, w, 30 * u, 0, Color.hex(0x2a0604).alpha(0.92));
+        cv.rectBorder(mid - w / 2, y, w, 30 * u, 0, .{ .a = 0 }, RED.alpha(if (still) 1 else 0.65 + 0.35 * @sin(t * 5)), 1.5 * u);
+        _ = cv.text(mid, y + 20 * u, 14 * u, INK, s, .{ .bold = true, .alignment = .center, .max_w = w - 20 * u });
+    }
+    // 地域の色の意味
+    var kx = x;
+    for ([_]struct { u8, []const u8, Color }{ .{ 2, "注意報", AMBER.alpha(0.55) }, .{ 3, "警報", Color.hex(0xff2c14) }, .{ 4, "危険警報", Color.hex(0xc42cff) }, .{ 5, "特別警報", Color.hex(0xec60ff) } }) |k| {
+        for (live.warn) |w| {
+            if (for (w.at) |r| {
+                if (r[1] == k[0]) break true;
+            } else false) break;
+        } else continue;
+        cv.rect(kx, bot - 30 * u, 9 * u, 9 * u, 0, k[2]);
+        kx += 14 * u + cv.text(kx + 13 * u, bot - 22 * u, 10 * u, INK.alpha(0.8), k[1], .{ .bold = true }) + 12 * u;
+    }
 
     city.compass(cv, mid, v[1] + 24 * u, u, @mod(std.math.atan2(at[0] - eye[0], -(at[2] - eye[2])) * 180 / std.math.pi + 360, 360));
 
@@ -750,6 +1304,14 @@ fn hud(cv: *gfx.Canvas, v: [4]f32, u: f32, t: f32, eye: [3]f32, at: [3]f32, stil
     _ = cv.text(xr, v[1] + 48 * u, 28 * u, INK, std.fmt.bufPrint(&lb, "{d:0>2}:{d:0>2}:{d:0>2}", .{ s / 3600, s % 3600 / 60, s % 60 }) catch "", .{ .bold = true, .alignment = .right });
     _ = cv.text(xr, v[1] + 68 * u, 11 * u, INK.alpha(0.85), std.fmt.bufPrint(&lb, "{d:.3}N  {d:.3}E", .{ g[0], g[1] }) catch "", .{ .bold = true, .alignment = .right });
     _ = cv.text(xr, v[1] + 84 * u, 11 * u, ORANGE, std.fmt.bufPrint(&lb, "ALT {d:.0}km  標高 ×{d:.1}", .{ eye[1], exag(cam.dist) }) catch "", .{ .bold = true, .alignment = .right });
+
+    // いつの情報か。取れないときは、古い時刻を赤で
+    const dead = live.t != 0 and std.time.timestamp() - live.t > 180; // 集める側が止まった
+    const old = live.stale != 0 or dead;
+    const ls: u32 = @intCast(@mod((if (live.stale != 0) live.stale else live.t) + 9 * 3600, 86400));
+    _ = cv.text(xr, v[1] + 100 * u, 10 * u, if (old) RED else DIM, if (live.t == 0) "出来事を受信待ち" else if (live.stale != 0 and live.stale < 1000) "一部の情報を受信できません" else std.fmt.bufPrint(&lb, "{s}{d:0>2}:{d:0>2} 時点", .{ if (old) "一部を更新できません " else "気象庁 ", ls / 3600, ls % 3600 / 60 }) catch "", .{ .bold = old, .alignment = .right });
+
+    if (items.len > 0 and items[0].pri >= 70) _ = cv.text(xr, bot - 26 * u, 11 * u, INK, "避難の判断は、気象庁・自治体の最新の情報で", .{ .bold = true, .alignment = .right });
 
     if (tex == 0 or dem != null) {
         const my = v[1] + v[3] / 2;
@@ -761,7 +1323,7 @@ fn hud(cv: *gfx.Canvas, v: [4]f32, u: f32, t: f32, eye: [3]f32, at: [3]f32, stil
         }
     }
     if (panel > 0.02) _ = cv.text(mid, v[1] + 66 * u, 10 * u, DIM.alpha(panel), "ドラッグで移動 · 右ドラッグで回転 · ホイールで寄る", .{ .alignment = .center });
-    _ = cv.text(xr, bot - 10 * u, 9 * u, DIM, "地形: 国土地理院 地理院タイル(標高)を加工 maps.gsi.go.jp/development/ichiran.html · 境界と地名: 気象庁ホームページを加工して作成 · 灯り: PLATEAU の都市", .{ .alignment = .right });
+    _ = cv.text(xr, bot - 10 * u, 9 * u, DIM, "地形: 国土地理院 地理院タイル(標高)を加工 maps.gsi.go.jp/development/ichiran.html · 境界・地名・警報・地震・津波・火山: 気象庁ホームページを加工して作成 · 緊急地震速報: P2P地震情報 · 灯り: PLATEAU の都市", .{ .alignment = .right });
 }
 
 pub fn pointer(ev: surface.PointerEvent, t: f32) bool {

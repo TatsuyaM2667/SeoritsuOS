@@ -1,17 +1,21 @@
-// ame-nippon: オペレーションスペースの「日本」(日本列島の 3D 地図)のために、地形と境界を用意して JSON の行で知らせる。
+// ame-nippon: オペレーションスペースの「日本」(日本列島の 3D 地図)のために、地形と境界と、今出ている警報・地震・津波・噴火を集めて JSON の行で知らせる。
 // ame-shell がこの画面を出している間だけ起動し、戻したら止める。どれも鍵の要らない公開データで、使う人の機械が配信元から取る(同梱しない):
 //   {"k":"dem","path":…}       地形(国土地理院の標高タイル dem_png を 1 つにまとめたもの。初回だけ取る)
 //   {"k":"geo","path":…}       予報区の境の線と地名(気象庁ホームページの class10s.json・area.json を加工。30 日ごとに取り直す)
+//                              隣に reg.bin(地域を塗る格子)と coast.bin(津波予報区の海岸線)
+//   {"k":"live",…}            今の状態(lib/jma.zig の Live。気象庁ホームページから 1 分ごと)
 //   {"k":"load","i":…,"n":…}   地形を取っている間の進み
 //   {"k":"err","s":…}          取れなかった(1 分後にやり直す)
 // 親が終わる(pipe が閉じる)とすぐ終わる。
 const std = @import("std");
 const np = @import("ame_lib").nippon;
+const jma = @import("ame_lib").jma;
 extern "c" fn stbi_load_from_memory(p: [*]const u8, n: c_int, w: *c_int, h: *c_int, comp: *c_int, want: c_int) ?[*]u8;
 
 const UA = "Mozilla/5.0 (X11; Linux x86_64) ame-intel";
 const GSI = "https://cyberjapandata.gsi.go.jp/xyz/dem_png";
-const JMA = "https://www.jma.go.jp/bosai/common/const";
+const BOSAI = "https://www.jma.go.jp/bosai";
+const JMA = BOSAI ++ "/common/const";
 const GEO_DAYS = 30;
 /// 同時に取る数(配信元に負荷をかけない)
 const WORKERS = 4;
@@ -69,8 +73,8 @@ pub fn main() !void {
     };
     emit(.{ .k = "dem", .path = dem });
     while (true) {
-        const old = if (std.fs.cwd().statFile(geo)) |st| @divFloor(std.time.nanoTimestamp() - st.mtime, std.time.ns_per_day) else |_| 9999;
-        if (old >= GEO_DAYS) makeGeo(geo, heights) catch |e| {
+        const old = if (geoReady(dir, heights.tiles.len)) if (std.fs.cwd().statFile(geo)) |st| @divFloor(std.time.nanoTimestamp() - st.mtime, std.time.ns_per_day) else |_| 9999 else 9999;
+        if (old >= GEO_DAYS) makeGeo(dir, heights) catch |e| {
             std.log.warn("境界: {s}", .{@errorName(e)});
             // 前のものがあれば、それを使う
             if (old == 9999) {
@@ -82,7 +86,22 @@ pub fn main() !void {
         break;
     }
     emit(.{ .k = "geo", .path = geo });
-    wait(-1);
+    const place = try Place.load(dir);
+    while (true) {
+        live(place) catch |e| std.log.warn("今の状態: {s}", .{@errorName(e)});
+        wait(60);
+    }
+}
+
+/// 境界の 5 つのファイルがそろっていて、読める形か
+fn geoReady(dir: []const u8, n: usize) bool {
+    var d = std.fs.cwd().openDir(dir, .{}) catch return false;
+    defer d.close();
+    for ([_][]const u8{ "coast.bin", "city.json", "quake.json", "volcano.json" }) |f| d.access(f, .{}) catch return false;
+    const r = d.statFile("reg.bin") catch return false;
+    const b = d.readFileAlloc(ca, "geo.bin", 32 << 20) catch return false;
+    defer ca.free(b);
+    return r.size == np.regBytes(n) and np.readGeo(b) != null;
 }
 
 // ---------------------------------------------------------------------------
@@ -172,7 +191,7 @@ fn save(path: []const u8, data: []const u8) !void {
 /// 線を地形に沿わせる刻み(km)
 const STEP = 2.0;
 
-fn makeGeo(path: []const u8, dem: np.Dem) !void {
+fn makeGeo(dir: []const u8, dem: np.Dem) !void {
     var ar = std.heap.ArenaAllocator.init(ca);
     defer ar.deinit();
     const a = ar.allocator();
@@ -201,7 +220,7 @@ fn makeGeo(path: []const u8, dem: np.Dem) !void {
     var top = std.AutoArrayHashMap(u32, struct { p: [2]f64, area: f64 }).init(a);
     for (regions) |r| {
         const ce = np.center(r);
-        try names.append(land.name(ce.p, r.code, false, r.name));
+        try names.append(land.name(ce.p, r.code, r.office, false, r.name));
         const e = try top.getOrPut(r.office);
         if (!e.found_existing or e.value_ptr.area < ce.area) e.value_ptr.* = .{ .p = ce.p, .area = ce.area };
     }
@@ -212,14 +231,55 @@ fn makeGeo(path: []const u8, dem: np.Dem) !void {
         const o = np.get(offices, try std.fmt.bufPrint(&cb, "{d:0>6}", .{code})) orelse continue;
         const s = np.text(np.get(o, "name"));
         // 「鹿児島県(奄美地方除く)」の断りは、地図の札では省く
-        try names.append(land.name(v.p, code, true, s[0 .. std.mem.indexOf(u8, s, "（") orelse s.len]));
+        try names.append(land.name(v.p, code, code, true, s[0 .. std.mem.indexOf(u8, s, "（") orelse s.len]));
+    }
+
+    if (regions.len > 255) return error.BadBorders;
+    var reg = std.ArrayList(u8).init(a);
+    try reg.appendSlice(std.mem.asBytes(&np.RegHead{ .n = @intCast(dem.tiles.len) }));
+    for (dem.tiles) |t| try np.paint(a, regions, t, (try reg.addManyAsArray(np.TILE * np.TILE)));
+    try save(try std.fmt.allocPrint(a, "{s}/reg.bin", .{dir}), reg.items);
+
+    // 津波予報区の海岸線
+    var coast = std.ArrayList(np.Coast).init(a);
+    const tj = try std.json.parseFromSliceLeaky(std.json.Value, a, try fetch(a, JMA ++ "/geojson/tsunami.json", 8 << 20), .{});
+    for ((np.get(tj, "features") orelse return error.BadCoast).array.items) |ft| {
+        const code = std.fmt.parseInt(u32, np.text(np.get(np.get(ft, "properties") orelse continue, "code")), 10) catch continue;
+        const g = np.get(ft, "geometry") orelse continue;
+        if (!std.mem.eql(u8, np.text(np.get(g, "type")), "MultiLineString")) continue;
+        for ((np.get(g, "coordinates") orelse continue).array.items) |ln| {
+            const ps = ln.array.items;
+            for (ps[0..ps.len -| 1], ps[@min(1, ps.len)..]) |p, q| try coast.append(.{ .code = code, .a = point(p) orelse continue, .b = point(q) orelse continue });
+        }
+    }
+    if (coast.items.len == 0) return error.BadCoast;
+    try save(try std.fmt.allocPrint(a, "{s}/coast.bin", .{dir}), std.mem.sliceAsBytes(coast.items));
+    // 市区町村の範囲・地震の市区町村の番号・火山の一覧は、そのまま置いて Place が読む
+    for ([_][2][]const u8{ .{ "city.json", JMA ++ "/class20relm.json" }, .{ "quake.json", JMA ++ "/earthquake_area.json" }, .{ "volcano.json", BOSAI ++ "/volcano/const/volcano_list.json" } }) |s| {
+        const b = try fetch(a, s[1], 4 << 20);
+        if (b.len == 0 or (b[0] != '{' and b[0] != '[')) return error.BadList;
+        try save(try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, s[0] }), b);
     }
 
     var f = std.ArrayList(u8).init(a);
     try f.appendSlice(std.mem.asBytes(&np.GeoHead{ .n_vert = @intCast(verts.items.len), .n_name = @intCast(names.items.len) }));
     try f.appendSlice(std.mem.sliceAsBytes(verts.items));
     try f.appendSlice(std.mem.sliceAsBytes(names.items));
-    try save(path, f.items);
+    try save(try std.fmt.allocPrint(a, "{s}/geo.bin", .{dir}), f.items);
+}
+
+/// [経度, 緯度] → km
+fn point(v: std.json.Value) ?[2]f32 {
+    if (v != .array or v.array.items.len < 2) return null;
+    const lo = number(v.array.items[0]) orelse return null;
+    return np.world(number(v.array.items[1]) orelse return null, lo);
+}
+fn number(v: std.json.Value) ?f64 {
+    return switch (v) {
+        .float => |f| f,
+        .integer => |i| @floatFromInt(i),
+        else => null,
+    };
 }
 
 const Land = struct {
@@ -239,9 +299,9 @@ const Land = struct {
         return @max(@as(f32, l.dem.data[@as(usize, t) * np.RES * np.RES + (iz % np.TILE) * np.RES + ix % np.TILE]), 0);
     }
 
-    fn name(l: Land, p: [2]f64, code: u32, big: bool, s: []const u8) np.Name {
+    fn name(l: Land, p: [2]f64, code: u32, up: u32, big: bool, s: []const u8) np.Name {
         const w = np.world(p[0], p[1]);
-        var n = np.Name{ .x = w[0], .z = w[1], .h = l.h(w[0], w[1]), .code = code, .big = @intFromBool(big), .n = 0, .s = [_]u8{0} ** 64 };
+        var n = np.Name{ .x = w[0], .z = w[1], .h = l.h(w[0], w[1]), .code = code, .up = up, .big = @intFromBool(big), .n = 0, .s = [_]u8{0} ** 64 };
         // 字の途中で切らない
         var it = (std.unicode.Utf8View.init(s) catch return n).iterator();
         while (it.nextCodepointSlice()) |ch| {
@@ -252,3 +312,168 @@ const Land = struct {
         return n;
     }
 };
+
+// ---------------------------------------------------------------------------
+// 今の状態
+// ---------------------------------------------------------------------------
+
+/// 番号から場所を引く表(起動の間ずっと持つ)
+const Place = struct {
+    names: []align(1) const np.Name,
+    mounts: []const jma.Mount,
+    /// 地震の電文の市区町村の番号 → 真ん中(km)
+    city: std.AutoHashMap(u32, [2]f32),
+
+    fn load(dir: []const u8) !Place {
+        var d = try std.fs.cwd().openDir(dir, .{});
+        defer d.close();
+        const V = std.json.Value;
+        var ar = std.heap.ArenaAllocator.init(ca);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var p = Place{
+            .names = (np.readGeo(try d.readFileAlloc(ca, "geo.bin", 32 << 20)) orelse return error.BadBorders).names,
+            .mounts = try jma.parseMounts(ca, try d.readFileAlloc(ca, "volcano.json", 4 << 20)),
+            .city = std.AutoHashMap(u32, [2]f32).init(ca),
+        };
+        const box = try std.json.parseFromSliceLeaky(V, a, try d.readFileAlloc(a, "city.json", 4 << 20), .{});
+        const q = try std.json.parseFromSliceLeaky(V, a, try d.readFileAlloc(a, "quake.json", 4 << 20), .{});
+        const to = np.get(q, "to_class20") orelse return error.BadList;
+        if (to != .object) return error.BadList;
+        var it = to.object.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.* != .array or e.value_ptr.array.items.len == 0) continue;
+            const b = np.get(box, np.text(e.value_ptr.array.items[0])) orelse continue;
+            const ne = np.get(b, "ne") orelse continue;
+            const sw = np.get(b, "sw") orelse continue;
+            if (ne != .array or sw != .array or ne.array.items.len < 2 or sw.array.items.len < 2) continue;
+            const la = (number(ne.array.items[0]) orelse continue) + (number(sw.array.items[0]) orelse continue);
+            const lo = (number(ne.array.items[1]) orelse continue) + (number(sw.array.items[1]) orelse continue);
+            try p.city.put(std.fmt.parseInt(u32, e.key_ptr.*, 10) catch continue, np.world(la / 2, lo / 2));
+        }
+        return p;
+    }
+};
+
+/// 情報源。取れなかったときは前のものを使い、いつのものかを画面に出す
+const Src = struct { url: []const u8, file: []const u8, body: []u8 = &.{}, t: i64 = 0 };
+var srcs = [_]Src{
+    .{ .url = BOSAI ++ "/warning/data/r8/map.json", .file = "warn.json" },
+    .{ .url = BOSAI ++ "/quake/data/list.json", .file = "quake.json" },
+    .{ .url = BOSAI ++ "/tsunami/data/list.json", .file = "tsunami.json" },
+    .{ .url = BOSAI ++ "/volcano/data/warning.json", .file = "volcano.json" },
+    .{ .url = "https://www.data.jma.go.jp/developer/xml/feed/eqvol.xml", .file = "eqvol.xml" },
+};
+
+fn live(pl: Place) !void {
+    var ar = std.heap.ArenaAllocator.init(ca);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const now = std.time.timestamp();
+    var stale: i64 = 0;
+    for (&srcs) |*s| {
+        // AME_NIPPON_DIR: 配信元の代わりに、手元のファイルを読む(試験用)
+        const b: []u8 = if (std.posix.getenv("AME_NIPPON_DIR")) |dir|
+            std.fs.cwd().readFileAlloc(ca, try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, s.file }), 16 << 20) catch &.{}
+        else
+            fetch(ca, s.url, 16 << 20) catch &.{};
+        // 断りのページ(HTML)で、前の正しいものを上書きしない
+        if (b.len > 0 and (b[0] == '[' or std.mem.startsWith(u8, b, "<?xml"))) {
+            ca.free(s.body);
+            s.body = b;
+            s.t = now;
+        } else {
+            ca.free(b);
+            if (s.t == 0) s.t = 1;
+            stale = if (stale == 0) s.t else @min(stale, s.t);
+        }
+    }
+    emit(jma.Live{
+        .t = now,
+        .stale = stale,
+        .warn = try warns(a, pl, srcs[0].body),
+        .quake = try quakes(a, pl, srcs[1].body, now),
+        .tsunami = if (srcs[2].body.len > 0) try jma.parseTsunami(a, srcs[2].body, now) else null,
+        .volcano = try volcanoes(a, pl, srcs[3].body),
+        .erupt = try erupts(a, pl, srcs[4].body, now),
+    });
+}
+
+/// 地域ごとの警報を、府県予報区ごとにまとめる
+fn warns(a: std.mem.Allocator, pl: Place, js: []const u8) ![]jma.Warn {
+    if (js.len == 0) return &.{};
+    const act = try jma.parseWarnings(a, js);
+    const G = struct { lv: u8 = 0, kinds: u64 = 0, t: i64 = 0, at: std.ArrayList([2]u16), sum: [2]f32 = .{ 0, 0 }, n: f32 = 0 };
+    var by = std.AutoArrayHashMap(u32, G).init(a);
+    for (pl.names, 1..) |n, id| {
+        if (n.big == 1) break;
+        const w = for (act) |x| {
+            if (x.area == n.code) break x;
+        } else continue;
+        const e = try by.getOrPut(n.up);
+        if (!e.found_existing) e.value_ptr.* = .{ .at = std.ArrayList([2]u16).init(a) };
+        const g = e.value_ptr;
+        try g.at.append(.{ @intCast(id), w.lv });
+        // 名前・時刻・場所は、いちばん重い段階の地域のもの
+        if (w.lv > g.lv) {
+            g.lv = w.lv;
+            g.sum = .{ 0, 0 };
+            g.n = 0;
+            g.t = 0;
+        }
+        g.kinds |= w.kinds;
+        if (w.lv == g.lv) {
+            g.sum = .{ g.sum[0] + n.x, g.sum[1] + n.z };
+            g.n += 1;
+            g.t = @max(g.t, w.t);
+        }
+    }
+    var out = std.ArrayList(jma.Warn).init(a);
+    for (by.keys(), by.values()) |up, g| {
+        var name: []const u8 = "";
+        for (pl.names) |*n| if (n.big == 1 and n.code == up) {
+            name = n.s[0..n.n];
+        };
+        try out.append(.{ .name = name, .text = try jma.warnText(a, g.kinds), .lv = g.lv, .t = g.t, .x = g.sum[0] / g.n, .z = g.sum[1] / g.n, .at = g.at.items });
+    }
+    return out.items;
+}
+
+fn quakes(a: std.mem.Allocator, pl: Place, js: []const u8, now: i64) ![]jma.Quake {
+    if (js.len == 0) return &.{};
+    var out = std.ArrayList(jma.Quake).init(a);
+    for (try jma.parseQuakes(a, js, now - 2 * 86400)) |q| {
+        const w = np.world(q.at[0], q.at[1]);
+        var c = std.ArrayList([3]f32).init(a);
+        // 政令市の区は同じ所になるので、いちばん強いもの 1 つに
+        for (q.c) |m| if (pl.city.get(m.code)) |p| {
+            const v: f32 = @floatFromInt(m.v);
+            for (c.items) |*o| {
+                if (o[0] != p[0] or o[1] != p[1]) continue;
+                o[2] = @max(o[2], v);
+                break;
+            } else try c.append(.{ p[0], p[1], v });
+        };
+        try out.append(.{ .id = q.id, .name = q.name, .t = q.t, .x = w[0], .z = w[1], .dep = q.at[2], .mag = q.mag, .max = q.max, .c = c.items });
+    }
+    return out.items;
+}
+
+fn volcanoes(a: std.mem.Allocator, pl: Place, js: []const u8) ![]jma.Volcano {
+    if (js.len == 0) return &.{};
+    var out = std.ArrayList(jma.Volcano).init(a);
+    for (try jma.parseVolcanoes(a, js, pl.mounts)) |v| {
+        const w = np.world(v.m.lat, v.m.lon);
+        try out.append(.{ .name = v.m.name, .text = v.text, .lv = v.lv, .t = v.t, .x = w[0], .z = w[1] });
+    }
+    return out.items;
+}
+
+fn erupts(a: std.mem.Allocator, pl: Place, xml: []const u8, now: i64) ![]jma.Erupt {
+    var out = std.ArrayList(jma.Erupt).init(a);
+    for (try jma.parseErupts(a, xml, pl.mounts, now - 86400)) |e| {
+        const w = np.world(e.m.lat, e.m.lon);
+        try out.append(.{ .name = e.m.name, .text = e.text, .t = e.t, .x = w[0], .z = w[1] });
+    }
+    return out.items;
+}

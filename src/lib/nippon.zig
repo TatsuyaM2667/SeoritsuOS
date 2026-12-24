@@ -59,12 +59,24 @@ pub fn height(r: u8, g: u8, b: u8) f16 {
 /// 標高: Head、続けて n 個の [2]u16(タイルの番号)、n 枚の RES × RES の f16
 pub const DemHead = extern struct { magic: [8]u8 = "NIPDEM1\n".*, n: u32, res: u32 = RES };
 /// 境界と地名: Head、続けて n_vert 個の Vert(2 つで 1 本の線)、n_name 個の Name
-pub const GeoHead = extern struct { magic: [8]u8 = "NIPGEO1\n".*, n_vert: u32, n_name: u32 };
+pub const GeoHead = extern struct { magic: [8]u8 = "NIPGEO2\n".*, n_vert: u32, n_name: u32 };
 /// 位置(km)と標高(m)。pref = 1 なら都道府県(予報区)の境
 pub const Vert = extern struct { x: f32, z: f32, h: f32, pref: f32 };
-/// 地名。big = 1 なら都道府県(予報区)の名前。code は気象庁の地域の番号
-pub const Name = extern struct { x: f32, z: f32, h: f32, code: u32, big: u32, n: u32, s: [64]u8 };
+/// 地名。big = 1 なら都道府県(予報区)の名前。code は気象庁の地域の番号、up はその上の予報区の番号。
+/// 地域(big = 0)が先に並び、その順番 + 1 が Regions の格子の値
+pub const Name = extern struct { x: f32, z: f32, h: f32, code: u32, up: u32, big: u32, n: u32, s: [64]u8 };
 
+/// 地域の格子: Head、続けて標高のタイルと同じ順に n 枚の TILE × TILE の u8(0 = 地域の外)
+pub const RegHead = extern struct { magic: [8]u8 = "NIPREG1\n".*, n: u32, pad: u32 = 0 };
+/// 津波予報区の海岸線 1 本(両端の km)
+pub const Coast = extern struct { code: u32, a: [2]f32, b: [2]f32 };
+pub fn regBytes(n: usize) usize {
+    return @sizeOf(RegHead) + n * TILE * TILE;
+}
+pub fn readRegions(b: []const u8, n: usize) ?[]const u8 {
+    if (b.len != regBytes(n) or !std.mem.eql(u8, b[0..8], "NIPREG1\n")) return null;
+    return b[@sizeOf(RegHead)..];
+}
 pub fn demBytes(n: usize) usize {
     return @sizeOf(DemHead) + n * 4 + n * RES * RES * 2;
 }
@@ -85,7 +97,7 @@ pub const Geo = struct { verts: []align(1) const Vert, names: []align(1) const N
 pub fn readGeo(b: []const u8) ?Geo {
     if (b.len < @sizeOf(GeoHead)) return null;
     const hd = std.mem.bytesToValue(GeoHead, b[0..@sizeOf(GeoHead)]);
-    if (!std.mem.eql(u8, &hd.magic, "NIPGEO1\n") or hd.n_vert > 1 << 20 or hd.n_name > 4096) return null;
+    if (!std.mem.eql(u8, &hd.magic, "NIPGEO2\n") or hd.n_vert > 1 << 20 or hd.n_name > 4096) return null;
     const at = @sizeOf(GeoHead) + @as(usize, hd.n_vert) * @sizeOf(Vert);
     if (b.len != at + @as(usize, hd.n_name) * @sizeOf(Name)) return null;
     const names = std.mem.bytesAsSlice(Name, b[at..]);
@@ -214,6 +226,49 @@ pub fn center(r: Region) struct { p: [2]f64, area: f64 } {
     return .{ .p = at, .area = best / 2 };
 }
 
+/// 多角形をタイル 1 枚の格子に塗る(偶奇の決まり。画素の真ん中で調べる)。値は regions の順番 + 1
+pub fn paint(a: std.mem.Allocator, regions: []const Region, t: [2]u16, out: *[TILE * TILE]u8) !void {
+    @memset(out, 0);
+    const o = corner(t[0], t[1]);
+    const k = @as(f32, TILE) / @as(f32, @floatCast(SPAN));
+    var xs = std.ArrayList(f32).init(a);
+    defer xs.deinit();
+    for (regions, 1..) |r, id| {
+        // かからない地域は飛ばす
+        var lo = [2]f32{ 1e9, 1e9 };
+        var hi = [2]f32{ -1e9, -1e9 };
+        for (r.rings) |rg| for (rg) |p| {
+            const w = world(p[0], p[1]);
+            for (0..2) |i| {
+                const v = (w[i] - o[i]) * k;
+                lo[i] = @min(lo[i], v);
+                hi[i] = @max(hi[i], v);
+            }
+        };
+        if (hi[0] < 0 or hi[1] < 0 or lo[0] > TILE or lo[1] > TILE) continue;
+        for (0..TILE) |y| {
+            const cy = @as(f32, @floatFromInt(y)) + 0.5;
+            if (cy < lo[1] or cy > hi[1]) continue;
+            xs.clearRetainingCapacity();
+            for (r.rings) |rg| for (rg[0 .. rg.len - 1], rg[1..]) |p, q| {
+                const w = world(p[0], p[1]);
+                const v = world(q[0], q[1]);
+                const y0 = (w[1] - o[1]) * k;
+                const y1 = (v[1] - o[1]) * k;
+                if ((y0 <= cy) == (y1 <= cy)) continue;
+                try xs.append((w[0] - o[0]) * k + (v[0] - w[0]) * k * (cy - y0) / (y1 - y0));
+            };
+            std.mem.sort(f32, xs.items, {}, std.sort.asc(f32));
+            var i: usize = 0;
+            while (i + 1 < xs.items.len) : (i += 2) {
+                const s: usize = @intFromFloat(std.math.clamp(@ceil(xs.items[i] - 0.5), 0, TILE));
+                const e: usize = @intFromFloat(std.math.clamp(@ceil(xs.items[i + 1] - 0.5), 0, TILE));
+                @memset(out[y * TILE + s .. y * TILE + @max(s, e)], @intCast(id));
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // カメラ
 // ---------------------------------------------------------------------------
@@ -306,6 +361,42 @@ test "境界: 分け合う辺だけ。予報区の境と、その中の境を分
     try T.expectApproxEqAbs(@as(f64, 3), ce.p[1], 1e-9);
 }
 
+test "地域の格子: 中は番号、穴と外は 0。隣り合う地域に隙間も重なりも無い" {
+    var ar = std.heap.ArenaAllocator.init(T.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const sq = struct {
+        fn f(al: std.mem.Allocator, la0: f64, lo0: f64, la1: f64, lo1: f64) ![]const [2]f64 {
+            return al.dupe([2]f64, &.{ .{ la0, lo0 }, .{ la0, lo1 }, .{ la1, lo1 }, .{ la1, lo0 }, .{ la0, lo0 } });
+        }
+    }.f;
+    const rs = [_]Region{
+        .{ .code = 1, .office = 1, .name = "", .rings = &.{ try sq(a, 35, 138.5, 36, 139), try sq(a, 35.4, 138.7, 35.6, 138.8) } },
+        .{ .code = 2, .office = 1, .name = "", .rings = &.{try sq(a, 35, 139, 36, 139.5)} },
+    };
+    // 北緯 35.5・東経 139 のタイル
+    const t = [2]u16{ 113, 50 };
+    var g: [TILE * TILE]u8 = undefined;
+    try paint(a, &rs, t, &g);
+    const at = struct {
+        fn f(b: *const [TILE * TILE]u8, tt: [2]u16, la: f64, lo: f64) u8 {
+            const w = world(la, lo);
+            const o = corner(tt[0], tt[1]);
+            const s: f32 = @floatCast(SPAN / TILE);
+            return b[@as(usize, @intFromFloat((w[1] - o[1]) / s)) * TILE + @as(usize, @intFromFloat((w[0] - o[0]) / s))];
+        }
+    }.f;
+    try T.expectEqual(@as(u8, 1), at(&g, t, 35.2, 138.9));
+    try T.expectEqual(@as(u8, 2), at(&g, t, 35.2, 139.1));
+    try T.expectEqual(@as(u8, 0), at(&g, t, 35.5, 138.75)); // 穴
+    try T.expectEqual(@as(u8, 0), at(&g, t, 36.1, 139.1));
+    for (0..TILE) |y| {
+        const row = g[y * TILE ..][0..TILE];
+        const i = std.mem.indexOfScalar(u8, row, 2) orelse continue;
+        if (i > 0) try T.expectEqual(@as(u8, 1), row[i - 1]);
+    }
+}
+
 test "飛び方: 端は元の眺めのまま、途中は高く、回るのは近い方へ" {
     const a = View{ .p = .{ 0, 0 }, .dist = 100, .yaw = 3, .pitch = 0.6 };
     const b = View{ .p = .{ 800, 0 }, .dist = 150, .yaw = -3, .pitch = 0.6 };
@@ -328,5 +419,5 @@ test "ファイル: 大きさや番号の合わないものは読まない" {
     std.mem.writeInt(u16, b[@sizeOf(DemHead)..][2..4], Y0, .little);
     try T.expectEqual(@as(usize, RES * RES), readDem(b).?.data.len);
     try T.expect(readDem(b[0 .. b.len - 2]) == null);
-    try T.expect(readGeo("NIPGEO1\n\x01\x00\x00\x00\x00\x00\x00\x00") == null);
+    try T.expect(readGeo("NIPGEO2\n\x01\x00\x00\x00\x00\x00\x00\x00") == null);
 }

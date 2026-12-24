@@ -29,7 +29,9 @@ var retry: ?loop.Timer = null;
 var retry_ms: u64 = 5000;
 
 var ar: ?std.heap.ArenaAllocator = null;
-var evs: []hazard.Ev = &.{};
+pub var evs: []hazard.Ev = &.{};
+/// 一覧が新しくなるたびに増える(日本の地図が、緊急地震速報に気づくため)
+pub var rev: u32 = 0;
 /// 一覧の並び(新しい順の添字)
 var order: [512]u16 = undefined;
 var n_order: usize = 0;
@@ -111,6 +113,7 @@ fn handle(app: *App, line: []const u8) void {
         if (ar) |*old| old.deinit();
         ar = na;
         evs = v.ev;
+        rev +%= 1;
         sortOrder();
         sel = null;
     } else if (std.mem.startsWith(u8, line, "{\"k\":\"here\"")) {

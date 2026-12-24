@@ -73,6 +73,15 @@ fn obj(v: std.json.Value, k: []const u8) ?std.json.Value {
     return if (v == .object) v.object.get(k) else null;
 }
 
+fn truth(v: ?std.json.Value) bool {
+    const x = v orelse return false;
+    return x == .bool and x.bool;
+}
+/// 緊急地震速報の、地震ごとの番号(続報と取り消しで同じ)
+fn eventId(e: std.json.Value) []const u8 {
+    return str(obj(obj(e, "issue") orelse return "", "eventId"));
+}
+
 /// 気象庁の時刻 "2026/12/19 23:13:00"(日本時間)→ UNIX 秒
 pub fn parseJst(s: []const u8) i64 {
     return if (s.len >= 19) parseIso(s[0..19]) - 9 * 3600 else 0;
@@ -103,11 +112,18 @@ pub fn parseP2p(a: std.mem.Allocator, text: []const u8) ![]Ev {
     const v = try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{});
     var out = std.ArrayList(Ev).init(a);
     if (v != .array) return out.items;
-    for (v.array.items) |e| {
+    // 取り消された緊急地震速報(取り消しの文と、同じ eventId の前の文)
+    var gone = std.ArrayList([]const u8).init(a);
+    for (v.array.items) |e| if (truth(obj(e, "cancelled")) and num(obj(e, "code")) == 556) {
+        try gone.append(eventId(e));
+    };
+    next: for (v.array.items) |e| {
+        // 訓練・試験の文
+        if (truth(obj(e, "test"))) continue;
         const code: i64 = @intFromFloat(num(obj(e, "code")));
         // WebSocket で届くものは _id
         const id = if (str(obj(e, "id")).len > 0) str(obj(e, "id")) else str(obj(e, "_id"));
-        const cancelled = if (obj(e, "cancelled")) |cx| cx == .bool and cx.bool else false;
+        const cancelled = truth(obj(e, "cancelled"));
         switch (code) {
             551, 556 => {
                 const q = obj(e, "earthquake") orelse continue;
@@ -122,6 +138,7 @@ pub fn parseP2p(a: std.mem.Allocator, text: []const u8) ![]Ev {
                     try out.append(.{ .ty = "EQ", .id = id, .lat = la, .lon = lo, .mag = m, .lv = @max(scaleLevel(sc), eqLevel(m)), .name = str(obj(h, "name")), .t = parseJst(str(obj(q, "time"))), .src = "気象庁", .note = scaleName(sc) });
                 } else {
                     if (cancelled) continue;
+                    for (gone.items) |g| if (g.len > 0 and std.mem.eql(u8, g, eventId(e))) continue :next;
                     // 強い揺れの来る地域(最大の予想震度)
                     var top: i64 = 0;
                     if (obj(e, "areas")) |ar| if (ar == .array) for (ar.array.items) |x| {
@@ -312,6 +329,19 @@ test "p2p quake" {
     try std.testing.expectEqual(@as(u8, 2), evs[1].lv);
     try std.testing.expectEqualStrings("津波注意報", evs[2].note);
     try std.testing.expectEqual(@as(u8, 1), evs[2].lv);
+}
+
+test "緊急地震速報の取り消しと訓練" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const q =
+        \\"earthquake":{"hypocenter":{"latitude":35,"longitude":139,"magnitude":6,"name":"甲"},"originTime":"2026/12/18 21:54:48"}}
+    ;
+    const evs = try parseP2p(ar.allocator(), "[{\"code\":556,\"cancelled\":true,\"issue\":{\"eventId\":\"A\"}}," ++
+        "{\"code\":556,\"cancelled\":false,\"issue\":{\"eventId\":\"A\"}," ++ q ++ "," ++
+        "{\"code\":556,\"test\":true,\"cancelled\":false,\"issue\":{\"eventId\":\"C\"}," ++ q ++ "," ++
+        "{\"code\":556,\"test\":false,\"cancelled\":false,\"issue\":{\"eventId\":\"B\"}," ++ q ++ "]");
+    try std.testing.expectEqual(@as(usize, 1), evs.len);
 }
 
 test "notify level" {
