@@ -751,7 +751,8 @@ pub const App = struct {
         } else if (!self.dashboard.loaded) {
             // 最後に WASM ウィジェットを読み、1回実行しておく(wasm3 は関数を初回呼び出し時にコンパイルする)
             self.dashboard.prewarm();
-        }
+            self.warm_timer.arm(12, 0);
+        } else if (@import("../desktop/character.zig").currentModel().len > 0 and @import("../desktop/visualizer.zig").warm(self)) self.warm_timer.arm(100, 0);
     }
 
     /// つながっている Wi-Fi の SSID をワーカースレッドで聞く(netdbus の "ame-net ssid")。

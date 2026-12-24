@@ -487,6 +487,9 @@ const State = struct {
     col_src: []ColSrc = &.{},
     /// 揺らす骨 × 当たり判定ごとの、近づいてよい距離(0 = 当たらない)
     col_gap: []sway.Gap = &.{},
+    /// 同じものを SIMD 用に並べ直したもの
+    col_pack: []sway.Pack = &.{},
+    gap_pack: []sway.GapPack = &.{},
     col_t: f32 = -1,
     /// ひじの円の上の位置(左・右)と、筒の手の行き先(drumPose が決め、placeArms が解く)
     arm: [2]arms.State = .{ .{}, .{} },
@@ -2222,6 +2225,11 @@ fn setupPhys(m: *const pmx.Model) void {
             g.* = if (own < thick * @as(f32, if (torso) NEAR else 1)) own * SLACK else thick;
         }
     };
+    const nc = st.colliders.len;
+    const np = sway.packs(nc);
+    st.col_pack = ca.alloc(sway.Pack, np) catch return;
+    st.gap_pack = ca.alloc(sway.GapPack, st.phys.len * np) catch return;
+    for (0..st.phys.len) |pi| sway.packGaps(st.col_gap[pi * nc ..][0..nc], st.gap_pack[pi * np ..][0..np]);
 }
 
 /// 骨 i が、骨 top かその子孫か
@@ -2242,11 +2250,15 @@ fn freePhys() void {
     ca.free(st.colliders);
     ca.free(st.col_src);
     ca.free(st.col_gap);
+    ca.free(st.col_pack);
+    ca.free(st.gap_pack);
     st.phys_of = &.{};
     st.phys = &.{};
     st.colliders = &.{};
     st.col_src = &.{};
     st.col_gap = &.{};
+    st.col_pack = &.{};
+    st.gap_pack = &.{};
 }
 
 /// 揺らす骨の、このコマの回転(親から見た)。g: 親の変換に、この骨の根元への移動を掛けたもの
@@ -2259,12 +2271,13 @@ fn physRot(m: *const pmx.Model, i: usize, pi: usize, g: Mat, t: f32) Mat {
     const up = if (ph.parent) |p| blendRot(ident(), st.phys[p].push, sway.PUSH_KEEP) else ident();
     if (st.col_t != t) updateColliders(m, t, W);
     const nc = st.colliders.len;
-    const gaps = if (st.col_gap.len > 0) st.col_gap[pi * nc ..][0..nc] else st.col_gap;
+    const np = st.col_pack.len;
+    const body: sway.Body = if (st.gap_pack.len > 0) .{ .cols = st.colliders, .gaps = st.col_gap[pi * nc ..][0..nc], .packs = st.col_pack, .gap_packs = st.gap_pack[pi * np ..][0..np] } else .{};
     const ag = animGlobal(m, i, t);
     // 重力: 骨の傾き(向きの回転は除く)を、垂れる割合だけ戻す。ダンスのモーションが髪まで動かすときは、その形のまま
     const keyed = if (st.motion) |*mt| motionLive() and i < mt.track.len and mt.track[i] >= 0 else false;
     const sag = if (ph.hang > 0 and !keyed) scaleRot(rotFromTo(dir3(ag, .{ 0, 1, 0 }), .{ 0, 1, 0 }), ph.hang) else ident();
-    const tip = ph.step(head, dir3(W, dir3(sag, dir3(ag, ph.rest))), up, t, st.colliders, gaps);
+    const tip = ph.step(head, dir3(W, dir3(sag, dir3(ag, ph.rest))), up, t, body);
     // 揺れた向き → 親から見た回転(休んだ向きから、今の向きへ)
     const now_m = dir3T(W, .{ tip[0] - head[0], tip[1] - head[1], tip[2] - head[2] });
     return rotFromTo(ph.rest, norm(dir3T(g, now_m)));
@@ -2281,6 +2294,7 @@ fn updateColliders(m: *const pmx.Model, t: f32, W: Mat) void {
         col.a = .{ a[0], a[1], a[2] };
         col.b = .{ b[0], b[1], b[2] };
     }
+    sway.pack(st.colliders, st.col_pack);
 }
 
 /// 当たり判定の骨の、このコマの変換を先に求めておく(返り値はその骨)

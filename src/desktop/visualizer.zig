@@ -110,6 +110,17 @@ fn onSound(ctx: *anyopaque) void {
     if (loop.nowMs() -| v.drawn_ms > IDLE_MS) v.spec.stop();
 }
 
+/// シェーダを先に用意する(曲が鳴った最初のコマで画面が止まらないように)。1 回に 1 つ。まだ残っていれば true
+pub fn warm(app: *const App) bool {
+    if (style(app) == .off) return false;
+    if (prog == 0) {
+        prog = gfx.program(vs, fs) catch return false;
+        return true;
+    }
+    if (prog_goo == 0) prog_goo = gfx.program(goo_vs, goo_fs) catch 0;
+    return false;
+}
+
 /// eye: カメラ・at: 足元の真ん中・unit: 長さの基準(身長の 1/1.6)・head: 頭の後ろの点(ワールド座標)。back: 体より奥の半分
 pub fn draw(app: *App, back: bool, vp: [16]f32, eye: [3]f32, at: [3]f32, unit: f32, head: [3]f32, view: [2]f32) void {
     const v = if (s) |*x| x else return;
