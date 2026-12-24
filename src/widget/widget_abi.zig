@@ -65,6 +65,8 @@ pub const Action = enum(u32) {
     toggle_dnd = 8,
     open_launcher = 9,
     mute = 10,
+    /// カレンダーで日を押した。値は DayMarks と同じ決まりの数
+    select_day = 11,
     _,
 };
 
@@ -83,4 +85,21 @@ pub const TickQuote = extern struct {
 pub const Ticker = extern struct {
     n: u32 = 0,
     q: [32]TickQuote = [_]TickQuote{.{}} ** 32,
+};
+
+/// 予定のある日の印(calendar ウィジェット)。ウィジェットが ame_days() でアドレスを教え、ホストが書く(Ticker と同じ理由で Store とは別)。
+/// 日は (年 * 12 + 月 - 1) * 31 + 日 - 1 の数で表す
+pub const DayMarks = extern struct {
+    pub const MONTHS = 17;
+    /// 最初の月(年 * 12 + 月 - 1)
+    first: i32 = 0,
+    /// 選んでいる日(-1 = 無し)
+    sel: i32 = -1,
+    /// 日ごとに 3 色まで(0xRRGGBB、0 = 無し)
+    col: [MONTHS * 31][3]u32 = [_][3]u32{.{ 0, 0, 0 }} ** (MONTHS * 31),
+
+    pub fn at(self: *DayMarks, key: i32) ?*[3]u32 {
+        const i = key - self.first * 31;
+        return if (i >= 0 and i < self.col.len) &self.col[@intCast(i)] else null;
+    }
 };

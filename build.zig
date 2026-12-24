@@ -209,7 +209,7 @@ pub fn build(b: *std.Build) void {
     }
     b.installArtifact(ctl);
 
-    const cmds = [_][]const u8{ "ame-lyrics", "ame-ai", "ame-agent", "ame-config", "ame-weather", "ame-airpods", "ame-handtrack", "ame-keyring", "amaterasu", "ame-tajikara", "ame-yatagarasu", "ame-pvkit", "ame-intel", "ame-track", "ame-elect", "ame-city", "ame-hazard", "ame-vuln" };
+    const cmds = [_][]const u8{ "ame-lyrics", "ame-ai", "ame-agent", "ame-config", "ame-weather", "ame-airpods", "ame-handtrack", "ame-keyring", "amaterasu", "ame-tajikara", "ame-yatagarasu", "ame-pvkit", "ame-intel", "ame-track", "ame-elect", "ame-city", "ame-hazard", "ame-vuln", "ame-cal" };
     // --- 画面を持たない小さな道具(標準入出力でやりとりする。src/cmd/。libc だけ)---
     for (cmds) |name| {
         const t = b.addExecutable(.{
@@ -480,7 +480,7 @@ fn addOdinInputs(b: *std.Build, run: *std.Build.Step.Run, name: []const u8) void
 
 /// D-Bus を使う小さな道具(鍵束・明るさ・電源プロファイル)
 fn usesDbus(name: []const u8) bool {
-    for ([_][]const u8{ "ame-keyring", "amaterasu", "ame-tajikara" }) |n| if (std.mem.eql(u8, name, n)) return true;
+    for ([_][]const u8{ "ame-keyring", "amaterasu", "ame-tajikara", "ame-cal" }) |n| if (std.mem.eql(u8, name, n)) return true;
     return false;
 }
 

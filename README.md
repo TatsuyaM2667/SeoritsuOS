@@ -32,7 +32,7 @@ Chimera Linux(musl + dinit)向け。SDDM から選べるセッションつき。
 | ![回るレコードと同期歌詞](docs/screenshots/anim-media.webp) | ![打つたびに並び替わる](docs/screenshots/anim-launcher.webp) |
 
 - **上: ダッシュボード** — 4 つのタブ
-  - ダッシュボード: 天気・機種/CPU/GPU 名・ユーザーの写真(クリックで選べる)・カレンダー・メディア
+  - ダッシュボード: 天気・機種/CPU/GPU 名・ユーザーの写真(クリックで選べる)・カレンダー・メディア・**予定**(Google・iCloud のカレンダーをまとめて。予定のある日に点が付き、日を押すとその日の予定が出る)
   - メディア: 回るレコードと、それを包む液体のスペクトラム(録音して ame-shell の中で FFT)、トーンアーム(再生中は針が盤面の溝に乗り、曲の進みに合わせて内側へ)、曲名・アーティスト・**アルバム名**、**同期歌詞**(今の行だけが 1 行ずつポンと出る。上・下をクリックで前・次の行へ、ホイールで前後の行を見る)
     - 歌詞の取り寄せ先: プレーヤー自身の歌詞ファイル → キャッシュ → music-tui の歌詞サーバ → LRCLIB → NetEase → 酷狗(Kugou)→ 曲名だけで LRCLIB。YouTube などの「【MV】アーティスト「曲名」」「〜 - Topic」といった書き方は、検索の前にアーティストと曲名へ整えます
     - プレーヤーが歌詞を持っている場合は `$XDG_RUNTIME_DIR/lyrics/<MPRIS のプレーヤー名>.lrc`(`[ti:]` `[ar:]` `[al:]` つきの LRC)に置くと、LRCLIB より優先して使います。曲が変わったら書き換えるか消してください
@@ -451,6 +451,14 @@ cp /usr/local/share/ame-shell/examples/autostart ~/.config/ame-shell/autostart  
 
 **ユーザーの写真**(ダッシュボード左上の丸): 押すと `~/Pictures` の画像が並びます。ほかの場所の写真は「ファイルから選ぶ…」(O キー、`ame-ctl avatar pick`)でファイル選択の画面から。`~/Pictures` に画像が無ければ、すぐにファイル選択の画面を開きます。
 
+**カレンダー**(ダッシュボードの予定): 「Google カレンダー」「iCloud カレンダー」のボタン、または端末の `ame-cal login google` / `ame-cal login icloud` でつなぎます。いくつでもつなげ、まとめて並びます。今は**読むだけ**です(予定の書き換えはしません)。
+
+- **iCloud**: Apple Account のパスワードではなく、[account.apple.com](https://account.apple.com) の「アプリ用パスワード」で作ったものを入れます。
+- **Google**: 自分用の接続の ID が要ります。[Google Cloud](https://console.cloud.google.com) でプロジェクトを作り、「CalDAV API」を有効にし、OAuth 同意画面を設定して、種類が「デスクトップ アプリ」の OAuth クライアントを作ります。`ame-cal login google` にその ID とシークレットを入れると、ブラウザで許可を聞かれます。同意画面の公開ステータスが「テスト」のままだと、許可が 7 日で切れます(「本番環境」にする)。
+- ほかの CalDAV(Nextcloud など): `ame-cal login caldav https://…`
+- パスワードや許可は鍵束(`ame-keyring`)にだけ入れ、送る先はつないだサーバー(https)だけです。予定は `~/.cache/ame-shell/calendar.json`(自分だけが読める)に覚えるので、つながっていなくても見られます。やめるときは `ame-cal logout`(鍵束と、覚えた予定からも消えます)。
+- 取り直すのは、ダッシュボードを開いたとき(前から 15 分以上たっていれば)と、右上の丸い矢印を押したとき。
+
 ## ame-ctl
 
 ```
@@ -528,6 +536,7 @@ sh scripts/install-apps.sh --uninstall     # この script が入れたものだ
 | `ame-elect` | 開票の数え(米国の中間選挙: Call the Map、フランス大統領選: 内務省の data.gouv.fr)と支持率(Wikipedia)を集めて JSON の行で流す(オペレーションスペースの選挙の画面用。鍵は要らない) | | |
 | `ame-vuln` | ame-shell が使う言語・ライブラリ・道具(Zig・Odin・wasm3・stb_image・nanosvg・FreeType・HarfBuzz・Mesa・mpv・FFmpeg・OpenSSL・musl・Linux-PAM・yt-dlp など)の脆弱性を NVD で見張り、入っている版に当てはまるもの・名前で見つかった新しいものを通知する(起動したときと 6 時間ごと。`ame-vuln --report` で今の表。版の番号で判定し、配布元の修正は見ない) | | |
 | `ame-hazard` | 世界の自然災害を集めて JSON の行で流す(P2P地震情報の WebSocket で緊急地震速報・震度・津波を即時に、USGS・GDACS・NASA EONET を数分ごとに。通知するものも決める。鍵は要らない) | | |
+| `ame-cal` | Google・iCloud・ほかの CalDAV のカレンダーの予定を取ってくる(読むだけ。`ame-cal login google\|icloud`、`ame-cal 7` で 7 日分、`sync`、`--json`、`logout`)。秘密は鍵束に | | |
 | `ame-city` | PLATEAU の建物(CityGML)・OpenStreetMap の道と線路・川・駅・建物・都営の電車とバス(ODPT)・交通量(JARTIC)・航空機・天気・事件と事故(Google ニュース)・運行情報(Yahoo!路線情報)・ライブカメラ(YouTube、yt-dlp)を集めて JSON の行で流す(オペレーションスペースの都市の 3D 地図用。鍵は要らない) | | |
 | `ame-track` | 航空機(OpenSky・adsb.lol)・船(Digitraffic の AIS)の今の位置を集めて JSON の行で流す(`air` / `sea`。オペレーションスペースの航空・船舶の地図用。鍵は要らない) | | |
 | `ame-lyrics` | 曲の同期歌詞(LRC)を探す | | |

@@ -1,6 +1,16 @@
 // カレンダー: 月表示。‹ › で月を移動するとグリッドが横にスライドする。今日は発光する丸。
 // 表示中の月オフセットは state に入るので、ホットリロードしても見ている月が保たれる。
+// 予定のある日には点が付き(色はカレンダーごと)、日を押すとその日の予定が出る(ホストが ame_days() の表に書く)。
 const ame = @import("ame.zig");
+const abi = @import("abi");
+
+var days: abi.DayMarks = .{};
+fn ame_days() callconv(.C) u32 {
+    return @intFromPtr(&days);
+}
+comptime {
+    @export(ame_days, .{ .name = "ame_days" });
+}
 
 pub const W = struct {
     pub var state: extern struct {
@@ -59,6 +69,9 @@ pub const W = struct {
         ame.clip(0, 58, w, 6 * CELL_H + 4);
         const sx = st.slide.x * w; // 月送りのスライド
         const first = dow(y, m, 1);
+        month0 = (y * 12 + m - 1) * 31;
+        first_dow = first;
+        n_days = daysIn(y, m);
         const nd = daysIn(y, m);
         var d: i32 = 1;
         while (d <= nd) : (d += 1) {
@@ -73,6 +86,13 @@ pub const W = struct {
                 ame.grad(cx - 14, cy - 13, 28, 26, 13, ame.rgba(ame.mix(s.accent, 0xffffff, 0.3), 1), ame.rgba(s.accent, 1));
             } else if (st.hover == idx) {
                 ame.rect(cx - 14, cy - 13, 28, 26, 13, ame.rgba(0xffffff, 0.10 * st.hl.x));
+            }
+            const key = month0 + d - 1;
+            if (key == days.sel) ame.border(cx - 14, cy - 13, 28, 26, 13, ame.rgba(s.accent, 1), 1.5);
+            if (days.at(key)) |cols| {
+                var n: f32 = 0;
+                for (cols) |k| n += if (k != 0) 1 else 0;
+                for (cols, 0..) |k, i| if (k != 0) ame.rect(cx - 2 + (@as(f32, @floatFromInt(i)) - (n - 1) / 2) * 5.5, cy + 8, 3.5, 3.5, 1.75, ame.rgba(if (today) 0x08101e else ame.mix(k, 0xffffff, 0.15), 1));
             }
             const col: u32 = if (today) 0x08101e else if (col_i == 0) 0xff8a9b else if (col_i == 6) 0x8ab4ff else s.text;
             ame.text(cx, cy + 5, 13.5, ame.rgba(col, 1), ame.fmt("{d}", .{@as(u32, @intCast(d))}), today, .center, 0, 0);
@@ -102,6 +122,11 @@ pub const W = struct {
         }
         if (kind == .press or kind == .scroll_up or kind == .scroll_down) {
             var dir: i32 = 0;
+            const d = hv - first_dow;
+            if (kind == .press and hv < 100 and d >= 0 and d < n_days) {
+                ame.act(.select_day, @floatFromInt(month0 + d));
+                return true;
+            }
             if ((kind == .press and hv == 100) or kind == .scroll_up) dir = -1;
             if ((kind == .press and hv == 101) or kind == .scroll_down) dir = 1;
             if (kind == .press and hv == 102) {
@@ -121,6 +146,10 @@ pub const W = struct {
         return redraw;
     }
 
+    // 最後に描いた月(押された日を求めるため)
+    var month0: i32 = 0;
+    var first_dow: i32 = 0;
+    var n_days: i32 = 0;
     var last_w: f32 = 380;
     fn lastW() f32 {
         return last_w;

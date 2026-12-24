@@ -11,10 +11,18 @@ pub const Bus = struct {
     why_len: usize = 0,
 
     pub fn open() ?Bus {
+        return on(c.DBUS_BUS_SYSTEM);
+    }
+
+    pub fn session() ?Bus {
+        return on(c.DBUS_BUS_SESSION);
+    }
+
+    fn on(which: c.DBusBusType) ?Bus {
         var e0 = DBusError{};
         const errp: *c.DBusError = @ptrCast(&e0);
         c.dbus_error_init(errp);
-        const conn = c.dbus_bus_get_private(c.DBUS_BUS_SYSTEM, errp) orelse {
+        const conn = c.dbus_bus_get_private(which, errp) orelse {
             c.dbus_error_free(errp);
             return null;
         };

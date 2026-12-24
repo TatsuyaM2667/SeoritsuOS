@@ -24,6 +24,7 @@
 | `ame-elect` | 開票の数え(Call the Map の races.json を 5 分〜1 時間ごと、data.gouv.fr の県ごとの結果を 30 分ごと)と支持率(Wikipedia を 3 時間ごと)。読み方は `src/lib/elect.zig` | → 1 行 1 つの JSON(us / fr / poll)。親が閉じると終わる |
 | `ame-vuln` | 脆弱性の見張り: 起動したときと 6 時間ごとに NVD の CVE API 2.0(7 秒あけて)。版は apk / pkg・third_party・作った Zig。読み方は `src/lib/vuln.zig` | → `{"k":"vuln","lv","s","b"}` を `src/desktop/vulnwatch.zig` が通知に。知らせたものは `~/.local/state/ame-shell/vuln-seen` |
 | `ame-hazard` | 災害: P2P地震情報の WebSocket(`ame-yatagarasu --ws`)につなぎっぱなし、USGS を 2 分・GDACS を 10 分・EONET を 30 分ごと、現在地を wttr.in で。読み方と通知の決まりは `src/lib/hazard.zig`。ame-shell と一緒にいつも動く | → 1 行 1 つの JSON(hz / alert / here)。親が閉じると終わる |
+| `ame-cal` | カレンダー(CalDAV): つなぐ先は鍵束(`src/cmd/secrets.zig`、org.freedesktop.secrets)、通信は `ame-yatagarasu -K -`(秘密は標準入力で渡す)。予定の読み方とくり返しの展開は `src/lib/ical.zig` | → `~/.cache/ame-shell/calendar.json`(0600)。`src/frame/agenda.zig` が読み、日ごとの点は `abi.DayMarks` で calendar の札へ |
 | `ame-city` | 都市の 3D 地図: PLATEAU の CityGML を流し読みして `.pbl` に(`src/lib/plateau.zig`)、Overpass の道・線路・川・駅の会社・名前のある建物、ODPT・JARTIC・adsb.lol・Open-Meteo を数秒〜10 分ごと。Google ニュースの事件・事故(10 分)、Yahoo!路線情報の運行情報(5 分)、YouTube のライブカメラ(yt-dlp、30 分)、会社のロゴ(ファビコン)。読み方は `src/lib/citydata.zig` | → 1 行 1 つの JSON(bldg / net / train / bus / traffic / air / wx / news / delay / cam / logo)。親が閉じると終わる |
 | `ame-airpods head` / `battery` / `find` | AirPods の頭の動き・電池・接続中のもの(AAP、Linux) | → 1 行 1 つの JSON(head は止めるまで流し続ける) |
 | `ame-handtrack [-d カメラ]` | カメラに映った手の形と位置・関節 21 点(ame-hand で推論) | → 1 行 1 つの JSON(status / frame。止めるまで流し続ける) |

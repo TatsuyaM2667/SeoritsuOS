@@ -11,6 +11,7 @@ const surface = @import("../core/surface.zig");
 const sys = @import("../platform/sys.zig");
 const barmod = @import("../desktop/bar.zig");
 const data = @import("data.zig");
+const agenda = @import("agenda.zig");
 const abi = @import("../widget/widget_abi.zig");
 const Frame = @import("frame.zig").Frame;
 const loop = @import("../platform/loop.zig");
@@ -31,7 +32,7 @@ const tabs = [_]struct { icon: []const u8, label: []const u8 }{
     .{ .icon = "\u{F0570}", .label = "ワークスペース" },
 };
 
-const Btn = enum(u8) { none, tab0, tab1, tab2, tab3, prev, play, next, big_prev, big_play, big_next, ws0, shuffle, loop, avatar };
+const Btn = enum(u8) { none, tab0, tab1, tab2, tab3, prev, play, next, big_prev, big_play, big_next, ws0, shuffle, loop, avatar, cal_sync, cal_google, cal_icloud };
 
 pub const View = struct {
     tab: usize = 0,
@@ -75,7 +76,7 @@ const WS_GAP: f32 = 10;
 
 pub fn size(f: *Frame) [2]f32 {
     return switch (f.dashv.tab) {
-        0 => .{ 900, TAB_H + 100 + GAP + 250 + PAD },
+        0 => .{ 900, TAB_H + 100 + GAP + 250 + GAP + agenda.H + PAD },
         // メディアは横に広いので、画面に収まる幅に抑える(中身は幅に合わせて配置する)
         1 => .{ @min(1180, f.W - f.BW() - f.T() - 2 * f.R() - 30), TAB_H + 380 + PAD },
         2 => .{ @min(1040, f.W - f.BW() - f.T() - 2 * f.R() - 30), TAB_H + 330 + PAD },
@@ -274,6 +275,21 @@ fn drawDash(f: *Frame, cv: *gfx.Canvas, dt: f32, w: f32) bool {
     {
         card(cv, media_x, y0, media_w, 100 + GAP + 250);
         if (drawMediaSmall(f, cv, media_x, y0, media_w, 360)) animating = true;
+    }
+
+    // 予定(カレンダーで選んだ日と、その先)
+    {
+        const y2 = y1 + 250 + GAP;
+        card(cv, PAD, y2, w - PAD * 2, agenda.H);
+        const h = agenda.draw(&app.dashboard.agenda, cv, PAD, y2, w - PAD * 2, switch (v.hover) {
+            .cal_sync => .sync,
+            .cal_google => .google,
+            .cal_icloud => .icloud,
+            else => .none,
+        });
+        for ([_][4]f32{ h.sync, h.google, h.icloud }, [_]Btn{ .cal_sync, .cal_google, .cal_icloud }) |r, k| if (r[2] > 0) {
+            _ = addBtn(v, k, r[0], r[1] + TAB_H, r[2], r[3]);
+        };
     }
     return animating;
 }
@@ -907,6 +923,7 @@ fn drawWidget(f: *Frame, cv: *gfx.Canvas, name: []const u8, x: f32, y_abs: f32, 
     const wd = d.widgetByName(name) orelse return false;
     d.refreshStore();
     wd.writeStore(&d.store);
+    d.agenda.feed(wd);
     cv.save();
     cv.translate(x, f.dashv.cal_rect[1]);
     const res = wd.frame(dt, w, h);
@@ -946,6 +963,12 @@ pub fn pointer(f: *Frame, ev: surface.PointerEvent, lx: f32, ly: f32) bool {
                 else => .motion,
             };
             if (wd.pointer(k, lx - cr[0], cy - cr[1])) redraw = true;
+        }
+        // 予定の札の上のホイール: その日の入りきらない予定を送る(行き過ぎは描くときに直す)
+        if (ev.kind == .scroll and cy > cr[1] + cr[3] + GAP) {
+            const ag = &app.dashboard.agenda;
+            ag.off = if (ev.scroll < 0) ag.off -| 1 else ag.off + 1;
+            redraw = true;
         }
     }
     // 同期歌詞: 行の上でクリックするとその時間へ
@@ -1015,6 +1038,11 @@ pub fn pointer(f: *Frame, ev: surface.PointerEvent, lx: f32, ly: f32) bool {
             .avatar => {
                 f.closeAll();
                 app.wallpick.openAvatar();
+            },
+            .cal_sync => app.dashboard.agenda.sync(),
+            .cal_google, .cal_icloud => {
+                f.closeAll();
+                sys.spawnDetachedArgs("ame-terminal --title ame-cal -e sh -c 'ame-cal login \"$1\"; echo; printf \"Enter で閉じます \"; read x' sh \"$1\"", &.{if (hov == .cal_google) "google" else "icloud"});
             },
             else => {},
         }

@@ -22,6 +22,7 @@ const wasm = @import("../widget/wasm.zig");
 const abi = @import("../widget/widget_abi.zig");
 const bar = @import("bar.zig");
 const notify = @import("notify.zig");
+const agenda = @import("../frame/agenda.zig");
 
 const PANEL_W: f32 = 420;
 const SW: u32 = 460;
@@ -53,10 +54,12 @@ pub const Dashboard = struct {
     dnd: bool = false,
     loaded: bool = false,
     watch_added: bool = false,
+    /// カレンダーの予定(どの画面のダッシュボードも同じものを見る)
+    agenda: agenda.Agenda,
 
     pub fn create(app: *App) !*Dashboard {
         const self = try app.alloc.create(Dashboard);
-        self.* = .{ .app = app, .tick_timer = try loop.Timer.init() };
+        self.* = .{ .app = app, .tick_timer = try loop.Timer.init(), .agenda = .{ .app = app } };
         try app.loop.add(self.tick_timer.fd, c.EPOLLIN, self, onTick);
         return self;
     }
@@ -125,6 +128,7 @@ pub const Dashboard = struct {
         self.fillStore();
         for (&self.cards) |*cd| if (cd.widget) |w| {
             w.writeStore(&self.store);
+            self.agenda.feed(w);
             _ = w.height(PANEL_W - PAD * 2 - 24);
             _ = w.frame(0, PANEL_W - PAD * 2 - 24, 100);
             _ = w.pointer(.leave, 0, 0);
@@ -172,6 +176,7 @@ pub const Dashboard = struct {
                 netdbus.detached(&.{ "ame-bt", "power", if (self.store.bt_on != 0) "off" else "on" });
                 self.store.bt_on ^= 1;
             },
+            .select_day => self.agenda.select(v),
             .toggle_dnd => self.dnd = !self.dnd,
             .open_launcher => {
                 self.close();
@@ -268,6 +273,7 @@ pub const Dashboard = struct {
         }
         if (self.is_open) return;
         const app = self.app;
+        self.agenda.refresh();
         if (!self.loaded) self.loadWidgets();
         if (self.surf == null) {
             const out = app.activeOutput() orelse return;
@@ -400,6 +406,7 @@ pub const Dashboard = struct {
             if (!self.is_open) cd.appear.set(0);
             if (cd.appear.step(dt)) animating = true;
             w.writeStore(&self.store);
+            self.agenda.feed(w);
             const want_h = w.height(inner_w - 24);
             if (cd.h.target != want_h) cd.h.set(want_h);
             if (cd.h.x == 60 and cd.h.target != 60 and !cd.h.moving()) cd.h.snap(want_h);
