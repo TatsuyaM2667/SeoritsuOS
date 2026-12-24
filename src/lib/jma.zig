@@ -265,6 +265,62 @@ fn volcanoLevel(code: []const u8) u8 {
     };
 }
 
+// ---------------------------------------------------------------------------
+// 火山の監視カメラ(www.data.jma.go.jp/vois/data/obs/volcam)
+// ---------------------------------------------------------------------------
+
+/// カメラ 1 台。v = 番号(100 で割ると火山の番号)、name = 置いてある所、m = 火山
+pub const Cam = struct { v: u32, name: []const u8, m: []const u8, x: f32 = 0, z: f32 = 0 };
+/// 画面へ送る 1 行
+pub const Cams = struct { k: []const u8 = "cams", c: []const Cam = &.{} };
+/// 画像の前に送る 1 行。t = 撮った時刻。続けて w * h * 4 バイトの RGBA(休止中のカメラは w = 0)
+pub const Shot = struct { k: []const u8 = "shot", v: u32 = 0, w: u32 = 0, h: u32 = 0, t: i64 = 0 };
+
+/// カメラの一覧のページ: <a href='./volcam.php?VC=50601'>桜島 牛根</a>
+pub fn parseCams(a: std.mem.Allocator, html: []const u8) ![]Cam {
+    var out = std.ArrayList(Cam).init(a);
+    var it = std.mem.splitSequence(u8, html, "volcam.php?VC=");
+    _ = it.next();
+    while (it.next()) |s| {
+        const n = std.mem.indexOfNone(u8, s, "0123456789") orelse continue;
+        const v = std.fmt.parseInt(u32, s[0..n], 10) catch continue;
+        const b = (std.mem.indexOfScalar(u8, s, '>') orelse continue) + 1;
+        const e = std.mem.indexOfScalarPos(u8, s, b, '<') orelse continue;
+        const label = std.mem.trim(u8, s[b..e], " \r\n\t");
+        const sp = std.mem.indexOfScalar(u8, label, ' ') orelse continue;
+        for (out.items) |o| {
+            if (o.v == v) break;
+        } else try out.append(.{ .v = v, .m = label[0..sp], .name = label[sp + 1 ..] });
+    }
+    return out.items;
+}
+
+/// カメラ 1 台のページから、いちばん新しい画像: "506_8200C990/20261225011200.jpg"
+pub fn newestShot(html: []const u8) ?[]const u8 {
+    var best: ?[]const u8 = null;
+    var it = std.mem.splitSequence(u8, html, "\"../camera/");
+    _ = it.next();
+    while (it.next()) |s| {
+        const p = s[0 .. std.mem.indexOfScalar(u8, s, '"') orelse continue];
+        const sl = std.mem.indexOfScalar(u8, p, '/') orelse continue;
+        // 名前の形が違うものは使わない(この文字列から URL を作る)
+        if (shotTime(p) == 0 or p.len != sl + 19 or !std.mem.endsWith(u8, p, ".jpg")) continue;
+        for (p[0..sl]) |ch| {
+            if (!std.ascii.isAlphanumeric(ch) and ch != '_') break;
+        } else if (best == null or std.mem.order(u8, p[sl..], best.?[std.mem.indexOfScalar(u8, best.?, '/').?..]) == .gt) best = p;
+    }
+    return best;
+}
+
+/// 画像の名前の、撮った時刻(日本時間)。読めなければ 0
+pub fn shotTime(path: []const u8) i64 {
+    const n = path[(std.mem.lastIndexOfScalar(u8, path, '/') orelse return 0) + 1 ..];
+    if (n.len < 14) return 0;
+    for (n[0..14]) |ch| if (!std.ascii.isDigit(ch)) return 0;
+    var b: [25]u8 = undefined;
+    return hazard.parseIso(std.fmt.bufPrint(&b, "{s}-{s}-{s}T{s}:{s}:{s}+09:00", .{ n[0..4], n[4..6], n[6..8], n[8..10], n[10..12], n[12..14] }) catch return 0);
+}
+
 pub const RawVolcano = struct { m: Mount, text: []const u8, lv: u8, t: i64 };
 
 /// volcano/data/warning.json: 噴火警報の出ている火山
@@ -416,4 +472,27 @@ test "火山: 噴火警報と、噴火速報" {
     try T.expectEqual(@as(usize, 1), e.len);
     try T.expectEqualStrings("551", e[0].m.code);
     try T.expectEqualStrings("噴火速報", e[0].text);
+}
+
+test "火山の監視カメラ: 一覧と、いちばん新しい画像" {
+    var ar = std.heap.ArenaAllocator.init(T.allocator);
+    defer ar.deinit();
+    const c = try parseCams(ar.allocator(),
+        \\<li><a href='./volcam.php?VC=50501'>霧島山 猪子石（新燃岳）</a></li>
+        \\<li><a href='./volcam.php?VC=50601'>桜島 牛根</a></li><a href='./volcam.php?VC=50601'>桜島 牛根</a>
+        \\<a href='./volcam.php?VC='>x y</a><a href='./volcam.php?VC=9'>名前だけ</a>
+    );
+    try T.expectEqual(@as(usize, 2), c.len);
+    try T.expectEqual(@as(u32, 50601), c[1].v);
+    try T.expectEqualStrings("桜島", c[1].m);
+    try T.expectEqualStrings("猪子石（新燃岳）", c[0].name);
+    const p = newestShot(
+        \\file_array[0]="../camera/506_8200C990/20261225011000.jpg";
+        \\file_array[1]="../camera/506_8200C990/20261225011200.jpg";
+        \\file_array[2]="../camera/../../x/20271225011200.jpg";file_array[3]="../camera/a?b/20271225011200.jpg";
+        \\file_array[4]="../camera/506_8200C990/2027.jpg";
+    ).?;
+    try T.expectEqualStrings("506_8200C990/20261225011200.jpg", p);
+    try T.expectEqual(hazard.parseIso("2026-12-25T01:12:00+09:00"), shotTime(p));
+    try T.expect(newestShot("<html>休止中</html>") == null);
 }

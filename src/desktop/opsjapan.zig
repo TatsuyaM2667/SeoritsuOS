@@ -51,6 +51,9 @@ pub fn setOn(app: *App, v: bool) void {
         };
     } else {
         stopReader(app);
+        stopShot(app);
+        if (shot.tex != 0) c.glDeleteTextures(1, &shot.tex);
+        shot = .{};
         freeAll();
     }
 }
@@ -108,6 +111,15 @@ fn handle(line: []const u8) void {
         next_build = 0;
         return;
     }
+    if (std.mem.startsWith(u8, line, "{\"k\":\"cams\"")) {
+        var na = std.heap.ArenaAllocator.init(ca);
+        const v = std.json.parseFromSliceLeaky(jma.Cams, na.allocator(), line, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return na.deinit();
+        if (cams_ar) |*o| o.deinit();
+        cams_ar = na;
+        cams = v.c;
+        next_build = 0;
+        return;
+    }
     const Line = struct { k: []const u8, path: []const u8 = "", i: u32 = 0, n: u32 = 1, s: []const u8 = "" };
     const p = std.json.parseFromSlice(Line, ca, line, .{ .ignore_unknown_fields = true }) catch return;
     defer p.deinit();
@@ -137,6 +149,191 @@ fn handle(line: []const u8) void {
     } else if (std.mem.eql(u8, v.k, "err")) {
         note_len = (std.fmt.bufPrint(&note, "地形を取れません({s})。1 分後にやり直します", .{v.s[0..@min(v.s.len, 20)]}) catch "").len;
     }
+}
+
+// ---------------------------------------------------------------------------
+// 火山の監視カメラ: 近づいたら、今の画像を窓に出す(ame-nippon cam <番号> から受け取り、保存しない)
+// ---------------------------------------------------------------------------
+
+/// 同じ火山のカメラは続いて並ぶ
+var cams_ar: ?std.heap.ArenaAllocator = null;
+var cams: []const jma.Cam = &.{};
+const Shot = struct {
+    /// 出したいカメラと、その火山の中の何台目か
+    v: u32 = 0,
+    sel: usize = 0,
+    fd: c_int = -1,
+    pid: c_int = 0,
+    buf: std.ArrayListUnmanaged(u8) = .{},
+    done: bool = false,
+    asked: f32 = -1000,
+    failed: bool = false,
+    /// カメラが休止中。tries = この火山で、休止中を飛ばした台数
+    off: bool = false,
+    tries: usize = 0,
+    /// 今貼ってある画像
+    tex: c.GLuint = 0,
+    tex_v: u32 = 0,
+    aspect: f32 = 9.0 / 16.0,
+    time: i64 = 0,
+    /// 窓の濃さと場所
+    a: f32 = 0,
+    box: [4]f32 = .{ 0, 0, 0, 0 },
+};
+var shot: Shot = .{};
+/// 配信元の画像は 2 分ごと(取れなかったときは 1 分でやり直す)
+const SHOT_EVERY = 120;
+
+fn volcanoOf(cm: jma.Cam) u32 {
+    return cm.v / 100;
+}
+
+/// その所の火山(12km 以内でいちばん近いもの)のカメラ
+fn camsAt(p: [2]f32) []const jma.Cam {
+    var best: usize = 0;
+    var bd: f32 = 12;
+    for (cams, 0..) |cm, i| {
+        const d = std.math.hypot(cm.x - p[0], cm.z - p[1]);
+        if (d < bd) {
+            bd = d;
+            best = i;
+        }
+    }
+    if (bd >= 12) return &.{};
+    var e = best;
+    while (e < cams.len and volcanoOf(cams[e]) == volcanoOf(cams[best])) e += 1;
+    return cams[best..e];
+}
+
+fn stopShot(app: *App) void {
+    if (shot.fd >= 0) {
+        app.loop.remove(shot.fd);
+        _ = c.close(shot.fd);
+        shot.fd = -1;
+    }
+    if (shot.pid > 0) _ = c.kill(shot.pid, c.SIGTERM);
+    shot.pid = 0;
+    shot.done = false;
+    shot.buf.clearAndFree(ca);
+}
+
+fn askShot(app: *App, v: u32, t: f32) void {
+    stopShot(app);
+    shot.v = v;
+    shot.asked = t;
+    shot.failed = false;
+    shot.off = false;
+    var nb: [12:0]u8 = undefined;
+    const n = std.fmt.bufPrintZ(&nb, "{d}", .{v}) catch return;
+    shot.fd = sys.spawnReader(&.{ "ame-nippon", "cam", n.ptr }, &shot.pid) orelse -1;
+    if (shot.fd < 0) return;
+    app.loop.add(shot.fd, c.EPOLLIN | c.EPOLLHUP, app, onShot) catch stopShot(app);
+}
+
+fn onShot(ctx: *anyopaque, f: c_int, _: u32) void {
+    const app: *App = @ptrCast(@alignCast(ctx));
+    var tmp: [65536]u8 = undefined;
+    while (true) {
+        const n = c.read(f, &tmp, tmp.len);
+        if (n < 0 and std.c._errno().* == @intFromEnum(std.posix.E.AGAIN)) return;
+        if (n <= 0) break;
+        if (shot.buf.items.len > 16 << 20) break;
+        shot.buf.appendSlice(ca, tmp[0..@intCast(n)]) catch break;
+    }
+    // 全部届いた(か、失敗して終わった)。貼るのは次に描くとき
+    app.loop.remove(f);
+    _ = c.close(f);
+    shot.fd = -1;
+    shot.pid = 0;
+    shot.done = true;
+}
+
+/// 届いた画像をテクスチャに
+fn takeShot() bool {
+    const b = shot.buf.items;
+    const e = std.mem.indexOfScalar(u8, b, '\n') orelse return false;
+    const p = std.json.parseFromSlice(jma.Shot, ca, b[0..e], .{ .ignore_unknown_fields = true }) catch return false;
+    defer p.deinit();
+    const s = p.value;
+    if (s.w == 0 and s.v == shot.v) {
+        shot.off = true;
+        return true;
+    }
+    if (s.w == 0 or s.h == 0 or s.w > 1920 or s.h > 1920 or b.len - e - 1 != @as(usize, s.w) * s.h * 4) return false;
+    if (shot.tex != 0) c.glDeleteTextures(1, &shot.tex);
+    shot.tex = gfx.uploadImage(b[e + 1 ..].ptr, @intCast(s.w), @intCast(s.h));
+    shot.tex_v = s.v;
+    shot.time = s.t;
+    shot.aspect = @as(f32, @floatFromInt(s.h)) / @as(f32, @floatFromInt(s.w));
+    return true;
+}
+
+/// どのカメラを出すかを決めて、要るときだけ取りに行く。飛んでいる間は、着く先のものを先に
+fn stepShot(app: *App, view: [4]f32, u: f32, t: f32, dt: f32) void {
+    if (shot.done) {
+        shot.failed = !takeShot();
+        shot.done = false;
+        shot.buf.clearAndFree(ca);
+    }
+    const there = if (fly.on) switch (cur.kind) {
+        .place, .volcano, .erupt => true,
+        else => false,
+    } else cam.dist < 300;
+    const set: []const jma.Cam = if (there) camsAt(if (fly.on) cur.p else cam.p) else &.{};
+    const same = set.len > 0 and volcanoOf(set[0]) == shot.v / 100;
+    if (set.len > 0 and !same and shot.a < 0.02) {
+        // 来るたびに、違うカメラを
+        shot.sel = if (fly.on) visits.get(cur.key) orelse 0 else 0;
+        shot.tries = 0;
+        askShot(app, set[shot.sel % set.len].v, t);
+    } else if (same) {
+        if (shot.off and fly.on and shot.tries + 1 < set.len) {
+            shot.sel += 1;
+            shot.tries += 1;
+        }
+        const v = set[shot.sel % set.len].v;
+        if (v != shot.v or (shot.fd < 0 and t - shot.asked > @as(f32, if (shot.failed) 60 else SHOT_EVERY))) askShot(app, v, t);
+    }
+    const show = same and cam.dist < 300 and std.math.hypot(set[0].x - cam.p[0], set[0].z - cam.p[1]) < 40;
+    shot.a = if (app.cfg.reduce_motion) (if (show) 1 else 0) else std.math.clamp(shot.a + (if (show) dt else -dt) * 3.5, 0, 1);
+    const w = @min(400 * u, view[2] * 0.3);
+    shot.box = .{ view[0] + view[2] - 24 * u - w, view[1] + 172 * u + (1 - np.smooth(shot.a)) * 14 * u, w, w * shot.aspect + 40 * u };
+}
+
+fn shotWindow(cv: *gfx.Canvas, vp: city.Mat, view: [4]f32, ex: f32, u: f32, hit: city.HitFn) void {
+    if (shot.a < 0.02) return;
+    const set = for (cams, 0..) |cm, i| {
+        if (cm.v == shot.v) break camsAt(.{ cams[i].x, cams[i].z });
+    } else return;
+    const i = shot.sel % set.len;
+    const cm = set[i];
+    const b = shot.box;
+    const ih = b[3] - 40 * u;
+    cv.save();
+    defer cv.restore();
+    cv.opacity(np.smooth(shot.a));
+    // 山から窓への線
+    if (city.project(vp, lift(cm.x, cm.z, ground(cm.x, cm.z), ex), view)) |p| if (p[0] < b[0]) {
+        const y = b[1] + ih * 0.5;
+        cv.line(p[0], p[1], b[0] - 40 * u, y, 1 * u, ORANGE.alpha(0.5));
+        cv.line(b[0] - 40 * u, y, b[0], y, 1 * u, ORANGE.alpha(0.5));
+    };
+    cv.rect(b[0], b[1], b[2], b[3], 0, Color.hex(0x0a0605).alpha(0.92));
+    const have = shot.tex != 0 and shot.tex_v == cm.v and !shot.off;
+    if (have) cv.image(shot.tex, b[0], b[1], b[2], ih, 0) else _ = cv.text(b[0] + b[2] / 2, b[1] + ih / 2 + 4 * u, 12 * u, DIM, if (shot.off) "休止中(最新 1 時間の画像はありません)" else if (shot.failed) "画像を受け取れません。1 分後にやり直します" else "画像を受信中", .{ .alignment = .center });
+    cv.rectBorder(b[0], b[1], b[2], b[3], 0, .{ .a = 0 }, ORANGE.alpha(0.6), 1 * u);
+    var lb: [160]u8 = undefined;
+    const y = b[1] + ih;
+    _ = cv.text(b[0] + 10 * u, y + 17 * u, 12 * u, INK, std.fmt.bufPrint(&lb, "{s}  {s}", .{ cm.m, cm.name }) catch "", .{ .bold = true, .max_w = b[2] - 130 * u });
+    if (have) {
+        // 配信はいつも 10〜20 分遅れ。それより古ければ赤で
+        const old = std.time.timestamp() - shot.time > 45 * 60;
+        const s: u32 = @intCast(@mod(shot.time + 9 * 3600, 86400));
+        _ = cv.text(b[0] + b[2] - 10 * u, y + 17 * u, 11 * u, if (old) RED else AMBER, std.fmt.bufPrint(&lb, "{s}{d:0>2}:{d:0>2} の画像", .{ if (old) "古い画像 " else "", s / 3600, s % 3600 / 60 }) catch "", .{ .bold = true, .alignment = .right });
+    }
+    _ = cv.text(b[0] + 10 * u, y + 32 * u, 9 * u, DIM, "画像: 気象庁 火山監視カメラ · 2 分ごとの静止画", .{});
+    if (set.len > 1) _ = cv.text(b[0] + b[2] - 10 * u, y + 32 * u, 9 * u, DIM.lighten(0.25), std.fmt.bufPrint(&lb, "{d} / {d}  押すと次へ", .{ i + 1, set.len }) catch "", .{ .alignment = .right });
+    hit(b[0], b[1], b[2], b[3], 500);
 }
 
 /// geo.bin の隣のファイル
@@ -716,19 +913,26 @@ fn goTo(it: Item) void {
     v.value_ptr.* = if (v.found_existing) v.value_ptr.* +| 1 else 1;
 }
 
-/// 次に行く所: 見た回数の少ないもの、その中で重く新しいもの
+fn calm(k: Kind) bool {
+    return k == .place or k == .all;
+}
+
+/// 次に行く所: 出来事とカメラのある火山を交互に(まだ見ていない出来事が先)。それぞれ、見た回数の少ないもの、その中で重く新しいもの
 fn pick() Item {
-    var best = OVERVIEW;
-    var bv: u32 = std.math.maxInt(u32);
+    var best = [2]?Item{ null, null };
+    var bv = [2]u32{ std.math.maxInt(u32), std.math.maxInt(u32) };
     for (items) |it| {
         if (it.key == cur.key and items.len > 1) continue;
         const v: u32 = visits.get(it.key) orelse 0;
-        if (v < bv) {
-            bv = v;
-            best = it;
+        const k = @intFromBool(calm(it.kind));
+        if (v < bv[k]) {
+            bv[k] = v;
+            best[k] = it;
         }
     }
-    return best;
+    const event = best[0] orelse return best[1] orelse OVERVIEW;
+    const place = best[1] orelse return event;
+    return if (bv[0] == 0 or calm(cur.kind)) event else place;
 }
 
 fn kindName(k: Kind) []const u8 {
@@ -769,7 +973,7 @@ fn collect(a: std.mem.Allocator, now: i64) !void {
         try out.append(.{ .kind = .eew, .name = try a.dupe(u8, e.name), .sub = sub, .info = try std.fmt.allocPrint(a, "{s} 発生 · 輪は P 波と S 波のおよその広がり(イメージ)", .{try when(a, e.t)}), .p = np.world(e.lat, e.lon), .dist = 520, .pitch = 0.85, .pri = 100, .t = e.t, .key = keyOf(.eew, "", e.t), .cut = true });
     };
     if (live.tsunami) |s| if (coastBox(s)) |b| {
-        try out.append(.{ .kind = .tsunami, .name = s.text, .sub = try tsunamiText(a, s), .info = try std.fmt.allocPrint(a, "{s} 発表 · 壁の高さはイメージ", .{try when(a, s.t)}), .p = .{ b[0], b[1] }, .dist = std.math.clamp(b[2] * 1.5, 260, 1900), .pitch = 0.80, .pri = if (s.lv >= 2) 95 else if (s.lv == 1) 70 else 35, .t = s.t, .key = keyOf(.tsunami, s.id, s.lv), .cut = s.lv >= 1 });
+        try out.append(.{ .kind = .tsunami, .name = s.text, .sub = try tsunamiText(a, s), .info = try std.fmt.allocPrint(a, "{s} 発表 · 数は予報区 · 壁の高さはイメージ", .{try when(a, s.t)}), .p = .{ b[0], b[1] }, .dist = std.math.clamp(b[2] * 1.5, 260, 1900), .pitch = 0.80, .pri = if (s.lv >= 2) 95 else if (s.lv == 1) 70 else 35, .t = s.t, .key = keyOf(.tsunami, s.id, s.lv), .cut = s.lv >= 1 });
     };
     for (live.erupt, 0..) |e, i| {
         const flash = std.mem.eql(u8, e.text, "噴火速報");
@@ -820,6 +1024,12 @@ fn collect(a: std.mem.Allocator, now: i64) !void {
             if ((it.kind == .volcano or it.kind == .erupt) and std.math.hypot(w[0] - it.p[0], w[1] - it.p[1]) < 12) break;
         } else try out.append(.{ .kind = .place, .name = p.name, .p = w, .h = p.h, .pri = 10, .key = keyOf(.place, p.name, 0) });
     }
+    for (cams, 0..) |cm, i| {
+        if (i > 0 and volcanoOf(cams[i - 1]) == volcanoOf(cm)) continue;
+        for (out.items) |it| {
+            if ((it.kind == .volcano or it.kind == .erupt or it.kind == .place) and std.math.hypot(cm.x - it.p[0], cm.z - it.p[1]) < 12) break;
+        } else try out.append(.{ .kind = .place, .name = try a.dupe(u8, cm.m), .p = .{ cm.x, cm.z }, .pri = 8, .key = keyOf(.place, cm.m, 0) });
+    }
     try out.append(OVERVIEW);
     std.mem.sort(Item, out.items, {}, struct {
         fn lt(_: void, x: Item, y: Item) bool {
@@ -828,7 +1038,7 @@ fn collect(a: std.mem.Allocator, now: i64) !void {
     }.lt);
     items = out.items;
 }
-/// 「宮城県沖の地震 · 大津波警報 1 · 津波警報 2(予報区の数)」
+/// 「宮城県沖の地震 · 大津波警報 1 · 津波警報 2」。数は予報区
 fn tsunamiText(a: std.mem.Allocator, s: jma.Tsunami) ![]const u8 {
     var o: []const u8 = try std.fmt.allocPrint(a, "{s}の地震", .{s.name});
     var lv: u16 = 4;
@@ -838,7 +1048,7 @@ fn tsunamiText(a: std.mem.Allocator, s: jma.Tsunami) ![]const u8 {
         for (s.at) |z| n += @intFromBool(z[1] == lv);
         if (n > 0) o = try std.fmt.allocPrint(a, "{s} · {s} {d}", .{ o, ([_][]const u8{ "若干の海面変動", "津波注意報", "津波警報", "大津波警報" })[lv], n });
     }
-    return std.fmt.allocPrint(a, "{s}(予報区の数)", .{o});
+    return o;
 }
 fn yearOf(t: i64) u16 {
     const e = std.time.epoch.EpochSeconds{ .secs = @intCast(@max(t + 9 * 3600, 0)) };
@@ -977,8 +1187,12 @@ fn lift(x: f32, z: f32, h: f32, ex: f32) [3]f32 {
 // 描く
 // ---------------------------------------------------------------------------
 
-/// 札を押した: 0 = 戻る(ops.zig が処理する)、1000 + n = 一覧の n 番目
+/// 札を押した: 0 = 戻る(ops.zig が処理する)、500 = 次のカメラ、1000 + n = 一覧の n 番目
 pub fn click(app: *App, i: usize) void {
+    if (i == 500) {
+        shot.sel += 1;
+        user_t = last_t;
+    }
     if (i < 1000 or i - 1000 >= items.len) return;
     goTo(items[i - 1000]);
     if (app.cfg.reduce_motion) {
@@ -1010,6 +1224,8 @@ pub fn draw(app: *App, cv: *gfx.Canvas, area: [4]f32, u: f32, t: f32, hit: city.
         cam.dist += (dist_target - cam.dist) * @min(dt * 6, 1);
     }
 
+    if (tex != 0 and dem == null) stepShot(app, area, u, t, dt);
+
     const rise = if (app.cfg.reduce_motion) 1 else np.smooth((t - ready_t) / 2.5);
     const ex = exag(cam.dist) * rise;
     const at = [3]f32{ cam.p[0], ground(cam.p[0], cam.p[1]) * 0.001 * ex, cam.p[1] };
@@ -1021,8 +1237,10 @@ pub fn draw(app: *App, cv: *gfx.Canvas, area: [4]f32, u: f32, t: f32, hit: city.
 
     if (tex != 0 and dem == null) {
         city.n_placed = 0;
+        if (shot.a > 0.02) _ = city.freeSpot(shot.box[0], shot.box[1], shot.box[2], shot.box[3]);
         marks(cv, vp, area, ex, u, t);
         labels(cv, vp, area, ex, u);
+        shotWindow(cv, vp, area, ex, u, hit);
     }
     hud(cv, area, u, t, eye, at, app.cfg.reduce_motion);
     city.scope(cv, area, u);
@@ -1224,6 +1442,20 @@ fn marks(cv: *gfx.Canvas, vp: city.Mat, view: [4]f32, ex: f32, u: f32, t: f32) v
         _ = cv.text(p[0], p[1] + 4 * u, 11 * u, k, "▲", .{ .bold = true, .alignment = .center });
         _ = city.freeSpot(p[0] - 7 * u, p[1] - 7 * u, 14 * u, 14 * u);
     }
+    // 監視カメラのある火山: 光の点。近づくと名前も
+    for (cams, 0..) |cm, i| {
+        if (i > 0 and volcanoOf(cams[i - 1]) == volcanoOf(cm)) continue;
+        // 今の所には旗が立っている
+        if ((calm(cur.kind) or cur.kind == .volcano or cur.kind == .erupt) and near > 0.01 and std.math.hypot(cur.p[0] - cm.x, cur.p[1] - cm.z) < 12) continue;
+        const p = city.project(vp, lift(cm.x, cm.z, ground(cm.x, cm.z), ex), view) orelse continue;
+        if (!within(view, p, 10 * u) or !city.freeSpot(p[0] - 4 * u, p[1] - 4 * u, 8 * u, 8 * u)) continue;
+        cv.rect(p[0] - 6 * u, p[1] - 6 * u, 12 * u, 12 * u, 6 * u, INK.alpha(0.16));
+        cv.rect(p[0] - 2 * u, p[1] - 2 * u, 4 * u, 4 * u, 2 * u, INK.alpha(0.95));
+        const f = std.math.clamp((700 - cam.dist) / 200, 0, 1) * std.math.clamp(2.2 - std.math.hypot(cm.x - cam.p[0], cm.z - cam.p[1]) / (cam.dist * 0.75), 0, 1);
+        if (f < 0.05) continue;
+        const w = @as(f32, @floatFromInt(std.unicode.utf8CountCodepoints(cm.m) catch 0)) * 10 * u;
+        if (city.freeSpot(p[0] + 7 * u, p[1] - 6 * u, w, 12 * u)) _ = cv.text(p[0] + 8 * u, p[1] + 4 * u, 10 * u, INK.alpha(0.9 * f), cm.m, .{ .bold = true });
+    }
 }
 fn within(v: [4]f32, p: [2]f32, m: f32) bool {
     return p[0] > v[0] + m and p[1] > v[1] + m and p[0] < v[0] + v[2] - m and p[1] < v[1] + v[3] - m;
@@ -1295,6 +1527,11 @@ fn hud(cv: *gfx.Canvas, v: [4]f32, u: f32, t: f32, eye: [3]f32, at: [3]f32, stil
         } else continue;
         cv.rect(kx, bot - 30 * u, 9 * u, 9 * u, 0, k[2]);
         kx += 14 * u + cv.text(kx + 13 * u, bot - 22 * u, 10 * u, INK.alpha(0.8), k[1], .{ .bold = true }) + 12 * u;
+    }
+
+    if (cams.len > 0) {
+        cv.rect(kx + 2 * u, bot - 28 * u, 5 * u, 5 * u, 2.5 * u, INK);
+        _ = cv.text(kx + 13 * u, bot - 22 * u, 10 * u, INK.alpha(0.8), "監視カメラのある火山", .{ .bold = true });
     }
 
     city.compass(cv, mid, v[1] + 24 * u, u, @mod(std.math.atan2(at[0] - eye[0], -(at[2] - eye[2])) * 180 / std.math.pi + 360, 360));

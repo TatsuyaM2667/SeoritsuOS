@@ -47,6 +47,12 @@ fn fetch(a: std.mem.Allocator, url: []const u8, max: usize) ![]u8 {
 }
 
 pub fn main() !void {
+    var args = std.process.args();
+    _ = args.next();
+    if (args.next()) |x| {
+        if (!std.mem.eql(u8, x, "cam")) return error.BadArgument;
+        return shot(try std.fmt.parseInt(u32, args.next() orelse return error.BadArgument, 10));
+    }
     var db: [512]u8 = undefined;
     const dir = if (std.posix.getenv("XDG_CACHE_HOME")) |x|
         try std.fmt.bufPrint(&db, "{s}/ame-shell/nippon", .{x})
@@ -87,8 +93,12 @@ pub fn main() !void {
     }
     emit(.{ .k = "geo", .path = geo });
     const place = try Place.load(dir);
+    var have_cams = false;
     while (true) {
         live(place) catch |e| std.log.warn("今の状態: {s}", .{@errorName(e)});
+        if (!have_cams) {
+            if (cams(dir, place)) have_cams = true else |e| std.log.warn("カメラの一覧: {s}", .{@errorName(e)});
+        }
         wait(60);
     }
 }
@@ -476,4 +486,49 @@ fn erupts(a: std.mem.Allocator, pl: Place, xml: []const u8, now: i64) ![]jma.Eru
         try out.append(.{ .name = e.m.name, .text = e.text, .t = e.t, .x = w[0], .z = w[1] });
     }
     return out.items;
+}
+
+// ---------------------------------------------------------------------------
+// 火山の監視カメラ
+// ---------------------------------------------------------------------------
+
+const VOLCAM = "https://www.data.jma.go.jp/vois/data/obs";
+
+/// カメラの一覧(境界と同じく 30 日ごとに取り直す)
+fn cams(dir: []const u8, pl: Place) !void {
+    var ar = std.heap.ArenaAllocator.init(ca);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const path = try std.fmt.allocPrint(a, "{s}/volcam.html", .{dir});
+    const new = if (std.fs.cwd().statFile(path)) |s| @divFloor(std.time.nanoTimestamp() - s.mtime, std.time.ns_per_day) < GEO_DAYS else |_| false;
+    var list: []jma.Cam = if (new) try jma.parseCams(a, try std.fs.cwd().readFileAlloc(a, path, 4 << 20)) else &.{};
+    if (list.len == 0) {
+        const b = try fetch(a, VOLCAM ++ "/volcam/volcam.php", 4 << 20);
+        list = try jma.parseCams(a, b);
+        if (list.len == 0) return error.BadCams;
+        try save(path, b);
+    }
+    var out = std.ArrayList(jma.Cam).init(a);
+    for (list) |c| for (pl.mounts) |m| {
+        if ((std.fmt.parseInt(u32, m.code, 10) catch continue) != c.v / 100) continue;
+        const w = np.world(m.lat, m.lon);
+        try out.append(.{ .v = c.v, .name = c.name, .m = c.m, .x = w[0], .z = w[1] });
+        break;
+    };
+    emit(jma.Cams{ .c = out.items });
+}
+
+/// カメラ 1 台の今の画像を、標準出力へ(1 行の JSON と、そのままの RGBA)。どこにも保存しない
+fn shot(v: u32) !void {
+    const page = try fetch(ca, try std.fmt.allocPrint(ca, VOLCAM ++ "/volcam/volcam.php?VC={d}", .{v}), 1 << 20);
+    // 休止中のカメラは「最新１時間の画像はありません」のページになる: 大きさ 0 で知らせる
+    const p = jma.newestShot(page) orelse return if (std.mem.indexOf(u8, page, "画像はありません") != null) emit(jma.Shot{ .v = v }) else error.NoPicture;
+    const b = try fetch(ca, try std.fmt.allocPrint(ca, VOLCAM ++ "/camera/{s}", .{p}), 4 << 20);
+    var w: c_int = 0;
+    var h: c_int = 0;
+    var n: c_int = 0;
+    const px = stbi_load_from_memory(b.ptr, @intCast(b.len), &w, &h, &n, 4) orelse return error.BadPicture;
+    if (w > 1920 or h > 1920) return error.BadPicture;
+    emit(jma.Shot{ .v = v, .w = @intCast(w), .h = @intCast(h), .t = jma.shotTime(p) });
+    try std.io.getStdOut().writeAll(px[0 .. @as(usize, @intCast(w * h)) * 4]);
 }
