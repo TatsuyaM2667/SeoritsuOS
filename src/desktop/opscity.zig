@@ -18,10 +18,10 @@ const hz = @import("opshazard.zig");
 
 pub var on: bool = false;
 
-const CYAN = Color.hex(0x22e0ff);
-const MAG = Color.hex(0xff3fb4);
-const INK = Color.hex(0xdff8ff);
-const DIM = Color.hex(0x6f8fa0);
+const ACC = Color.hex(0xff8a3c);
+const RED = Color.hex(0xff3b28);
+const INK = Color.hex(0xf7efe8);
+const DIM = Color.hex(0xa08b80);
 const AMBER = Color.hex(0xffb340);
 const ORANGE = Color.hex(0xff6a1f);
 
@@ -232,6 +232,7 @@ fn setLong(dst: []u8, s: []const u8) usize {
 
 /// 作戦室の動画が流す URL(選んだカメラ。流せなかったものは飛ばす)
 pub fn camStream() []const u8 {
+    if (panel < 0.02) return ""; // 欄を隠している間は映像も止める
     if (cam_sel >= n_cams) return "";
     const cm = &cams[cam_sel];
     return if (cm.failed) "" else cm.stream[0..cm.sn];
@@ -463,7 +464,7 @@ fn num(v: std.json.Value) f64 {
 // ---------------------------------------------------------------------------
 
 /// eibo / ne: 建物の輪郭の線(壁の縦の角・屋上の縁・足元)。頂点は面と同じものを使う
-const MeshGL = struct { m: u32 = 0, vao: c.GLuint = 0, vbo: c.GLuint = 0, ibo: c.GLuint = 0, eibo: c.GLuint = 0, n: c.GLsizei = 0, ne: c.GLsizei = 0, center: [2]f32 = .{ 0, 0 } };
+const MeshGL = struct { m: u32 = 0, vao: c.GLuint = 0, vbo: c.GLuint = 0, ibo: c.GLuint = 0, eibo: c.GLuint = 0, n: c.GLsizei = 0, ne: c.GLsizei = 0, center: [2]f32 = .{ 0, 0 }, tall: [3]f32 = .{ 0, 0, 0 } };
 var meshes: [25]MeshGL = .{MeshGL{}} ** 25;
 var queue: [32]struct { m: u32, path: [400]u8, n: usize } = undefined;
 var n_queue: usize = 0;
@@ -483,12 +484,20 @@ const Build = struct {
     e: std.ArrayList(u32),
     off: [2]f32,
     n: usize = 0,
+    /// いちばん高い建物(x・z・高さ)
+    tall: [3]f32 = .{ 0, 0, 0 },
     fn add(self: *Build, h: f32, pts: []const [2]f32) void {
         if (pts.len < 3 or pts.len > 2000) return;
         self.n += 1;
         var xz: [2000][2]f32 = undefined;
         // 南西の角からの東・北 → 原点からの x・z
         for (pts, 0..) |p, k| xz[k] = .{ self.off[0] + p[0], self.off[1] - p[1] };
+        if (h > self.tall[2]) {
+            var m = [2]f32{ 0, 0 };
+            for (xz[0..pts.len]) |p| m = .{ m[0] + p[0], m[1] + p[1] };
+            const k: f32 = @floatFromInt(pts.len);
+            self.tall = .{ m[0] / k, m[1] / k, h };
+        }
         // 壁: 辺ごとに 4 頂点(位置・法線 xz・高さ・壁の中の横の位置・壁の幅)
         for (0..pts.len) |k| {
             const p = xz[k];
@@ -583,6 +592,7 @@ fn upload(bd: *Build, m: u32) void {
     }
     g.m = m;
     g.center = .{ bd.off[0] + 560, bd.off[1] - 460 };
+    g.tall = bd.tall;
     g.n = @intCast(bd.i.items.len);
     n_bldg += bd.n;
     c.glBindVertexArray(g.vao);
@@ -621,6 +631,7 @@ fn loadNet(path: []const u8) void {
     net_pts.clearRetainingCapacity();
     net_cum.clearRetainingCapacity();
     net_lines.clearRetainingCapacity();
+    fly.road = false; // 線の番号が変わる: 近い道に乗り直す
     var v = std.ArrayList(f32).init(std.heap.c_allocator);
     defer v.deinit();
     var p: usize = 24;
@@ -885,15 +896,16 @@ fn project(vp: Mat, p: [3]f32, area: [4]f32) ?[2]f32 {
 // GL
 // ---------------------------------------------------------------------------
 
-// 見た目: 黒い街に白い細い輪郭(線画の 3D 地図のように)。道は白い 2 本の細い線、線路は橙、霧は黒へ溶ける
+// 見た目: いつも夜の街。黒い建物に橙の輪郭と琥珀の窓明かり、街灯に照らされた道、赤い線路。
+// 見下ろしているときは街を円く切り取り(u_disc = 真ん中と半径、半径 0 なら切らない)、縁を赤く光らせる
 const VS_B =
     \\#version 300 es
     \\layout(location=0) in vec3 a_p;
     \\layout(location=1) in vec4 a_n;
     \\layout(location=2) in float a_w;
-    \\uniform mat4 u_vp;
+    \\uniform mat4 u_vp; uniform float u_up; // 1 = そのまま、-1 = 路面に映る逆さの街
     \\out vec3 v_p; out vec4 v_n; out float v_w;
-    \\void main(){ v_p = a_p; v_n = a_n; v_w = a_w; gl_Position = u_vp * vec4(a_p, 1.0); }
+    \\void main(){ v_p = a_p; v_n = a_n; v_w = a_w; gl_Position = u_vp * vec4(a_p.x, a_p.y * u_up, a_p.z, 1.0); }
 ;
 const FS_B =
     \\#version 300 es
@@ -901,44 +913,59 @@ const FS_B =
     \\in vec3 v_p; in vec4 v_n; in float v_w;
     \\uniform vec3 u_eye; uniform vec2 u_center; uniform float u_time; uniform vec3 u_sky; uniform float u_fog;
     \\out vec4 o;
+    \\float hash(vec2 p){ p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+    \\uniform vec3 u_disc;
     \\void main(){
+    \\  if (u_disc.z > 0.0 && length(v_p.xz - u_disc.xy) > u_disc.z) discard;
     \\  float h = v_n.z;
     \\  bool roof = abs(v_n.x) + abs(v_n.y) < 0.01;
-    \\  vec3 col;
-    \\  if (roof) {
-    \\    col = vec3(0.075, 0.078, 0.085);
-    \\  } else {
-    \\    // 壁: ほぼ黒。光の向きで面ごとにわずかに明るさを変え、上ほど少し明るく
-    \\    vec3 L = normalize(vec3(-0.4, 0.0, -0.7));
-    \\    float lam = 0.5 + 0.5 * dot(vec3(v_n.x, 0.0, v_n.y), L);
-    \\    col = vec3(0.028, 0.03, 0.034) + vec3(0.035) * lam + vec3(0.02) * clamp(v_p.y / max(h, 1.0), 0.0, 1.0);
-    \\    // 高い建物は階ごとの細い横線(遠くでは消える)
-    \\    float fl = abs(fract(v_p.y / 3.6) - 0.5);
-    \\    float lw = fwidth(v_p.y / 3.6);
-    \\    col += vec3(0.05) * (1.0 - smoothstep(0.0, lw * 1.2, 0.5 - fl)) * step(60.0, h) * (1.0 - smoothstep(0.08, 0.3, lw));
-    \\  }
-    \\  // 走査の波: 見ている所から広がる白い輪
-    \\  float d = length(v_p.xz - u_center);
-    \\  float wave = mod(u_time * 260.0, 3200.0);
-    \\  col += vec3(0.6, 0.62, 0.65) * exp(-abs(d - wave) / 10.0) * 0.25;
     \\  float fd = length(v_p - u_eye);
-    \\  col = mix(col, u_sky, clamp(fd * u_fog, 0.0, 0.95));
+    \\  vec3 col;
+    \\  if (roof) col = vec3(0.016, 0.011, 0.010);
+    \\  else {
+    \\    float lam = 0.5 + 0.5 * dot(vec2(v_n.x, v_n.y), normalize(vec2(-0.4, -0.7)));
+    \\    col = vec3(0.012, 0.009, 0.010) + vec3(0.022, 0.012, 0.007) * lam;
+    \\    col += vec3(0.34, 0.12, 0.025) * exp(-v_p.y / 7.0);
+    \\    vec2 g = vec2(v_n.w / 3.0, v_p.y / 3.5);
+    \\    vec2 id = floor(g); vec2 f = fract(g);
+    \\    vec2 fw = fwidth(g);
+    \\    float seed = floor(v_n.x * 31.0) + floor(v_n.y * 57.0) + floor(h * 7.0);
+    \\    float r = hash(id + seed);
+    \\    float dens = mix(0.16, 0.42, hash(vec2(seed, id.y * 0.37)));
+    \\    float lit = step(1.0 - dens, r);
+    \\    vec2 w = smoothstep(vec2(0.16) - fw, vec2(0.16) + fw, f) * smoothstep(vec2(0.16) - fw, vec2(0.16) + fw, 1.0 - f);
+    \\    float px = max(fw.x, fw.y);
+    \\    float win = mix(lit * w.x * w.y, dens * 0.45, smoothstep(0.35, 1.1, px));
+    \\    // 近くでは窓の桟と、天井の灯りから下へ暗くなる部屋の明かり
+    \\    float near = 1.0 - smoothstep(0.02, 0.09, px);
+    \\    vec2 bar = smoothstep(vec2(0.012), vec2(0.022), abs(f - vec2(0.5, 0.62)));
+    \\    win *= mix(1.0, bar.x * bar.y * (0.22 + 0.6 * f.y * f.y), near);
+    \\    float k = hash(id * 1.7 + seed + 3.0);
+    \\    vec3 wc = k < 0.72 ? vec3(1.0, 0.52, 0.16) : (k < 0.92 ? vec3(1.0, 0.78, 0.48) : vec3(0.35, 0.55, 1.0));
+    \\    wc = mix(wc, vec3(1.0, 0.55, 0.2), smoothstep(0.35, 1.1, px));
+    \\    col += wc * win * (0.45 + 0.55 * hash(id + seed + 9.0)) * step(3.5, h);
+    \\  }
+    \\  float d = length(v_p.xz - u_center);
+    \\  col += vec3(1.0, 0.25, 0.06) * exp(-abs(d - mod(u_time * 260.0, 3200.0)) / 9.0) * 0.22;
+    \\  col = mix(col, vec3(0.035, 0.014, 0.008), clamp(fd * u_fog * 1.3, 0.0, 0.94));
     \\  o = vec4(col, 1.0);
     \\}
 ;
-/// 建物の輪郭の線(足すように重ねる。近いほど白く、遠いほど霧に消える)
+/// 建物の輪郭の線(足すように重ねる。高い建物ほど明るく、遠いほど霧に消える)
 const FS_E =
     \\#version 300 es
     \\precision highp float;
     \\in vec3 v_p; in vec4 v_n; in float v_w;
     \\uniform vec3 u_eye; uniform float u_fog;
     \\out vec4 o;
+    \\uniform vec3 u_disc;
     \\void main(){
+    \\  if (u_disc.z > 0.0 && length(v_p.xz - u_disc.xy) > u_disc.z) discard;
     \\  float fd = length(v_p - u_eye);
     \\  float top = step(v_n.z - 0.05, v_p.y);
-    \\  // 遠くの線は細かく密になるので薄く(上から見下ろしても白くつぶれないように)
-    \\  float a = (0.5 + 0.25 * top) * mix(1.0, 0.12, smoothstep(120.0, 1400.0, fd)) * (1.0 - clamp(fd * u_fog * 1.1, 0.0, 0.93));
-    \\  o = vec4(vec3(0.86, 0.88, 0.9) * a, a);
+    \\  float tall = smoothstep(20.0, 90.0, v_n.z);
+    \\  float a = (0.28 + 0.3 * top + 0.25 * tall) * mix(1.0, 0.34, smoothstep(120.0, 1400.0, fd)) * (1.0 - clamp(fd * u_fog * 1.1, 0.0, 0.93));
+    \\  o = vec4(mix(vec3(0.95, 0.36, 0.09), vec3(1.0, 0.62, 0.32), tall) * a, a);
     \\}
 ;
 const VS_N =
@@ -955,28 +982,24 @@ const FS_N =
     \\in vec3 v_k; in vec3 v_p;
     \\uniform float u_time; uniform vec3 u_eye; uniform float u_fog; uniform vec3 u_sky;
     \\out vec4 o;
+    \\uniform vec3 u_disc;
     \\void main(){
+    \\  if (u_disc.z > 0.0 && length(v_p.xz - u_disc.xy) > u_disc.z) discard;
     \\  float kind = v_k.x;
-    \\  // 帯の両端の細い線(画面で 1 画素ほど)
     \\  float s = abs(v_k.z);
     \\  float fw = max(fwidth(v_k.z), 1e-4);
     \\  float edge = 1.0 - smoothstep(fw * 0.5, fw * 1.6, 1.0 - s);
-    \\  float mid = 1.0 - smoothstep(0.0, fw * 1.4, s);
     \\  vec3 c; float a;
     \\  if (kind < 2.5) {
-    \\    // 道路: 白い 2 本の縁と、ごく薄い面。幹線は中央線も
-    \\    c = vec3(0.85, 0.87, 0.9);
-    \\    a = edge * (kind < 0.5 ? 0.6 : 0.45) + 0.05 + (kind < 0.5 ? mid * 0.25 : 0.0);
-    \\  } else if (kind < 3.5) { c = vec3(0.7); a = edge * 0.18 + 0.02; }
-    \\  else if (kind < 19.5) {
-    \\    // 線路: 橙の 2 本のレールと、流れる光
-    \\    c = vec3(1.0, 0.45, 0.12);
-    \\    float flow = 0.55 + 0.45 * sin(v_k.y * 0.04 - u_time * 3.0);
-    \\    a = (edge * 0.85 + 0.12) * (kind < 10.5 ? 1.0 : 0.6) * flow;
-    \\  }
-    \\  else { c = vec3(0.35, 0.45, 0.6); a = edge * 0.35 + 0.1; }
-    \\  float fd = length(v_p - u_eye);
-    \\  a *= 1.0 - clamp(fd * u_fog, 0.0, 0.93);
+    \\    float m = (fract(v_k.y / 28.0) - 0.5) * 28.0;
+    \\    float fy = fwidth(v_k.y) / 28.0;
+    \\    float lamp = mix(exp(-m * m / 60.0), 0.42, smoothstep(0.25, 0.8, fy));
+    \\    c = vec3(1.0, 0.42, 0.1);
+    \\    a = edge * 0.3 + (0.08 + 0.5 * lamp * (0.45 + 0.55 * s)) * (kind < 0.5 ? 1.0 : 0.62);
+    \\  } else if (kind < 3.5) { c = vec3(0.9, 0.35, 0.1); a = edge * 0.14 + 0.04; }
+    \\  else if (kind < 19.5) { c = vec3(1.0, 0.16, 0.1); a = (edge * 0.8 + 0.1) * (0.55 + 0.45 * sin(v_k.y * 0.04 - u_time * 3.0)); }
+    \\  else { c = vec3(0.12, 0.2, 0.42); a = edge * 0.4 + 0.16; }
+    \\  a *= 1.0 - clamp(length(v_p - u_eye) * u_fog, 0.0, 0.93);
     \\  o = vec4(c * a, a);
     \\}
 ;
@@ -1022,15 +1045,22 @@ const FS_G =
     \\#version 300 es
     \\precision highp float;
     \\in vec2 v_w;
-    \\uniform vec2 u_c; uniform vec3 u_sky;
+    \\uniform vec2 u_c; uniform vec3 u_sky; uniform float u_wet;
     \\out vec4 o;
+    \\uniform vec3 u_disc;
     \\void main(){
     \\  vec2 g = abs(fract(v_w / 100.0) - 0.5);
     \\  vec2 fw = fwidth(v_w / 100.0);
     \\  float line = 1.0 - smoothstep(0.0, max(fw.x, fw.y) * 1.2, 0.5 - max(g.x, g.y));
     \\  float fade = 1.0 - smoothstep(600.0, 4000.0, length(v_w - u_c));
-    \\  vec3 col = mix(u_sky * 1.6, vec3(0.16), line * 0.5 * fade);
-    \\  o = vec4(col, 1.0);
+    \\  vec3 col = mix(u_sky * 1.6, vec3(0.30, 0.10, 0.03), line * 0.6 * fade);
+    \\  if (u_disc.z > 0.0) {
+    \\    float q = length(v_w - u_disc.xy) - u_disc.z;
+    \\    if (q > 0.0) col = vec3(0.012, 0.008, 0.008) + vec3(1.0, 0.2, 0.04) * (exp(-q / 14.0) * 1.1 + exp(-q / 90.0) * 0.35);
+    \\  }
+    \\  // 雨の日: 下に描いた逆さの街が透ける。水たまりのむらで濃さを変える
+    \\  float pud = 0.5 + 0.25 * sin(v_w.x * 0.21 + 1.7 * sin(v_w.y * 0.13)) + 0.25 * sin(v_w.y * 0.17 + 1.3 * sin(v_w.x * 0.11));
+    \\  o = vec4(col, 1.0 - u_wet * (0.3 + 0.35 * pud));
     \\}
 ;
 
@@ -1152,6 +1182,8 @@ fn freeMesh(g: *MeshGL) void {
 }
 
 fn clearData() void {
+    n_areas = 0;
+    area_i = 0;
     n_queue = 0;
     n_bldg = 0;
     n_trains = 0;
@@ -1173,7 +1205,21 @@ fn clearData() void {
     wx = .{};
 }
 
+/// 街の円い切り取り(真ん中と半径。0 = 切らない)
+var disc: [3]f32 = .{ 0, 0, 0 };
+fn inDisc(p: [2]f32) bool {
+    return disc[2] == 0 or std.math.hypot(p[0] - disc[0], p[1] - disc[1]) < disc[2];
+}
+
+/// 高く上がるほど、見ている所の周りだけを円く残す。低く飛ぶ間は切らない
+fn setDisc(eye: [3]f32, at: [3]f32) void {
+    const k = std.math.clamp((eye[1] - 180) / 420, 0, 1);
+    const base = std.math.clamp(std.math.hypot(std.math.hypot(eye[0] - at[0], eye[2] - at[2]), eye[1]) * 0.6, 500, 2200);
+    disc = .{ at[0], at[2], if (k <= 0) 0 else base * std.math.pow(f32, 9000 / base, 1 - k * k * (3 - 2 * k)) };
+}
+
 fn pt(x: f32, y: f32, z: f32, size: f32, col: Color, a: f32) void {
+    if (y < 60 and !inDisc(.{ x, z })) return;
     pbuf.appendSlice(&.{ x, y, z, size, col.r, col.g, col.b, a }) catch {};
 }
 
@@ -1187,6 +1233,7 @@ fn dirOn(li: u32, s: f32, sg: f32) [2]f32 {
 
 /// 車体: 中心 p・向き d の箱の 12 本の辺(長さ len・幅 wid・高さ hgt、底は y0)
 fn box(p: [2]f32, d: [2]f32, y0: f32, len: f32, wid: f32, hgt: f32, col: Color, a: f32) void {
+    if (!inDisc(p)) return;
     const f = [2]f32{ d[0] * len / 2, d[1] * len / 2 };
     const s = [2]f32{ -d[1] * wid / 2, d[0] * wid / 2 };
     var cn: [8][3]f32 = undefined;
@@ -1210,44 +1257,48 @@ pub const HitFn = fn (x: f32, y: f32, w: f32, h: f32, i: usize) void;
 pub fn draw(app: *App, cv: *gfx.Canvas, area: [4]f32, u: f32, t: f32, hit: HitFn) void {
     // 開いた後に現在地が分かった
     if (!auto_done and hz.here != null) goHere(app);
-    const dt = std.math.clamp(t - last_t, 0, 0.1);
-    last_t = t;
+    // 電池の間は 30 コマ/秒: 間のコマは街を進めず、前の絵のまま出す
+    const hold = !app.sys.battery.on_ac and fb_tex != 0 and t > last_t and t - last_t < 0.030;
+    const dt = if (hold) 0 else std.math.clamp(t - last_t, 0, 0.1);
+    if (!hold) last_t = t;
     loadOneMesh();
     stepAgents(dt);
     logo_loads = 0;
 
+    // 街は全面に。都市の一覧と右の欄は、触ったとき(と、手で動かしている間)だけ重ねる
+    const view = area;
+    area_last = view;
+    const idle = drag == 0 and t - user_t > 15;
+    const want: f32 = if (!idle or t - panel_t < 6) 1 else 0;
+    panel += (want - panel) * @min(std.math.clamp(t - panel_step, 0, 0.1) * 8, 1);
+    panel_step = t;
     const list_w = 200 * u;
     const side_w = 300 * u;
-    const view = [4]f32{ area[0] + list_w + 10 * u, area[1], area[2] - list_w - side_w - 20 * u, area[3] };
-    area_last = view;
-    drawList(cv, .{ area[0], area[1] + 34 * u, list_w, area[3] - 34 * u }, u, hit);
-    drawSide(cv, .{ area[0] + area[2] - side_w, area[1], side_w, area[3] }, u, t, hit);
-    // 戻る
-    cv.rect(area[0], area[1], list_w, 26 * u, 0, CYAN.alpha(0.18));
-    cv.rectBorder(area[0], area[1], list_w, 26 * u, 0, .{ .a = 0 }, CYAN.alpha(0.7), 1 * u);
-    _ = cv.text(area[0] + list_w / 2, area[1] + 18 * u, 12 * u, INK, "◀ 作戦空間へ戻る", .{ .bold = true, .alignment = .center });
-    hit(area[0], area[1], list_w, 26 * u, 0);
 
     // カメラ: しばらく触らなければ鳥の目で街を巡る。触ればその視点から手で動かせる
-    const idle = drag == 0 and t - user_t > 15;
     if (!idle) stopFly();
     cam_dist += (dist_target - cam_dist) * @min(dt * 6, 1);
     var eye = [3]f32{ cam_t[0] + @sin(cam_yaw) * @cos(cam_pitch) * cam_dist, @sin(cam_pitch) * cam_dist, cam_t[1] + @cos(cam_yaw) * @cos(cam_pitch) * cam_dist };
     var at = [3]f32{ cam_t[0], 0, cam_t[1] };
-    var roll: f32 = 0;
     if (idle) {
-        stepFly(dt, t, eye, at);
+        stepFly(dt, eye, at, app.cfg.reduce_motion);
         eye = fly.eye;
         at = fly.look;
-        roll = fly.roll;
-        // 読み込み・駅の名前・雨は、鳥のいる所の周りで
-        cam_t = .{ eye[0], eye[2] };
-        cam_dist = 600;
-        // 全国巡回: この都市で駅を 4 つ巡り、2 分たったら、まだ行っていない近い都市へ
-        if (tour and fly.visits >= 4 and t - city_t0 > 120) return nextCity(app);
+        // 読み込み・駅の名前は、見下ろすときは見ている所、低い所では目の周りで
+        cam_t = if (eye[1] > 150) .{ at[0], at[2] } else .{ eye[0], eye[2] };
+        const d = [3]f32{ eye[0] - at[0], eye[1] - at[1], eye[2] - at[2] };
+        cam_dist = @max(@sqrt(dot(d, d)), 200);
+        // 全国巡回: この都市の区域を全部巡ったら(駅の表が無ければ 2 分たったら)、まだ行っていない近い都市へ
+        if (tour and (if (n_areas > 0) area_i >= n_areas else fly.visits >= 4 and t - city_t0 > 120)) return nextCity(app);
+    }
+    setDisc(eye, at);
+    if (dt > 0) {
+        const d = [3]f32{ eye[0] - eye_prev[0], eye[1] - eye_prev[1], eye[2] - eye_prev[2] };
+        speed += (@min(@sqrt(dot(d, d)) / dt * 3.6, 9999) - speed) * @min(dt * 3, 1);
+        eye_prev = eye;
     }
     // 地面すれすれまで寄れるように、近くを切る面は目の高さに合わせる
-    const vp = mul(perspective(0.9, view[2] / @max(view[3], 1), std.math.clamp(eye[1] * 0.2, 1, 5), 30000), lookAt(eye, at, roll));
+    const vp = mul(perspective(0.9, view[2] / @max(view[3], 1), std.math.clamp(eye[1] * 0.2, 1, 5), 30000), lookAt(eye, at, 0));
     // 見ている所が動いたら ame-city に知らせる(周りのメッシュ・道を読みに行く)
     if (std.math.hypot(cam_t[0] - view_written[0], cam_t[1] - view_written[1]) > 500) {
         view_written = cam_t;
@@ -1258,33 +1309,51 @@ pub fn draw(app: *App, cv: *gfx.Canvas, area: [4]f32, u: f32, t: f32, hit: HitFn
     const jst = @as(f32, @floatFromInt(@mod(std.time.timestamp() + 9 * 3600, 86400))) / 3600;
     const sun = std.math.clamp(@sin((jst - 6) / 12 * std.math.pi) * 2.5, -1, 1);
     const night: f32 = if (wx.ok and !wx.day) 1 else std.math.clamp(0.5 - sun * 0.5, 0, 1);
-    const sky = Color.mix(Color.hex(0x0b0d10), Color.hex(0x040506), night);
+    const sky = Color.hex(0x050304); // 見た目はいつも夜。本当の昼夜は文字で出す
     const fog: f32 = (0.00012 + wx.cloud / 100 * 0.00006 + @min(wx.rain, 10) * 0.00005) * 0.9;
 
     if (sim != null and t - sim_t0 > 90) sim = null;
-    if (initGL()) render3D(cv, view, vp, eye, t, dt, night, sky, fog, u);
+    if (initGL()) render3D(cv, view, vp, eye, t, hold, app.sys.battery.on_ac, sky, fog);
 
     // 地名: 事件・事故の印、駅(会社つき)、名前のある建物(ロゴつき)、川
     labels(cv, vp, view, eye, u, t);
     for (planes[0..n_planes]) |*p| {
         const q = planePos(p);
         if (project(vp, q, view)) |s| {
-            if (p.cn > 0) _ = cv.text(s[0] + 7 * u, s[1] - 4 * u, 10 * u, AMBER, p.cs[0..p.cn], .{ .bold = true });
+            if (p.cn > 0 and eye[1] > 100) _ = cv.text(s[0] + 7 * u, s[1] - 4 * u, 10 * u, AMBER, p.cs[0..p.cn], .{ .bold = true });
         }
     }
-    hud(cv, view, u, night);
-    scope(cv, view, u, eye, at);
-    if (fly.on) _ = cv.text(view[0] + view[2] / 2, view[1] + 22 * u, 11 * u, ORANGE.alpha(0.85), if (tour) "全国巡回中 · 鳥の目 · 触ると止まる" else "鳥の目で巡回中 · 触ると止まる", .{ .bold = true, .alignment = .center });
-    // 全国巡回のオン・オフ
-    const tw = 120 * u;
-    const tx = view[0] + view[2] / 2 - tw / 2;
-    const ty = view[1] + view[3] - 40 * u;
-    cv.rect(tx, ty, tw, 24 * u, 2 * u, if (tour) ORANGE.alpha(0.22) else Color.hex(0x050607).alpha(0.8));
-    cv.rectBorder(tx, ty, tw, 24 * u, 2 * u, .{ .a = 0 }, if (tour) ORANGE.alpha(0.8) else Color.hex(0x9aa0a8).alpha(0.6), 1 * u);
-    _ = cv.text(tx + tw / 2, ty + 16 * u, 11 * u, if (tour) INK else DIM, if (tour) "全国巡回 ON" else "全国巡回 OFF", .{ .bold = true, .alignment = .center });
-    hit(tx, ty, tw, 24 * u, 4000);
-    if (sim) |si| simPanel(cv, view, u, t, &news[si]);
+    // 欄が出ている間は、計器を内側へ寄せる
+    const inner = [4]f32{ view[0] + (list_w + 10 * u) * panel, view[1], view[2] - (list_w + side_w + 20 * u) * panel, view[3] };
+    hud(cv, inner, u, t, eye, at, night, app.cfg.reduce_motion);
+    scope(cv, inner, u);
+    if (sim) |si| simPanel(cv, inner, u, t, &news[si]);
+    if (panel < 0.02) return;
+    cv.save();
+    defer cv.restore();
+    cv.opacity(panel);
+    // 戻る・全国巡回のオン・オフ・都市の一覧
+    cv.rect(area[0], area[1], list_w, 26 * u, 0, Color.hex(0x0a0605).alpha(0.85));
+    cv.rect(area[0], area[1], list_w, 26 * u, 0, ACC.alpha(0.18));
+    cv.rectBorder(area[0], area[1], list_w, 26 * u, 0, .{ .a = 0 }, ACC.alpha(0.7), 1 * u);
+    _ = cv.text(area[0] + list_w / 2, area[1] + 18 * u, 12 * u, INK, "◀ 作戦空間へ戻る", .{ .bold = true, .alignment = .center });
+    hit(area[0], area[1], list_w, 26 * u, 0);
+    const ty = area[1] + 32 * u;
+    cv.rect(area[0], ty, list_w, 24 * u, 0, Color.hex(0x0a0605).alpha(0.85));
+    cv.rectBorder(area[0], ty, list_w, 24 * u, 0, .{ .a = 0 }, if (tour) ORANGE.alpha(0.8) else DIM.alpha(0.5), 1 * u);
+    _ = cv.text(area[0] + list_w / 2, ty + 16 * u, 11 * u, if (tour) INK else DIM, if (tour) "全国巡回 ON" else "全国巡回 OFF", .{ .bold = true, .alignment = .center });
+    hit(area[0], ty, list_w, 24 * u, 4000);
+    drawList(cv, .{ area[0], area[1] + 62 * u, list_w, area[3] - 62 * u }, u, hit);
+    drawSide(cv, .{ area[0] + area[2] - side_w, area[1], side_w, area[3] }, u, t, hit);
 }
+
+/// 都市の一覧と右の欄の出具合(0〜1)と、最後にポインタが動いた時刻
+var panel: f32 = 1;
+var panel_t: f32 = -100;
+var panel_step: f32 = 0;
+/// 計器に出す速さ(km/h、目の動きから)
+var speed: f32 = 0;
+var eye_prev: [3]f32 = .{ 0, 0, 0 };
 
 // ---------------------------------------------------------------------------
 // 全国巡回: 現在地の都市から、まだ行っていないいちばん近い都市へ順に。全部行ったら最初から
@@ -1345,7 +1414,7 @@ fn labels(cv: *gfx.Canvas, vp: Mat, view: [4]f32, eye: [3]f32, u: f32, t: f32) v
     const oc = cv.clip;
     cv.setClip(view[0], view[1], view[2], view[3]);
     defer cv.clip = oc;
-    const reach: f32 = if (fly.on) 900 else cam_dist * 1.3;
+    const reach: f32 = if (fly.on and eye[1] < 150) 900 else cam_dist * 1.3;
     const near = struct {
         fn d(p: [2]f32, e: [3]f32) f32 {
             return std.math.hypot(p[0] - e[0], p[1] - e[2]);
@@ -1368,16 +1437,16 @@ fn labels(cv: *gfx.Canvas, vp: Mat, view: [4]f32, eye: [3]f32, u: f32, t: f32) v
     }
     // 駅: 名前と会社の札(会社の色、ロゴ)
     for (stations[0..n_stations]) |*s| {
-        if (near(s.p, eye) > reach) continue;
+        if (near(s.p, eye) > reach or !inDisc(s.p)) continue;
         const q = project(vp, .{ s.p[0], 30, s.p[1] }, view) orelse continue;
         var w = 14 * u + cv.measure(s.name[0..s.n], 12 * u, true);
         for (s.ops) |oi| if (oi != 255) {
             w += cv.measure(citydata.ops[oi].short, 9 * u, true) + 24 * u;
         };
         if (!freeSpot(q[0] - 4 * u, q[1] - 12 * u, w, 18 * u)) continue;
-        cv.rect(q[0] - 4 * u, q[1] - 12 * u, w, 18 * u, 0, Color.hex(0x02080e).alpha(0.78));
-        cv.rect(q[0] - 4 * u, q[1] - 12 * u, w, 1 * u, 0, MAG.alpha(0.8));
-        cv.rect(q[0] - 1 * u, q[1] - 6 * u, 5 * u, 5 * u, 2.5 * u, MAG);
+        cv.rect(q[0] - 4 * u, q[1] - 12 * u, w, 18 * u, 0, Color.hex(0x0a0605).alpha(0.78));
+        cv.rect(q[0] - 4 * u, q[1] - 12 * u, w, 1 * u, 0, RED.alpha(0.8));
+        cv.rect(q[0] - 1 * u, q[1] - 6 * u, 5 * u, 5 * u, 2.5 * u, RED);
         var x = q[0] + 8 * u;
         x += cv.text(x, q[1] + 2 * u, 12 * u, INK, s.name[0..s.n], .{ .bold = true }) + 6 * u;
         for (s.ops) |oi| if (oi != 255) {
@@ -1402,7 +1471,7 @@ fn labels(cv: *gfx.Canvas, vp: Mat, view: [4]f32, eye: [3]f32, u: f32, t: f32) v
     var np: usize = 0;
     for (places[0..n_places], 0..) |*pl, i| {
         const d = near(pl.p, eye);
-        if (d > reach * 0.7) continue;
+        if (d > reach * 0.7 or !inDisc(pl.p)) continue;
         // 近い順に差し込む
         var k = np;
         if (np < pick.len) np += 1 else if (d >= pd[np - 1]) continue else k = np - 1;
@@ -1424,13 +1493,13 @@ fn labels(cv: *gfx.Canvas, vp: Mat, view: [4]f32, eye: [3]f32, u: f32, t: f32) v
         const y = top[1] - 34 * u;
         if (!freeSpot(x, y, w, 28 * u)) continue;
         // 引き出し線と、角の括弧(ハッカー風)
-        cv.line(top[0], top[1], x, y + 28 * u, 1 * u, CYAN.alpha(0.6));
-        cv.rect(top[0] - 2 * u, top[1] - 2 * u, 4 * u, 4 * u, 2 * u, CYAN);
-        cv.rect(x, y, w, 28 * u, 0, Color.hex(0x02080e).alpha(0.8));
-        cv.rect(x, y, 6 * u, 1 * u, 0, CYAN);
-        cv.rect(x, y, 1 * u, 6 * u, 0, CYAN);
-        cv.rect(x + w - 6 * u, y + 28 * u - 1 * u, 6 * u, 1 * u, 0, CYAN);
-        cv.rect(x + w - 1 * u, y + 22 * u, 1 * u, 6 * u, 0, CYAN);
+        cv.line(top[0], top[1], x, y + 28 * u, 1 * u, ACC.alpha(0.6));
+        cv.rect(top[0] - 2 * u, top[1] - 2 * u, 4 * u, 4 * u, 2 * u, ACC);
+        cv.rect(x, y, w, 28 * u, 0, Color.hex(0x0a0605).alpha(0.8));
+        cv.rect(x, y, 6 * u, 1 * u, 0, ACC);
+        cv.rect(x, y, 1 * u, 6 * u, 0, ACC);
+        cv.rect(x + w - 6 * u, y + 28 * u - 1 * u, 6 * u, 1 * u, 0, ACC);
+        cv.rect(x + w - 1 * u, y + 22 * u, 1 * u, 6 * u, 0, ACC);
         var tx = x + 6 * u;
         if (lt != 0) {
             cv.rect(x + 4 * u, y + 4 * u, 20 * u, 20 * u, 3 * u, Color.hex(0xffffff));
@@ -1438,11 +1507,11 @@ fn labels(cv: *gfx.Canvas, vp: Mat, view: [4]f32, eye: [3]f32, u: f32, t: f32) v
             tx = x + 28 * u;
         }
         _ = cv.text(tx, y + 13 * u, 11 * u, INK, pl.name[0..pl.n], .{ .bold = true });
-        _ = cv.text(tx, y + 24 * u, 9 * u, if (pl.kn > 0) CYAN.alpha(0.85) else DIM, if (pl.kn > 0) pl.kind[0..pl.kn] else "建物", .{});
+        _ = cv.text(tx, y + 24 * u, 9 * u, if (pl.kn > 0) ACC.alpha(0.85) else DIM, if (pl.kn > 0) pl.kind[0..pl.kn] else "建物", .{});
     }
     // 川
     for (rivers[0..n_rivers]) |*rv| {
-        if (near(rv.p, eye) > reach * 1.5) continue;
+        if (near(rv.p, eye) > reach * 1.5 or !inDisc(rv.p)) continue;
         const q = project(vp, .{ rv.p[0], 4, rv.p[1] }, view) orelse continue;
         const w = cv.measure(rv.name[0..rv.n], 11 * u, true) + 22 * u;
         if (!freeSpot(q[0] - w / 2, q[1] - 10 * u, w, 16 * u)) continue;
@@ -1452,29 +1521,101 @@ fn labels(cv: *gfx.Canvas, vp: Mat, view: [4]f32, eye: [3]f32, u: f32, t: f32) v
 }
 
 // ---------------------------------------------------------------------------
-// 鳥の目: しばらく触らないと、ビルの間の道の上を低く飛び、交差点で曲がりながら駅から駅へ巡る。
-// 行き先が変わるたびに一度舞い上がって街を見渡し、また谷間へ降りる
+// 巡回のカメラ: しばらく触らないと、区域(駅の周り)ごとに 俯瞰 → 街路 → 幹線道路 → 高い建物の正面 を見せ、
+// 舞い上がって次の区域へ移る(1 区域でおよそ 65 秒)。場面の変わり目は、今の目の所から弧を描いてつなぐ
 // ---------------------------------------------------------------------------
+
+const Shot = enum {
+    over,
+    street,
+    artery,
+    tower,
+
+    /// 秒(つなぎを含む)
+    fn len(s: Shot) f32 {
+        return switch (s) {
+            .over => 17,
+            .street => 18,
+            .artery => 15,
+            .tower => 15,
+        };
+    }
+    /// 前の場面からのつなぎの秒
+    fn blend(s: Shot) f32 {
+        return switch (s) {
+            .over => 7,
+            .street => 6,
+            .artery => 5,
+            .tower => 6,
+        };
+    }
+    fn name(s: Shot) []const u8 {
+        return switch (s) {
+            .over => "俯瞰",
+            .street => "街路",
+            .artery => "幹線道路",
+            .tower => "建物の正面",
+        };
+    }
+};
 
 const Fly = struct {
     on: bool = false,
+    shot: Shot = .over,
+    /// 場面が始まってからの秒と、始まったときの目・見る所
+    el: f32 = 0,
+    from: [2][3]f32 = .{ .{ 0, 0, 0 }, .{ 0, 0, 0 } },
+    /// 回る場面(俯瞰・建物)の、始まりの向き
+    a0: f32 = 0,
+    tower: [3]f32 = .{ 0, 0, 0 },
+    // 道を走る場面: 線の番号・道のり・向きと、なめらかにした位置・見る所
     li: u32 = 0,
     s: f32 = 0,
     dir: f32 = 1,
-    goal: [2]f32 = .{ 0, 0 },
-    goal_t: f32 = -100,
-    eye: [3]f32 = .{ 0, 0, 0 },
-    look: [3]f32 = .{ 0, 0, 0 },
-    head: f32 = 0,
-    roll: f32 = 0,
-    /// 道に乗っている(false = 道がまだ届いていない・取れない: ビルの少し上を行き先へまっすぐ飛ぶ)
     road: bool = false,
     p: [2]f32 = .{ 0, 0 },
-    /// この都市で着いた駅の数(全国巡回で次の都市へ移る目安)
+    ride: [2][3]f32 = .{ .{ 0, 0, 0 }, .{ 0, 0, 0 } },
+    goal: [2]f32 = .{ 0, 0 },
+    eye: [3]f32 = .{ 0, 0, 0 },
+    look: [3]f32 = .{ 0, 0, 0 },
+    /// この都市で見た区域の数(駅の表が無いときに、次の都市へ移る目安)
     visits: u32 = 0,
 };
 var fly: Fly = .{};
-const FLY_SPEED: f32 = 20; // m/s(時速 72 km ほど。ヘリコプターの巡回)
+/// この都市で順に巡る区域(駅の周り)。area_i より前は済み、area_i がいま向かっている所
+const Area = struct { p: [2]f32, name: [36]u8, n: u8 };
+var areas: [5]Area = undefined;
+var n_areas: usize = 0;
+var area_i: usize = 0;
+
+/// 区域を選び直す: 今の所からも、選んだ区域どうしも 600 m より離れた、近い駅へつないでいく
+fn pickAreas(from: [2]f32) void {
+    n_areas = 0;
+    area_i = 0;
+    const far = struct {
+        fn f(a: [2]f32, b: [2]f32) f32 {
+            return std.math.hypot(a[0] - b[0], a[1] - b[1]);
+        }
+    }.f;
+    var at = from;
+    while (n_areas < areas.len) {
+        var best: ?*const Station = null;
+        var bd: f32 = 1e9;
+        next: for (stations[0..n_stations]) |*s| {
+            if (far(s.p, from) < 600) continue;
+            for (areas[0..n_areas]) |*a| if (far(s.p, a.p) < 600) continue :next;
+            const d = far(s.p, at);
+            if (d < bd) {
+                bd = d;
+                best = s;
+            }
+        }
+        const s = best orelse break;
+        areas[n_areas] = .{ .p = s.p, .name = s.name, .n = s.n };
+        n_areas += 1;
+        at = s.p;
+    }
+}
 const MIN_DIST: f32 = 30;
 
 /// 飛ぶ道: 幅のある道(種類 0〜2)。細い道はビルが近すぎる
@@ -1487,37 +1628,30 @@ fn norm2(v: [2]f32) [2]f32 {
     return if (l > 0) .{ v[0] / l, v[1] / l } else .{ 0, 0 };
 }
 
-const OnRoad = struct { li: u32, s: f32 };
+const OnRoad = struct { li: u32, s: f32, d: f32 };
 
-fn nearestRoad(p: [2]f32) ?OnRoad {
+fn nearestRoad(p: [2]f32, kinds: [2]u8) ?OnRoad {
     var best: ?OnRoad = null;
     var bd: f32 = 1e12;
-    for (net_lines.items, 0..) |L, k| if (isRoad(L)) {
+    for (net_lines.items, 0..) |L, k| if (isRoad(L) and L.kind >= kinds[0] and L.kind <= kinds[1]) {
         for (0..L.n) |j| {
             const q = net_pts.items[L.start + j];
             const d = (q[0] - p[0]) * (q[0] - p[0]) + (q[1] - p[1]) * (q[1] - p[1]);
             if (d < bd) {
                 bd = d;
-                best = .{ .li = @intCast(k), .s = net_cum.items[L.start + j] };
+                best = .{ .li = @intCast(k), .s = net_cum.items[L.start + j], .d = @sqrt(d) };
             }
         }
     };
     return best;
 }
 
-/// 次の行き先: 今いる所から離れた駅(駅が無ければ遠くの適当な方向)
-fn newGoal(t: f32) void {
-    fly.goal_t = t;
+/// 次の区域へ(駅の表が無ければ、同じ所のまま)
+fn newGoal() void {
     fly.visits += 1;
-    if (n_stations > 0) {
-        for (0..6) |_| {
-            fly.goal = stations[rng.random().uintLessThan(usize, n_stations)].p;
-            if (std.math.hypot(fly.goal[0] - fly.eye[0], fly.goal[1] - fly.eye[2]) > 600) break;
-        }
-    } else {
-        const a = rng.random().float(f32) * std.math.tau;
-        fly.goal = .{ fly.eye[0] + @cos(a) * 1500, fly.eye[2] + @sin(a) * 1500 };
-    }
+    if (area_i < n_areas) area_i += 1;
+    if (area_i >= n_areas and !(tour and n_areas > 0)) pickAreas(fly.goal); // 全国巡回の間は、済んだら次の都市へ
+    if (area_i < n_areas) fly.goal = areas[area_i].p;
 }
 
 /// 線の端(交差点)に着いた: そこから出る道のうち、行き先へ向かうものへ乗り換える。来た道へは戻らない。無ければ折り返す
@@ -1558,54 +1692,141 @@ fn turnAtEnd() void {
     }
 }
 
-/// 1 コマ進める。eye0 / look0 は今のカメラ(そこから滑らかに降りていく)
-fn stepFly(dt: f32, t: f32, eye0: [3]f32, look0: [3]f32) void {
-    if (!fly.on) {
-        fly = .{ .on = true, .eye = eye0, .look = look0, .p = .{ look0[0], look0[2] }, .head = std.math.atan2(look0[0] - eye0[0], look0[2] - eye0[2]) };
-        newGoal(t);
-        fly.goal_t = t - 10; // 最初は舞い上がらずに降りる
+/// 区域のそばの道に乗る。幅の種類は kinds、近くに無ければ ほかの幅でも
+fn boardRoad(kinds: [2]u8) bool {
+    const near = nearestRoad(fly.goal, kinds) orelse nearestRoad(fly.goal, .{ 0, 2 }) orelse return false;
+    const r = if (near.d < 600) near else nearestRoad(fly.goal, .{ 0, 2 }) orelse return false;
+    if (r.d > 600) return false;
+    fly.li = r.li;
+    fly.s = r.s;
+    // 長く走れる方へ
+    fly.dir = if (r.s < net_lines.items[r.li].len / 2) 1 else -1;
+    fly.road = true;
+    fly.p = along(r.li, r.s);
+    fly.ride[0] = .{ fly.p[0], 0, fly.p[1] };
+    const q = along(r.li, r.s + fly.dir * 40);
+    fly.ride[1] = .{ q[0], 0, q[1] };
+    return true;
+}
+
+/// 区域の近くの高い建物(30 m 以上)と、道の上から見られる向き
+fn pickTower() bool {
+    var best: f32 = 30;
+    var found = false;
+    for (meshes) |g| if (g.m != 0) {
+        const d = std.math.hypot(g.tall[0] - fly.goal[0], g.tall[1] - fly.goal[1]);
+        const score = g.tall[2] - d * 0.08;
+        if (d > 1300 or g.tall[2] < 30 or (found and score <= best)) continue;
+        best = score;
+        found = true;
+        fly.tower = g.tall;
+    };
+    if (!found) return false;
+    var bd: f32 = 1e9;
+    for (0..12) |i| {
+        const a = @as(f32, @floatFromInt(i)) * std.math.tau / 12;
+        const r = towerDist();
+        const n = nearestRoad(.{ fly.tower[0] + @sin(a) * r, fly.tower[1] + @cos(a) * r }, .{ 0, 2 }) orelse return true;
+        if (n.d < bd) {
+            bd = n.d;
+            fly.a0 = a;
+        }
     }
-    // 道に乗る(初めて・道が届いた・道の表が読み直されて乗っていた線が無くなった)。道が無い間は net_lines が空なので探すのは安い
+    return true;
+}
+fn towerDist() f32 {
+    return std.math.clamp(fly.tower[2] * 1.15, 70, 280);
+}
+
+/// 次の場面へ。道や高い建物が無い所では、その場面を飛ばす
+fn startShot(want: Shot, still: bool) void {
+    fly.el = 0;
+    fly.from = .{ fly.eye, fly.look };
+    fly.shot = if (still) .over else switch (want) {
+        .over => .over,
+        .street => if (boardRoad(.{ 2, 2 })) .street else return startShot(.tower, still),
+        .artery => if (boardRoad(.{ 0, 0 })) .artery else return startShot(.tower, still),
+        .tower => if (pickTower()) .tower else blk: {
+            newGoal();
+            break :blk .over;
+        },
+    };
+    if (fly.shot == .over) fly.a0 = std.math.atan2(fly.eye[0] - fly.goal[0], fly.eye[2] - fly.goal[1]);
+}
+
+/// 道を走る: 線に沿って進み、交差点で曲がる。位置と向きはなめらかに追う
+fn rideRoad(dt: f32, alt: f32, v: f32) [2][3]f32 {
     if (!fly.road or fly.li >= net_lines.items.len) {
-        if (nearestRoad(fly.p)) |r| {
-            fly.road = true;
-            fly.li = r.li;
-            fly.s = r.s;
-            const a = along(r.li, r.s);
-            const b = along(r.li, r.s + 5);
-            fly.dir = if ((b[0] - a[0]) * (fly.goal[0] - a[0]) + (b[1] - a[1]) * (fly.goal[1] - a[1]) >= 0) 1 else -1;
-        } else fly.road = false;
+        // 道の表が読み直された: いま居る所の道へ
+        const r = nearestRoad(fly.p, .{ 0, 2 }) orelse return fly.ride;
+        fly.li = r.li;
+        fly.s = r.s;
+        fly.road = true;
     }
-    var ahead: [2]f32 = undefined;
-    if (fly.road) {
-        fly.s += fly.dir * FLY_SPEED * dt;
-        if (fly.s < 0 or fly.s > net_lines.items[fly.li].len) turnAtEnd();
-        fly.p = along(fly.li, fly.s);
-        ahead = along(fly.li, std.math.clamp(fly.s + fly.dir * 60, 0, net_lines.items[fly.li].len));
-    } else {
-        const v = norm2(.{ fly.goal[0] - fly.p[0], fly.goal[1] - fly.p[1] });
-        fly.p = .{ fly.p[0] + v[0] * FLY_SPEED * dt, fly.p[1] + v[1] * FLY_SPEED * dt };
-        ahead = .{ fly.p[0] + v[0] * 60, fly.p[1] + v[1] * 60 };
-    }
-    const p = fly.p;
-    if (std.math.hypot(p[0] - fly.goal[0], p[1] - fly.goal[1]) < 150 or t - fly.goal_t > 80) newGoal(t);
-    // 高さ: ヘリコプターのように一定(ビルの谷間の 27 m。道が無ければビルの少し上の 70 m)。
-    // 上り下りは毎秒 25 m までで、ゆっくり近づける(急降下しない)。傾かない
-    const alt: f32 = if (fly.road) 27 else 70;
-    const ke = @min(dt * 1.6, 1);
-    const vy = std.math.clamp((alt - fly.eye[1]) * @min(dt * 0.6, 1), -25 * dt, 25 * dt);
-    fly.eye = .{ fly.eye[0] + (p[0] - fly.eye[0]) * ke, fly.eye[1] + vy, fly.eye[2] + (p[1] - fly.eye[2]) * ke };
-    // 見る所: 進む先。高い所にいる間は遠くを、ゆるく見下ろす。向きはゆっくり変える
-    const fh = fly.eye[1];
+    fly.s += fly.dir * v * dt;
+    if (fly.s < 0 or fly.s > net_lines.items[fly.li].len) turnAtEnd();
+    fly.p = along(fly.li, fly.s);
+    const q = along(fly.li, std.math.clamp(fly.s + fly.dir * 45, 0, net_lines.items[fly.li].len));
+    const d = norm2(.{ q[0] - fly.p[0], q[1] - fly.p[1] });
+    const ke = @min(dt * 1.8, 1);
+    const kl = @min(dt * 1.3, 1);
+    const e = &fly.ride[0];
+    const l = &fly.ride[1];
+    e.* = .{ e[0] + (fly.p[0] - e[0]) * ke, alt, e[2] + (fly.p[1] - e[2]) * ke };
     // 線の端で先が無いときは今の向きのまま
-    const a0 = norm2(.{ ahead[0] - p[0], ahead[1] - p[1] });
-    if (a0[0] != 0 or a0[1] != 0) fly.head = std.math.atan2(a0[0], a0[1]);
-    const ad = [2]f32{ @sin(fly.head), @cos(fly.head) };
-    const reach = 60 + fh * 1.5;
-    const tgt = [3]f32{ p[0] + ad[0] * reach, fh * 0.6 - 4, p[1] + ad[1] * reach };
-    const kl = @min(dt * 1.2, 1);
-    fly.look = .{ fly.look[0] + (tgt[0] - fly.look[0]) * kl, fly.look[1] + (tgt[1] - fly.look[1]) * kl, fly.look[2] + (tgt[2] - fly.look[2]) * kl };
-    fly.roll = 0;
+    if (d[0] != 0 or d[1] != 0) l.* = .{ l[0] + (fly.p[0] + d[0] * 70 - l[0]) * kl, alt + 3, l[2] + (fly.p[1] + d[1] * 70 - l[2]) * kl };
+    return fly.ride;
+}
+
+/// 1 コマ進める。eye0 / look0 は今のカメラ(そこから始める)。still = 動きを減らす設定: 俯瞰だけをゆっくり回す
+fn stepFly(dt: f32, eye0: [3]f32, look0: [3]f32, still: bool) void {
+    if (!fly.on) {
+        fly = .{ .on = true, .eye = eye0, .look = look0, .goal = .{ look0[0], look0[2] } };
+        // 触る前に向かっていた区域があれば、その続き
+        if (area_i < n_areas) fly.goal = areas[area_i].p else newGoal();
+        startShot(.over, still);
+    }
+    if (n_areas == 0 and n_stations > 0) { // 駅の表が後から届いた
+        newGoal();
+        startShot(.over, still);
+    }
+    fly.el += dt;
+    if (fly.el > if (still) 60 else fly.shot.len()) {
+        if (still or fly.shot == .tower) newGoal();
+        startShot(switch (fly.shot) {
+            .over => .street,
+            .street => .artery,
+            .artery => .tower,
+            .tower => .over,
+        }, still);
+    }
+    const want: [2][3]f32 = switch (fly.shot) {
+        .over => blk: {
+            const a = fly.a0 + fly.el * 0.05;
+            break :blk .{ .{ fly.goal[0] + @sin(a) * 1050, 720, fly.goal[1] + @cos(a) * 1050 }, .{ fly.goal[0], 0, fly.goal[1] } };
+        },
+        .street => rideRoad(dt, 8, 11),
+        .artery => rideRoad(dt, 16, 24),
+        .tower => blk: {
+            const h = fly.tower[2];
+            const k = smooth(fly.el / Shot.len(.tower));
+            const a = fly.a0 + (k - 0.5) * 0.5;
+            const r = towerDist();
+            break :blk .{ .{ fly.tower[0] + @sin(a) * r, @max(h * 0.3, 30) + h * 0.6 * k, fly.tower[1] + @cos(a) * r }, .{ fly.tower[0], h * (0.45 + 0.2 * k), fly.tower[1] } };
+        },
+    };
+    const k = if (still) 1 else smooth(fly.el / fly.shot.blend());
+    // つなぎの途中は、離れているほど高く弧を描く(建物をよける)
+    const arc = @sin(k * std.math.pi) * std.math.clamp(std.math.hypot(want[0][0] - fly.from[0][0], want[0][2] - fly.from[0][2]) * 0.25, 70, 120);
+    for (0..3) |i| {
+        fly.eye[i] = fly.from[0][i] + (want[0][i] - fly.from[0][i]) * k;
+        fly.look[i] = fly.from[1][i] + (want[1][i] - fly.from[1][i]) * k;
+    }
+    if (fly.shot != .over) fly.eye[1] += arc;
+}
+fn smooth(x: f32) f32 {
+    const k = std.math.clamp(x, 0, 1);
+    return k * k * (3 - 2 * k);
 }
 
 /// 鳥の目をやめる: 今の視点のまま、ふつうのカメラ(見下ろして回す)に引き継ぐ
@@ -1633,8 +1854,8 @@ fn moverPos(m: *const Mover, dur: f32) [2]f32 {
     return .{ m.a[0] + (m.b[0] - m.a[0]) * k, m.a[1] + (m.b[1] - m.a[1]) * k };
 }
 
-fn render3D(cv: *gfx.Canvas, view: [4]f32, vp: Mat, eye: [3]f32, t: f32, dt: f32, night: f32, sky: Color, fog: f32, u: f32) void {
-    _ = u;
+fn render3D(cv: *gfx.Canvas, view: [4]f32, vp: Mat, eye: [3]f32, t: f32, hold: bool, mirror: bool, sky: Color, fog: f32) void {
+    if (hold) return cv.image(fb_tex, view[0], view[1], view[2], view[3], 0);
     cv.flush();
     var prev_fb: c.GLint = 0;
     var prev_vp: [4]c.GLint = undefined;
@@ -1652,35 +1873,58 @@ fn render3D(cv: *gfx.Canvas, view: [4]f32, vp: Mat, eye: [3]f32, t: f32, dt: f32
     c.glDepthFunc(c.GL_LEQUAL);
     c.glDisable(c.GL_BLEND);
 
+    for ([_]c.GLuint{ prog_g, prog_b, prog_e, prog_n }) |pr| {
+        c.glUseProgram(pr);
+        c.glUniform3f(c.glGetUniformLocation(pr, "u_disc"), disc[0], disc[1], disc[2]);
+    }
+    // 建物を描く(up = -1 は、路面に映る逆さの街)
+    const buildings = struct {
+        fn f(up: f32) void {
+            c.glUseProgram(prog_b);
+            c.glUniform1f(c.glGetUniformLocation(prog_b, "u_up"), up);
+            for (meshes) |g| if (g.m != 0 and g.n > 0) {
+                c.glBindVertexArray(g.vao);
+                c.glBindBuffer(c.GL_ELEMENT_ARRAY_BUFFER, g.ibo);
+                c.glDrawElements(c.GL_TRIANGLES, g.n, c.GL_UNSIGNED_INT, null);
+            };
+        }
+    }.f;
+    c.glUseProgram(prog_b);
+    c.glUniformMatrix4fv(c.glGetUniformLocation(prog_b, "u_vp"), 1, c.GL_FALSE, &vp);
+    c.glUniform3f(c.glGetUniformLocation(prog_b, "u_eye"), eye[0], eye[1], eye[2]);
+    c.glUniform2f(c.glGetUniformLocation(prog_b, "u_center"), cam_t[0], cam_t[1]);
+    c.glUniform1f(c.glGetUniformLocation(prog_b, "u_time"), @mod(t, 1000));
+    c.glUniform1f(c.glGetUniformLocation(prog_b, "u_fog"), fog);
+    // 雨の日の低い所だけ、濡れた路面に街を映す(建物をもう 1 回描くので、電池の間はしない)
+    const wet = wx.rain > 0.05 and eye[1] < 150 and mirror;
+    if (wet) buildings(-1);
+
     // 地面の格子
     c.glUseProgram(prog_g);
+    c.glUniform1f(c.glGetUniformLocation(prog_g, "u_wet"), if (wet) 1 - eye[1] / 150 else 0);
+    if (wet) {
+        c.glEnable(c.GL_BLEND);
+        c.glBlendFunc(c.GL_SRC_ALPHA, c.GL_ONE_MINUS_SRC_ALPHA);
+    }
     c.glUniformMatrix4fv(c.glGetUniformLocation(prog_g, "u_vp"), 1, c.GL_FALSE, &vp);
     c.glUniform2f(c.glGetUniformLocation(prog_g, "u_c"), cam_t[0], cam_t[1]);
     c.glUniform3f(c.glGetUniformLocation(prog_g, "u_sky"), sky.r, sky.g, sky.b);
     c.glBindVertexArray(quad_vao);
     c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
 
+    c.glDisable(c.GL_BLEND);
+
     // 建物
-    c.glUseProgram(prog_b);
-    c.glUniformMatrix4fv(c.glGetUniformLocation(prog_b, "u_vp"), 1, c.GL_FALSE, &vp);
-    c.glUniform3f(c.glGetUniformLocation(prog_b, "u_eye"), eye[0], eye[1], eye[2]);
-    c.glUniform2f(c.glGetUniformLocation(prog_b, "u_center"), cam_t[0], cam_t[1]);
-    c.glUniform1f(c.glGetUniformLocation(prog_b, "u_time"), @mod(t, 1000));
-    c.glUniform3f(c.glGetUniformLocation(prog_b, "u_sky"), sky.r, sky.g, sky.b);
-    c.glUniform1f(c.glGetUniformLocation(prog_b, "u_fog"), fog);
     c.glEnable(c.GL_POLYGON_OFFSET_FILL);
     c.glPolygonOffset(1, 2);
-    for (meshes) |g| if (g.m != 0 and g.n > 0) {
-        c.glBindVertexArray(g.vao);
-        c.glBindBuffer(c.GL_ELEMENT_ARRAY_BUFFER, g.ibo);
-        c.glDrawElements(c.GL_TRIANGLES, g.n, c.GL_UNSIGNED_INT, null);
-    };
+    buildings(1);
     c.glDisable(c.GL_POLYGON_OFFSET_FILL);
     // 輪郭の線(深度は見るが書かない。足して白く光らせる)
     c.glEnable(c.GL_BLEND);
     c.glBlendFunc(c.GL_ONE, c.GL_ONE);
     c.glDepthMask(c.GL_FALSE);
     c.glUseProgram(prog_e);
+    c.glUniform1f(c.glGetUniformLocation(prog_e, "u_up"), 1);
     c.glUniformMatrix4fv(c.glGetUniformLocation(prog_e, "u_vp"), 1, c.GL_FALSE, &vp);
     c.glUniform3f(c.glGetUniformLocation(prog_e, "u_eye"), eye[0], eye[1], eye[2]);
     c.glUniform1f(c.glGetUniformLocation(prog_e, "u_fog"), fog);
@@ -1766,19 +2010,25 @@ fn render3D(cv: *gfx.Canvas, view: [4]f32, vp: Mat, eye: [3]f32, t: f32, dt: f32
         while (y < q[1]) : (y += @max(q[1] / 24, 40)) pt(q[0], y, q[2], 3, AMBER, 0.25);
     }
     incidentPoints(t);
-    // 雨: 見ている所の周りに落ちる筋
+    // 雨: 目の周りの箱の中を落ちる筋(高い所ほど箱も筋も大きく)。電池の間は半分
     if (wx.rain > 0.05) {
-        const n: usize = @intFromFloat(std.math.clamp(wx.rain * 300, 100, 1500));
+        const n: usize = @intFromFloat(std.math.clamp(wx.rain * 300, 300, 1400) * @as(f32, if (mirror) 1 else 0.5));
+        const b = std.math.clamp(eye[1] * 1.4, 50, 900);
         var r = std.Random.DefaultPrng.init(42);
+        const rd = r.random();
         for (0..n) |_| {
-            const x = cam_t[0] + (r.random().float(f32) - 0.5) * cam_dist * 1.6;
-            const z = cam_t[1] + (r.random().float(f32) - 0.5) * cam_dist * 1.6;
-            const y = @mod(r.random().float(f32) * 600 - t * 120, 600);
-            pt(x, y, z, 2.5, Color.hex(0x8fd8ff), 0.5);
+            // 世界に固定した筋が、目の動きに合わせて箱を回り込む
+            const x = eye[0] + @mod(rd.float(f32) * b * 2 - eye[0], b * 2) - b;
+            const z = eye[2] + @mod(rd.float(f32) * b * 2 - eye[2], b * 2) - b;
+            const y = eye[1] + @mod(rd.float(f32) * b * 1.2 - t * (14 + b * 0.3) - eye[1], b * 1.2) - b * 0.6;
+            if (y < 0) continue;
+            const col = Color.hex(0xc9d2e2);
+            const v = [7]f32{ x, y, z, col.r, col.g, col.b, 0.05 };
+            const top = [7]f32{ x + b * 0.002, y + b * 0.03, z, col.r, col.g, col.b, 0.34 };
+            lbuf.appendSlice(&v) catch break;
+            lbuf.appendSlice(&top) catch break;
         }
     }
-    _ = dt;
-    _ = night;
     if (lbuf.items.len > 0) {
         c.glUseProgram(prog_l);
         c.glUniformMatrix4fv(c.glGetUniformLocation(prog_l, "u_vp"), 1, c.GL_FALSE, &vp);
@@ -1807,51 +2057,156 @@ fn render3D(cv: *gfx.Canvas, view: [4]f32, vp: Mat, eye: [3]f32, t: f32, dt: f32
     cv.rectBorder(view[0], view[1], view[2], view[3], 0, .{ .a = 0 }, Color.hex(0x9aa0a8).alpha(0.3), 1);
 }
 
-fn hud(cv: *gfx.Canvas, v: [4]f32, u: f32, night: f32) void {
-    // 四隅の括弧(scope: 端から 8〜30)の内側から書く
-    const x = v[0] + 20 * u;
-    var y = v[1] + 46 * u;
+/// 街に重ねる計器。左上 = 地名、中央上 = 方位、右上 = 時刻と位置、左下 = 巡る区域、中央下 = 字幕、右下 = 建物の数
+fn hud(cv: *gfx.Canvas, v: [4]f32, u: f32, t: f32, eye: [3]f32, at: [3]f32, night: f32, still: bool) void {
+    const x = v[0] + 24 * u;
+    const xr = v[0] + v[2] - 24 * u;
+    const mid = v[0] + v[2] / 2;
+    const bot = v[1] + v[3];
     const name = if (n_cities > 0) cities[city_sel].name else "";
     const pref = if (n_cities > 0) cities[city_sel].pref else "";
-    var lb: [160]u8 = undefined;
-    _ = cv.text(x, y - 14 * u, 9 * u, Color.hex(0x9aa0a8), if (fly.on) "TRACE · 巡回" else "MANUAL", .{ .bold = true });
-    _ = cv.text(x, y + 4 * u, 22 * u, Color.hex(0xf2f4f6), std.fmt.bufPrint(&lb, "{s} {s}", .{ pref, name }) catch "", .{ .bold = true });
-    y += 20 * u;
-    _ = cv.text(x, y, 10 * u, Color.hex(0x9aa0a8), "CITY TWIN · PLATEAU LIVE", .{ .bold = true });
-    y += 22 * u;
-    const rows = [_]struct { Color, []const u8, usize, []const u8 }{
-        .{ Color.hex(0xff535f), "都営地下鉄", n_trains, "実況 · ODPT" },
-        .{ Color.hex(0x30ff80), "都営バス", n_buses, "実況 · ODPT" },
-        .{ AMBER, "航空機", n_planes, "実況 · ADS-B" },
-        .{ Color.hex(0x7cff9a), "他の鉄道", n_etrains, "推定" },
-        .{ Color.hex(0xfff2c0), "車", n_cars, "推定(交通量で補正)" },
-        .{ Color.hex(0xb0e8ff), "歩行者", n_people, "推定(時刻)" },
-        .{ CYAN, "建物", n_bldg, "PLATEAU" },
+    const here = if (fly.on) [2]f32{ eye[0], eye[2] } else [2]f32{ at[0], at[2] };
+    var lb: [256]u8 = undefined;
+
+    // 地名(大きく)と、いちばん近い駅
+    _ = cv.text(x, v[1] + 30 * u, 10 * u, DIM, if (!fly.on) "手動" else std.fmt.bufPrint(&lb, "{s} · {s} · 触ると止まる", .{ if (tour) "全国巡回" else "巡回", fly.shot.name() }) catch "", .{ .bold = true });
+    _ = cv.text(x, v[1] + 74 * u, 42 * u, INK, name, .{ .bold = true });
+    var st: []const u8 = "";
+    var bd: f32 = 1200;
+    for (stations[0..n_stations]) |*s| {
+        const d = std.math.hypot(s.p[0] - here[0], s.p[1] - here[1]);
+        if (d < bd) {
+            bd = d;
+            st = s.name[0..s.n];
+        }
+    }
+    _ = cv.text(x, v[1] + 96 * u, 14 * u, RED, std.fmt.bufPrint(&lb, "{s}{s}{s}{s}", .{ pref, if (st.len > 0) " — " else "", st, if (st.len > 0) "付近" else "" }) catch "", .{ .bold = true });
+
+    // 方位の目盛り(正面が真ん中)
+    const hdg = @mod(std.math.atan2(at[0] - eye[0], -(at[2] - eye[2])) * 180 / std.math.pi + 360, 360);
+    const cy = v[1] + 24 * u;
+    var k: f32 = -7;
+    while (k <= 7) : (k += 1) {
+        const deg = @round(hdg / 10) * 10 + k * 10;
+        const off = (deg - hdg) / 70;
+        const a = 1 - @abs(off);
+        if (a <= 0) continue;
+        const cx = mid + off * 220 * u;
+        const n: i32 = @intFromFloat(@mod(deg, 360));
+        const big = @mod(n, 30) == 0;
+        cv.rect(cx, cy, 1 * u, if (big) 9 * u else 5 * u, 0, INK.alpha(0.7 * a));
+        if (big) _ = cv.text(cx, cy + 22 * u, 10 * u, (if (n == 0) RED else INK).alpha(a), switch (n) {
+            0 => "N",
+            90 => "E",
+            180 => "S",
+            270 => "W",
+            else => std.fmt.bufPrint(&lb, "{d:0>3}", .{@as(u32, @intCast(n))}) catch "",
+        }, .{ .bold = true, .alignment = .center });
+    }
+    cv.rect(mid - 1 * u, cy - 8 * u, 2 * u, 14 * u, 0, RED);
+
+    // 時刻・天気・位置・高さ・速さ
+    const jst = std.time.timestamp() + 9 * 3600;
+    const day = std.time.epoch.EpochSeconds{ .secs = @intCast(jst) };
+    const md = day.getEpochDay().calculateYearDay().calculateMonthDay();
+    const s = @mod(jst, 86400);
+    _ = cv.text(xr, v[1] + 48 * u, 28 * u, INK, std.fmt.bufPrint(&lb, "{d:0>2}:{d:0>2}:{d:0>2}", .{ @as(u32, @intCast(@divFloor(s, 3600))), @as(u32, @intCast(@divFloor(@mod(s, 3600), 60))), @as(u32, @intCast(@mod(s, 60))) }) catch "", .{ .bold = true, .alignment = .right });
+    _ = cv.text(xr, v[1] + 66 * u, 10 * u, DIM, std.fmt.bufPrint(&lb, "{d}月{d}日 · 今は{s}", .{ md.month.numeric(), md.day_index + 1, if (night > 0.5) "夜" else "昼" }) catch "", .{ .bold = true, .alignment = .right });
+    if (wx.ok) _ = cv.text(xr, v[1] + 82 * u, 10 * u, DIM, std.fmt.bufPrint(&lb, "{s} {d:.1}℃ · 雨 {d:.1}mm · 風 {d:.0}km/h", .{ wxName(wx.code), wx.temp, wx.rain, wx.wind }) catch "", .{ .alignment = .right });
+    _ = cv.text(xr, v[1] + 102 * u, 11 * u, INK.alpha(0.85), std.fmt.bufPrint(&lb, "{d:.4}N  {d:.4}E", .{ lat0 - here[1] / plateau.M_PER_DEG_LAT, lon0 + here[0] / kx0 }) catch "", .{ .bold = true, .alignment = .right });
+    _ = cv.text(xr, v[1] + 118 * u, 11 * u, ORANGE, std.fmt.bufPrint(&lb, "ALT {d:.0}m  SPD {d:.0}km/h", .{ eye[1], speed }) catch "", .{ .bold = true, .alignment = .right });
+
+    // 巡る区域(再現を見せている間は、その札の場所)
+    if (sim == null and n_areas > 0) {
+        var y = bot - 34 * u - @as(f32, @floatFromInt(n_areas - 1)) * 18 * u;
+        cv.rect(x - 8 * u, y - 36 * u, 200 * u, bot - 24 * u - (y - 36 * u), 2 * u, Color.hex(0x050304).alpha(0.66));
+        _ = cv.text(x, y - 20 * u, 10 * u, RED, "巡回区域", .{ .bold = true });
+        for (areas[0..n_areas], 0..) |*a, i| {
+            const now = i == area_i and fly.on;
+            const col = if (now) ORANGE else if (i < area_i) DIM else INK.alpha(0.6);
+            _ = cv.text(x, y, 11 * u, col, std.fmt.bufPrint(&lb, "{d:0>2}", .{i + 1}) catch "", .{ .bold = true });
+            _ = cv.text(x + 24 * u, y, 12 * u, col, a.name[0..a.n], .{ .bold = now, .max_w = 110 * u });
+            _ = cv.text(x + 184 * u, y, 10 * u, col.alpha(if (now and !still) 0.65 + 0.35 * @sin(t * 5) else 1), if (i < area_i) "CLEAR" else if (now) "SCAN" else "WAIT", .{ .bold = true, .alignment = .right });
+            y += 18 * u;
+        }
+    }
+
+    // 建物の数(数え上げる)と、動いているものの数
+    cv.rect(xr - 200 * u, bot - 182 * u, 208 * u, 158 * u, 2 * u, Color.hex(0x050304).alpha(0.66));
+    n_shown = if (still) @floatFromInt(n_bldg) else n_shown + (@as(f32, @floatFromInt(n_bldg)) - n_shown) * 0.06;
+    _ = cv.text(xr, bot - 34 * u, 40 * u, INK, thousands(@intFromFloat(@round(n_shown)), &lb), .{ .bold = true, .alignment = .right });
+    _ = cv.text(xr, bot - 72 * u, 10 * u, RED, "建物 · PLATEAU", .{ .bold = true, .alignment = .right });
+    const rows = [_]struct { []const u8, usize, []const u8 }{
+        .{ "歩行者", n_people, "推定(時刻)" },
+        .{ "車", n_cars, "推定(交通量)" },
+        .{ "他の鉄道", n_etrains, "推定" },
+        .{ "航空機", n_planes, "実況 ADS-B" },
+        .{ "都営バス", n_buses, "実況 ODPT" },
+        .{ "都営地下鉄", n_trains, "実況 ODPT" },
     };
+    var y = bot - 92 * u;
     for (rows) |r| {
-        cv.rect(x, y - 8 * u, 8 * u, 8 * u, 4 * u, r[0]);
-        _ = cv.text(x + 14 * u, y, 12 * u, INK, r[1], .{ .bold = true });
-        _ = cv.text(x + 120 * u, y, 12 * u, r[0], std.fmt.bufPrint(&lb, "{d}", .{r[2]}) catch "", .{ .bold = true, .alignment = .right });
-        _ = cv.text(x + 128 * u, y, 10 * u, DIM, r[3], .{});
-        y += 17 * u;
+        if (r[1] == 0) continue;
+        _ = cv.text(xr - 118 * u, y, 11 * u, INK.alpha(0.8), r[0], .{ .alignment = .right });
+        _ = cv.text(xr - 74 * u, y, 11 * u, ORANGE, std.fmt.bufPrint(&lb, "{d}", .{r[1]}) catch "", .{ .bold = true, .alignment = .right });
+        _ = cv.text(xr, y, 9 * u, DIM, r[2], .{ .alignment = .right });
+        y -= 15 * u;
     }
-    y += 6 * u;
-    if (n_obs > 0) {
-        var avg: f32 = 0;
-        for (obs[0..n_obs]) |o| avg += o.v;
-        const at = std.mem.sliceTo(&traffic_at, 0);
-        _ = cv.text(x, y, 11 * u, INK.alpha(0.85), std.fmt.bufPrint(&lb, "国道の交通量 {d:.0} 台/5分(観測 {d} 点 · {s}:{s})", .{ avg / @as(f32, @floatFromInt(n_obs)), n_obs, if (at.len >= 12) at[8..10] else "", if (at.len >= 12) at[10..12] else "" }) catch "", .{});
-        y += 16 * u;
-    }
-    if (wx.ok) {
-        _ = cv.text(x, y, 11 * u, INK.alpha(0.85), std.fmt.bufPrint(&lb, "{s} {d:.1}℃ · 雲 {d:.0}% · 雨 {d:.1}mm · 風 {d:.0}km/h", .{ wxName(wx.code), wx.temp, wx.cloud, wx.rain, wx.wind }) catch "", .{});
-        y += 16 * u;
-    }
-    _ = cv.text(x, y, 10 * u, DIM, if (night > 0.5) "夜間" else "昼間", .{});
-    if (n_bldg == 0 and n_queue == 0) _ = cv.text(v[0] + v[2] / 2, v[1] + v[3] / 2, 14 * u, DIM, if (pid > 0) "PLATEAU の建物を読み込み中(初回は 1km 四方ごとに数十秒)" else "ame-city を起動できません", .{ .alignment = .center });
+
+    subtitle(cv, mid, bot - 46 * u, u, t, still);
+    if (n_bldg == 0 and n_queue == 0) _ = cv.text(mid, v[1] + v[3] / 2, 14 * u, DIM, if (pid > 0) "PLATEAU の建物を読み込み中(初回は 1km 四方ごとに数十秒)" else "ame-city を起動できません", .{ .alignment = .center });
     // 操作と出典
-    _ = cv.text(v[0] + v[2] - 12 * u, v[1] + 20 * u, 10 * u, DIM, "ドラッグで移動 · 右ドラッグで回転 · ホイールで寄る", .{ .alignment = .right });
-    _ = cv.text(v[0] + v[2] - 12 * u, v[1] + v[3] - 10 * u, 9 * u, DIM, "3D都市モデル: 国土交通省 PLATEAU · 道路/線路 © OpenStreetMap contributors · 運行: 公共交通オープンデータセンター · 交通量: JARTIC · 航空機: adsb.lol · 天気: Open-Meteo", .{ .alignment = .right });
+    if (panel > 0.02) _ = cv.text(mid, cy + 42 * u, 10 * u, DIM.alpha(panel), "ドラッグで移動 · 右ドラッグで回転 · ホイールで寄る", .{ .alignment = .center });
+    _ = cv.text(xr, bot - 10 * u, 9 * u, DIM, "3D都市モデル: 国土交通省 PLATEAU · 道路/線路 © OpenStreetMap contributors · 運行: 公共交通オープンデータセンター · 交通量: JARTIC · 航空機: adsb.lol · 天気: Open-Meteo", .{ .alignment = .right });
+}
+var n_shown: f32 = 0;
+
+/// 3 桁ごとに区切る
+fn thousands(n: usize, out: []u8) []const u8 {
+    var d: [24]u8 = undefined;
+    const s = std.fmt.bufPrint(&d, "{d}", .{n}) catch return "";
+    var k: usize = 0;
+    for (s, 0..) |ch, i| {
+        if (i > 0 and (s.len - i) % 3 == 0) {
+            out[k] = ',';
+            k += 1;
+        }
+        out[k] = ch;
+        k += 1;
+    }
+    return out[0..k];
+}
+
+/// 字幕: 街の今を 1 文ずつ、1 文字ずつ打ち出す(9 秒ごとに次の文。無い話は飛ばして地名の文に)
+fn subtitle(cv: *gfx.Canvas, mid: f32, y: f32, u: f32, t: f32, still: bool) void {
+    if (n_cities == 0 or n_bldg == 0) return;
+    const el = @max(t - city_t0, 0);
+    var nb: [32]u8 = undefined;
+    var lb: [300]u8 = undefined;
+    const ct = cities[city_sel];
+    const line = switch (@as(u32, @intFromFloat(el / 9)) % 5) {
+        1 => if (wx.ok) std.fmt.bufPrint(&lb, "いまの天気は{s}、気温 {d:.0}℃。風は {d:.0}km/h。", .{ wxName(wx.code), wx.temp, wx.wind }) else "",
+        2 => if (n_trains > 0) std.fmt.bufPrint(&lb, "都営地下鉄 {d} 本と都営バス {d} 台の、いまの位置を重ねています。", .{ n_trains, n_buses }) else "",
+        3 => if (fly.on and area_i < n_areas) std.fmt.bufPrint(&lb, "{s}の周辺を見ています。", .{areas[area_i].name[0..areas[area_i].n]}) else "",
+        4 => if (n_obs > 0) blk: {
+            var sum: f32 = 0;
+            for (obs[0..n_obs]) |o| sum += o.v;
+            break :blk std.fmt.bufPrint(&lb, "国道の交通量は 5 分あたり平均 {d:.0} 台(観測 {d} 点)。", .{ sum / @as(f32, @floatFromInt(n_obs)), n_obs });
+        } else "",
+        else => "",
+    } catch "";
+    const s = if (line.len > 0) line else std.fmt.bufPrint(&lb, "{s}{s}。このあたりの建物 {s} 棟を描いています。", .{ ct.pref, ct.name, thousands(n_bldg, &nb) }) catch return;
+    // 1 秒に 16 文字
+    var left: usize = if (still) s.len else @intFromFloat(@mod(el, 9) * 16);
+    var n: usize = 0;
+    while (n < s.len and left > 0) : (left -= 1) n += std.unicode.utf8ByteSequenceLength(s[n]) catch 1;
+    n = @min(n, s.len);
+    const w = cv.measure(s, 15 * u, true);
+    const x = mid - w / 2;
+    cv.rect(x - 14 * u, y - 19 * u, w + 28 * u, 28 * u, 0, Color.hex(0x050304).alpha(0.72));
+    cv.rect(x - 14 * u, y - 19 * u, 2 * u, 28 * u, 0, RED);
+    const tw = cv.text(x, y, 15 * u, INK, s[0..n], .{ .bold = true });
+    if (n < s.len) cv.rect(x + tw + 3 * u, y - 13 * u, 7 * u, 15 * u, 0, ORANGE);
 }
 
 fn wxName(code: f32) []const u8 {
@@ -1872,8 +2227,8 @@ fn wxName(code: f32) []const u8 {
 fn drawList(cv: *gfx.Canvas, r: [4]f32, u: f32, hit: HitFn) void {
     list_rect = r;
     list_scroll += (list_target - list_scroll) * 0.3;
-    cv.rect(r[0], r[1], r[2], r[3], 0, Color.hex(0x02080e).alpha(0.85));
-    cv.rectBorder(r[0], r[1], r[2], r[3], 0, .{ .a = 0 }, CYAN.alpha(0.3), 1);
+    cv.rect(r[0], r[1], r[2], r[3], 0, Color.hex(0x0a0605).alpha(0.85));
+    cv.rectBorder(r[0], r[1], r[2], r[3], 0, .{ .a = 0 }, ACC.alpha(0.3), 1);
     const oc = cv.clip;
     cv.setClip(r[0], r[1], r[2], r[3]);
     defer cv.clip = oc;
@@ -1890,7 +2245,7 @@ fn drawList(cv: *gfx.Canvas, r: [4]f32, u: f32, hit: HitFn) void {
         }
         if (y > r[1] - rh and y < r[1] + r[3]) {
             const sel = i == city_sel;
-            if (sel) cv.rect(r[0] + 2, y, r[2] - 4, rh - 2, 0, CYAN.alpha(0.25));
+            if (sel) cv.rect(r[0] + 2, y, r[2] - 4, rh - 2, 0, ACC.alpha(0.25));
             _ = cv.text(r[0] + 20 * u, y + 14 * u, 12 * u, if (sel) INK else INK.alpha(0.75), ct.name, .{ .bold = sel });
             hit(r[0], y, r[2], rh, 1000 + i);
         }
@@ -1920,6 +2275,7 @@ fn goHere(app: *App) void {
 
 /// 札・一覧を押した(0 = 戻るは ops.zig が処理する)。1000+ 都市、2000+ ニュース、3000+ カメラ、4000 全国巡回
 pub fn click(app: *App, idx: usize) void {
+    panel_t = last_t;
     if (idx == 4000) {
         tour = !tour;
         return;
@@ -1973,8 +2329,9 @@ fn selectCity(app: *App, i: usize) void {
 const BTN_RIGHT = 0x111;
 
 pub fn pointer(ev: surface.PointerEvent, t: f32) bool {
+    if (ev.kind != .leave) panel_t = t;
     const in_view = ev.x >= area_last[0] and ev.y >= area_last[1] and ev.x < area_last[0] + area_last[2] and ev.y < area_last[1] + area_last[3];
-    const in_list = ev.x >= list_rect[0] and ev.y >= list_rect[1] and ev.x < list_rect[0] + list_rect[2] and ev.y < list_rect[1] + list_rect[3];
+    const in_list = panel > 0.02 and ev.x >= list_rect[0] and ev.y >= list_rect[1] and ev.x < list_rect[0] + list_rect[2] and ev.y < list_rect[1] + list_rect[3];
     switch (ev.kind) {
         .press => if (in_view) {
             drag = if (ev.button == BTN_RIGHT) 2 else 1;
@@ -2137,8 +2494,8 @@ fn sideHeader(cv: *gfx.Canvas, x: f32, y: f32, w: f32, u: f32, tag: []const u8, 
 }
 
 fn drawSide(cv: *gfx.Canvas, r: [4]f32, u: f32, t: f32, hit: HitFn) void {
-    cv.rect(r[0], r[1], r[2], r[3], 0, Color.hex(0x02080e).alpha(0.88));
-    cv.rectBorder(r[0], r[1], r[2], r[3], 0, .{ .a = 0 }, CYAN.alpha(0.3), 1);
+    cv.rect(r[0], r[1], r[2], r[3], 0, Color.hex(0x0a0605).alpha(0.88));
+    cv.rectBorder(r[0], r[1], r[2], r[3], 0, .{ .a = 0 }, ACC.alpha(0.3), 1);
     const oc = cv.clip;
     cv.setClip(r[0], r[1], r[2], r[3]);
     defer cv.clip = oc;
@@ -2173,8 +2530,8 @@ fn drawSide(cv: *gfx.Canvas, r: [4]f32, u: f32, t: f32, hit: HitFn) void {
     for ([_][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 1 } }) |cn| {
         const cx = x + cn[0] * (w - 14 * u);
         const cy = y + cn[1] * (vh - 14 * u);
-        cv.rect(cx, cy + (if (cn[1] > 0) 13 * u else 0), 14 * u, 1.5 * u, 0, CYAN);
-        cv.rect(cx + (if (cn[0] > 0) 12.5 * u else 0), cy, 1.5 * u, 14 * u, 0, CYAN);
+        cv.rect(cx, cy + (if (cn[1] > 0) 13 * u else 0), 14 * u, 1.5 * u, 0, ACC);
+        cv.rect(cx + (if (cn[0] > 0) 12.5 * u else 0), cy, 1.5 * u, 14 * u, 0, ACC);
     }
     if (n_cams > 0) {
         cv.rect(x + 10 * u, y + 10 * u, 7 * u, 7 * u, 3.5 * u, Color.hex(0xff2040).alpha(if (@mod(t, 1.2) < 0.7) 1 else 0.2));
@@ -2195,7 +2552,7 @@ fn drawSide(cv: *gfx.Canvas, r: [4]f32, u: f32, t: f32, hit: HitFn) void {
             const tx = x + @as(f32, @floatFromInt(i)) * (tw + 4 * u);
             cv.rect(tx, y, tw, th, 0, Color.hex(0x000000));
             if (camTex(cm) != 0) cv.image(cm.tex, tx, y, tw, th, 0);
-            cv.rectBorder(tx, y, tw, th, 0, .{ .a = 0 }, if (i == cam_sel) CYAN else CYAN.alpha(0.25), if (i == cam_sel) 1.5 * u else 1 * u);
+            cv.rectBorder(tx, y, tw, th, 0, .{ .a = 0 }, if (i == cam_sel) ACC else ACC.alpha(0.25), if (i == cam_sel) 1.5 * u else 1 * u);
             _ = cv.text(tx + 3 * u, y + th - 3 * u, 8 * u, INK, std.fmt.bufPrint(&lb, "{d:0>2}", .{i + 1}) catch "", .{ .bold = true });
             hit(tx, y, tw, th, 3000 + i);
         }
@@ -2251,7 +2608,7 @@ fn drawSide(cv: *gfx.Canvas, r: [4]f32, u: f32, t: f32, hit: HitFn) void {
     y += 4 * u;
 
     // ---- 混雑(国道の交通量から推定) ----
-    sideHeader(cv, x, y, w, u, "TRAFFIC", "混雑 · 国道の交通量から推定(JARTIC)", CYAN);
+    sideHeader(cv, x, y, w, u, "TRAFFIC", "混雑 · 国道の交通量から推定(JARTIC)", ACC);
     y += 24 * u;
     var top: [4]usize = undefined;
     var nt: usize = 0;
@@ -2288,12 +2645,10 @@ fn drawSide(cv: *gfx.Canvas, r: [4]f32, u: f32, t: f32, hit: HitFn) void {
 }
 
 // ---------------------------------------------------------------------------
-// 照準の枠(線画の地図に重ねる計器): 四隅の括弧・右の高度の目盛り・方位・時刻
+// 照準の枠: 四隅の括弧
 // ---------------------------------------------------------------------------
 
-fn scope(cv: *gfx.Canvas, v: [4]f32, u: f32, eye: [3]f32, at: [3]f32) void {
-    const W = Color.hex(0xd8dce2);
-    const G = Color.hex(0x8a9098);
+fn scope(cv: *gfx.Canvas, v: [4]f32, u: f32) void {
     const m = 8 * u;
     const L = 22 * u;
     for ([_][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 1 } }) |cn| {
@@ -2301,40 +2656,7 @@ fn scope(cv: *gfx.Canvas, v: [4]f32, u: f32, eye: [3]f32, at: [3]f32) void {
         const y = v[1] + m + cn[1] * (v[3] - 2 * m);
         const sx: f32 = if (cn[0] > 0) -1 else 1;
         const sy: f32 = if (cn[1] > 0) -1 else 1;
-        cv.rect(@min(x, x + sx * L), y - (if (sy < 0) 1 * u else 0), L, 1 * u, 0, W.alpha(0.7));
-        cv.rect(x - (if (sx < 0) 1 * u else 0), @min(y, y + sy * L), 1 * u, L, 0, W.alpha(0.7));
-    }
-    // 右の高度の目盛り(0〜500 m。今の高さに橙の印)
-    const rx = v[0] + v[2] - 24 * u;
-    const top = v[1] + v[3] * 0.28;
-    const bot = v[1] + v[3] * 0.82;
-    cv.rect(rx, top, 1 * u, bot - top, 0, G.alpha(0.6));
-    var lb: [48]u8 = undefined;
-    var k: f32 = 0;
-    while (k <= 500) : (k += 50) {
-        const y = bot - (bot - top) * k / 500;
-        const big = @mod(k, 100) == 0;
-        cv.rect(rx - (if (big) 8 * u else 4 * u), y, if (big) 8 * u else 4 * u, 1 * u, 0, G.alpha(0.7));
-        if (big) _ = cv.text(rx - 11 * u, y + 3 * u, 8 * u, G, std.fmt.bufPrint(&lb, "+{d:.0}", .{k}) catch "", .{ .alignment = .right });
-    }
-    const ay = bot - (bot - top) * std.math.clamp(eye[1] / 500, 0, 1);
-    cv.rect(rx - 10 * u, ay - 1 * u, 10 * u, 2 * u, 0, ORANGE);
-    _ = cv.text(rx + 4 * u, ay - 12 * u, 9 * u, ORANGE, "ALT", .{ .bold = true, .alignment = .right });
-    _ = cv.text(rx + 4 * u, ay + 12 * u, 9 * u, ORANGE, std.fmt.bufPrint(&lb, "{d:.1} M", .{eye[1]}) catch "", .{ .bold = true, .alignment = .right });
-    // 下: 方位・見下ろす角度・速さ
-    const hdg = @mod(std.math.atan2(at[0] - eye[0], -(at[2] - eye[2])) * 180 / std.math.pi + 360, 360);
-    const dh = std.math.hypot(at[0] - eye[0], at[2] - eye[2]);
-    const pitch = std.math.atan2(at[1] - eye[1], @max(dh, 0.01)) * 180 / std.math.pi;
-    const bx = v[0] + v[2] - 30 * u;
-    const by = v[1] + v[3] - 58 * u;
-    const cols = [_]struct { []const u8, []const u8 }{
-        .{ "SPD", std.fmt.bufPrint(lb[0..16], "{d:.0}", .{if (fly.on) FLY_SPEED * 3.6 else 0}) catch "" },
-        .{ "PITCH", std.fmt.bufPrint(lb[16..32], "{d:.1}", .{pitch}) catch "" },
-        .{ "HDG", std.fmt.bufPrint(lb[32..48], "{d:0>3.0}", .{hdg}) catch "" },
-    };
-    for (cols, 0..) |cl, i| {
-        const x = bx - @as(f32, @floatFromInt(2 - i)) * 52 * u;
-        _ = cv.text(x, by, 8 * u, G, cl[0], .{ .alignment = .right });
-        _ = cv.text(x, by + 16 * u, 13 * u, if (i == 2) ORANGE else W, cl[1], .{ .bold = true, .alignment = .right });
+        cv.rect(@min(x, x + sx * L), y - (if (sy < 0) 1 * u else 0), L, 1 * u, 0, INK.alpha(0.6));
+        cv.rect(x - (if (sx < 0) 1 * u else 0), @min(y, y + sy * L), 1 * u, L, 0, INK.alpha(0.6));
     }
 }

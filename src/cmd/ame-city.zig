@@ -302,8 +302,8 @@ fn network(a: std.mem.Allocator, lat: f64, lon: f64) bool {
             ");out center tags;",
         }) catch return false;
         // 公開の Overpass は混むと断るので、順に試す(問い合わせは POST の本文で)
-        const j = for ([_][]const u8{ "https://overpass.kumi.systems/api/interpreter", "https://overpass-api.de/api/interpreter", "https://overpass.private.coffee/api/interpreter" }) |srv| {
-            const r = std.process.Child.run(.{ .allocator = a, .argv = &.{ "ame-yatagarasu", "-s", "-L", "-f", "--compressed", "--max-time", "150", "-A", UA, "-d", q, srv }, .max_output_bytes = 96 << 20 }) catch continue;
+        const j = for ([_][]const u8{ "https://overpass.private.coffee/api/interpreter", "https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter" }) |srv| {
+            const r = std.process.Child.run(.{ .allocator = a, .argv = &.{ "ame-yatagarasu", "-s", "-L", "-f", "--compressed", "--max-time", "60", "-A", UA, "-d", q, srv }, .max_output_bytes = 96 << 20 }) catch continue;
             if (r.term == .Exited and r.term.Exited == 0 and r.stdout.len > 0 and r.stdout[0] == 0x7b) break r.stdout;
         } else return false;
         const v = std.json.parseFromSliceLeaky(std.json.Value, a, j, .{}) catch return false;
@@ -598,7 +598,7 @@ fn planes(a: std.mem.Allocator, lat: f64, lon: f64) !void {
     for (ac.array.items) |e| {
         const alt = e.object.get("alt_baro") orelse continue;
         if (alt == .string) continue; // "ground"
-        const cs = std.mem.trim(u8, sv(e, "flight"), " ");
+        const cs = std.mem.trim(u8, sv(e, "flight"), " @");
         try out.append(.{ .lat = num(e.object.get("lat") orelse .null), .lon = num(e.object.get("lon") orelse .null), .alt = num(alt) * 0.3048, .trk = num(e.object.get("track") orelse .null), .spd = num(e.object.get("gs") orelse .null) * 0.514444, .cs = cs });
     }
     emit(.{ .k = "air", .src = "adsb.lol", .p = out.items });
