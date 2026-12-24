@@ -247,6 +247,11 @@ pub const App = struct {
     initialized: bool = false,
     /// 試験用(ame-ctl debug-battery): 電池の状態を実機の値で上書きしない
     debug_battery: bool = false,
+    /// 裏で読んだ電池の状態を受け取るパイプ(battery() は電池のチップの返事を待つので、約 70ms かかる)
+    bat_pipe: [2]c_int = .{ -1, -1 },
+    bat_busy: bool = false,
+    /// 読んでいる間にもう一度頼まれた(電源の抜き差しなど。読み終えたら読み直す)
+    bat_again: bool = false,
     /// 描画中にサーフェスを消せないので、消したいものはループの最後にまとめて片付ける
     reap_pending: bool = false,
     read_done: bool = false,
@@ -297,6 +302,7 @@ pub const App = struct {
 
         // データ源
         app.refreshSys(true);
+        if (c.pipe2(&app.bat_pipe, c.O_CLOEXEC | c.O_NONBLOCK) == 0) try app.loop.add(app.bat_pipe[0], c.EPOLLIN, app, onBattery);
         app.clock_timer = try loop_mod.Timer.init();
         try app.loop.add(app.clock_timer.fd, c.EPOLLIN, app, onClockTimer);
         app.armClock();
@@ -644,8 +650,7 @@ pub const App = struct {
     // ---------------------------------------------------------------------
 
     pub fn refreshSys(self: *App, all: bool) void {
-        const prev_ac = self.sys.battery.on_ac;
-        if (!self.debug_battery) self.sys.battery = sys.battery();
+        if (all) self.sys.battery = sys.battery() else self.readBattery();
         self.sys.brightness = sys.brightness();
         self.sys.net = sys.network();
         if (self.sys.net.kind == .wifi) {
@@ -653,12 +658,45 @@ pub const App = struct {
             self.querySsid();
         } else self.ssid_len = 0;
         if (all) self.sys.volume = sys.volume();
-        if (prev_ac != self.sys.battery.on_ac) {
+    }
+
+    /// 電池を別スレッドで読む。結果は onBattery へ
+    fn readBattery(self: *App) void {
+        if (self.debug_battery) return;
+        if (self.bat_busy) {
+            self.bat_again = true;
+            return;
+        }
+        const t = std.Thread.spawn(.{}, batteryWork, .{self.bat_pipe[1]}) catch return; // 次の 20 秒でまた読む
+        t.detach();
+        self.bat_busy = true;
+    }
+
+    fn batteryWork(fd: c_int) void {
+        const b = sys.battery();
+        _ = c.write(fd, &b, @sizeOf(sys.Battery)); // PIPE_BUF より小さいので、途中で切れない
+    }
+
+    fn onBattery(ctx: *anyopaque, fd: c_int, _: u32) void {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        var b: sys.Battery = undefined;
+        if (c.read(fd, &b, @sizeOf(sys.Battery)) != @sizeOf(sys.Battery)) return;
+        self.bat_busy = false;
+        if (self.bat_again) {
+            self.bat_again = false;
+            self.readBattery();
+        }
+        if (self.debug_battery) return;
+        const prev_ac = self.sys.battery.on_ac;
+        self.sys.battery = b;
+        if (prev_ac != b.on_ac) {
             // 電源が変わったら壁紙の FPS/解像度を切り替える
             for (self.outputs.items) |o| if (o.wall) |w| w.powerChanged();
         }
         // 残りが少なくなったら通知(syswatch は初期化の後に作られる)
         if (self.initialized) self.syswatch.checkBattery();
+        self.redrawBars();
+        if (self.initialized) if (self.dashboard.surf) |s| s.schedule();
     }
 
     pub fn sampleCpu(self: *App) void {
