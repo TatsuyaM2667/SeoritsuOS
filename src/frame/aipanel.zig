@@ -1222,7 +1222,7 @@ pub fn insert(s: []const u8) void {
     redraw();
 }
 
-fn appendTo(buf: []u8, len: *usize, s: []const u8, multiline: bool) void {
+pub fn appendTo(buf: []u8, len: *usize, s: []const u8, multiline: bool) void {
     for (s) |ch| {
         if (len.* >= buf.len) break;
         if (ch == '\r') continue;
@@ -1241,7 +1241,7 @@ fn appendTo(buf: []u8, len: *usize, s: []const u8, multiline: bool) void {
     }
 }
 
-fn backspace(buf: []u8, len: *usize, word: bool) void {
+pub fn backspace(buf: []u8, len: *usize, word: bool) void {
     if (len.* == 0) return;
     if (word) {
         while (len.* > 0 and (buf[len.* - 1] == ' ' or buf[len.* - 1] == '\n')) len.* -= 1;

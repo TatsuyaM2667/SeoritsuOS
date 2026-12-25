@@ -232,7 +232,7 @@ say "インストール先: ${DESTDIR}${PREFIX}($( [ "$USER_MODE" = 1 ] && echo 
 install_file "$OUT/bin/ame-shell" "$PREFIX/bin/ame-shell" 755
 install_file "$OUT/bin/ame-ctl" "$PREFIX/bin/ame-ctl" 755
 # 画面を持たない小さな道具(src/cmd/。単独でも使える)
-for t in ame-lyrics ame-ai ame-agent ame-config ame-weather ame-airpods ame-handtrack ame-keyring amaterasu ame-tajikara ame-uzume ame-hamon ame-copy ame-paste ame-yatagarasu ame-rec ame-pvkit ame-iwato ame-intel ame-track ame-elect ame-city ame-hazard ame-vuln ame-cal ame-pack ame-nippon; do install_file "$OUT/bin/$t" "$PREFIX/bin/$t" 755; done
+for t in ame-lyrics ame-ai ame-agent ame-config ame-weather ame-airpods ame-handtrack ame-keyring amaterasu ame-tajikara ame-uzume ame-hamon ame-copy ame-paste ame-yatagarasu ame-rec ame-pvkit ame-iwato ame-intel ame-track ame-elect ame-city ame-hazard ame-vuln ame-cal ame-pack ame-nippon ame-fumi; do install_file "$OUT/bin/$t" "$PREFIX/bin/$t" 755; done
 # 名前を変えた道具(2026-11): 古い名前でもしばらく呼べるよう、新しい名前へのリンクを置く
 for pair in ame-light:amaterasu ame-power:ame-tajikara ame-kuraokami:ame-weather ame-emaki:ame-rec ame-vol:ame-uzume ame-spectrum:ame-hamon; do
     old=${pair%%:*}; new=${pair#*:}
@@ -247,6 +247,8 @@ install_file "$HERE/ame-greeter" "$PREFIX/bin/ame-greeter" 755
 install_file "$HERE/ame-terminal" "$PREFIX/bin/ame-terminal" 755
 install_file "$HERE/ame-character" "$PREFIX/bin/ame-character" 755
 install_file "$HERE/ame-browser-tune" "$PREFIX/bin/ame-browser-tune" 755
+# メール(ame-fumi)をランチャーに出す
+install_file "$ROOT/data/applications/ame-fumi.desktop" "$PREFIX/share/applications/ame-fumi.desktop" 644
 # ファイルアプリ(Thunar)を端末と同じ半透明のテーマで開く入口と、そのテーマ(AmeGlass)
 install_file "$HERE/libexec/thunar" "$PREFIX/libexec/ame-shell/thunar" 755
 install_file "$OUT/share/ame-shell/themes/AmeGlass/gtk-3.0/gtk.css" "$PREFIX/share/themes/AmeGlass/gtk-3.0/gtk.css" 644

@@ -38,6 +38,8 @@ pub const filer = @import("filer.zig");
 pub const beat = @import("beat.zig");
 pub const sdf = @import("sdf.zig");
 pub const ical = @import("ical.zig");
+pub const mail = @import("mail.zig");
+pub const imap = @import("imap.zig");
 
 test {
     _ = lrc;
@@ -77,4 +79,6 @@ test {
     _ = beat;
     _ = sdf;
     _ = ical;
+    _ = mail;
+    _ = imap;
 }

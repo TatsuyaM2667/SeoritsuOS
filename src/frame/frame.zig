@@ -199,6 +199,7 @@ pub const Frame = struct {
         self.weather.cancel();
         netpanel.cancel(&self.netv, &self.app.loop);
         aipanel.frameDestroyed(self);
+        if (self.app.dashboard.agenda.ed.frame == self) self.app.dashboard.agenda.ed.frame = null;
         self.app.loop.remove(self.osd_timer.fd);
         self.app.loop.remove(self.tick_timer.fd);
         _ = c.close(self.osd_timer.fd);
@@ -400,11 +401,13 @@ pub const Frame = struct {
     }
 
     fn afterOpenChange(self: *Frame) void {
+        if (!self.dash.open and self.app.dashboard.agenda.ed.frame == self) self.app.dashboard.agenda.end();
         self.updateKeyboard();
         self.updateTick();
         if (self.dash.open) {
             self.weather.refresh();
             self.app.dashboard.agenda.refresh();
+            self.app.dashboard.mail.refresh();
         }
         if (self.util.open and !self.util_queried) {
             // 開いた瞬間に一度だけ(D-Bus の問い合わせ・ame-tajikara は数 ms〜数十 ms かかるので毎フレームは呼ばない)
@@ -420,7 +423,7 @@ pub const Frame = struct {
     /// ランチャーとセッションはキーボードを奪う(Esc や入力のため)。それ以外は奪わない。
     fn updateKeyboard(self: *Frame) void {
         // AI チャットは非排他(on_demand): 開いている間も、他の窓をクリックすればそちらに入力できる
-        const want: u32 = if (self.launch.open or self.net.open or (self.session.open and self.session.by_key))
+        const want: u32 = if (self.launch.open or self.net.open or (self.session.open and self.session.by_key) or self.app.dashboard.agenda.ed.frame == self)
             c.ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE
         else if (self.ai.open and self.ai_grab)
             c.ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE
@@ -500,7 +503,9 @@ pub const Frame = struct {
             const on_island = !d.open and self.island.contains(x, y, 6);
             const inside = self.ptr_in and y < reach and x >= x0 - R_ and x <= x0 + w + R_ and !on_island;
             if (inside and d.by_key) d.by_key = false;
-            if (!d.by_key and inside != d.open and !(inside and loop.nowMs() < self.app.edge_quiet_until_ms)) {
+            // 予定を書いている間は、ポインタが外れても閉じない
+            const busy = self.app.dashboard.agenda.ed.frame == self;
+            if (!d.by_key and !busy and inside != d.open and !(inside and loop.nowMs() < self.app.edge_quiet_until_ms)) {
                 if (inside) d.show(false) else d.hide();
                 changed = true;
             }
@@ -696,6 +701,11 @@ pub const Frame = struct {
             return;
         }
         if (self.net.open and netpanel.key(self, ev)) {
+            s.schedule();
+            return;
+        }
+        if (self.app.dashboard.agenda.ed.frame == self) {
+            self.app.dashboard.agenda.onKey(ev);
             s.schedule();
             return;
         }

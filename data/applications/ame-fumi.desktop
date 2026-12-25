@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=ame-fumi
+Name[ja]=メール(ame-fumi)
+GenericName=Mail
+GenericName[ja]=メール
+Comment=Read and send mail (IMAP / SMTP)
+Comment[ja]=iCloud・Gmail・ほかのメールをまとめて読む・送る
+Exec=ame-fumi
+TryExec=ame-fumi
+Icon=internet-mail
+Terminal=false
+StartupNotify=false
+StartupWMClass=ame-fumi
+Categories=Network;Email;
+Keywords=mail;email;メール;めーる;

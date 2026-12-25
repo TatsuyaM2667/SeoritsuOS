@@ -5,6 +5,7 @@ test {
     _ = @import("desktop/portal.zig");
     _ = @import("desktop/notify.zig");
     _ = @import("desktop/memguard.zig");
+    _ = @import("desktop/remind.zig");
     _ = @import("desktop/modelfile.zig");
     _ = @import("lock/greeter.zig");
     _ = @import("gfx/png.zig");

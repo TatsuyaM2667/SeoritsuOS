@@ -169,6 +169,9 @@ pub const Config = struct {
     notify_battery: bool = true,
     /// USB の機器を挿した・抜いたときに知らせる
     notify_usb: bool = true,
+    // calendar
+    /// 予定の何分前に知らせるか(0 で知らせない)
+    remind_min: u16 = 10,
     // lock
     lock_enabled: bool = true,
     // character(3D のキャラクターを常駐させるワークスペース。character.zig)
@@ -580,10 +583,24 @@ fn apply(cfg: *Config, sec: []const u8, key: []const u8, val: []const u8, diag: 
         } else if (eq(u8, key, "ai")) {
             cfg.char_ai = boolean(val) orelse true;
         } else ok = false;
+    } else if (eq(u8, sec, "calendar")) {
+        if (eq(u8, key, "remind")) {
+            if (eq(u8, val, "off")) cfg.remind_min = 0 else if (num(val)) |n| {
+                cfg.remind_min = @intFromFloat(std.math.clamp(n, 0, 1440));
+            } else ok = false;
+        } else ok = false;
     } else if (eq(u8, sec, "lock")) {
         if (eq(u8, key, "enabled")) cfg.lock_enabled = boolean(val) orelse true else ok = false;
     } else ok = false;
     if (!ok) diag.add("line {d}: unknown or invalid '{s}.{s} {s}'", .{ line, sec, key, val });
+}
+
+test "予定を知らせる時間" {
+    var d = Diag{};
+    try std.testing.expectEqual(@as(u16, 10), parse("", .{}, &d).remind_min);
+    try std.testing.expectEqual(@as(u16, 0), parse("calendar {\n  remind off\n}\n", .{}, &d).remind_min);
+    try std.testing.expectEqual(@as(u16, 30), parse("calendar {\n  remind 30\n}\n", .{}, &d).remind_min);
+    try std.testing.expectEqual(@as(usize, 0), d.get().len);
 }
 
 test "structure warnings" {

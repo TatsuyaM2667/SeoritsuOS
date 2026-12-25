@@ -410,6 +410,11 @@ pub const Notifs = struct {
         _ = self.postFull(app_name, summary, body, replaces, self.app.cfg.notify_timeout_ms, 1, false, .{});
     }
 
+    /// 絵つき(image = ファイルの場所。無ければ絵なし)
+    pub fn postImage(self: *Notifs, app_name: []const u8, summary: []const u8, body: []const u8, file: []const u8) void {
+        _ = self.postFull(app_name, summary, body, 0, self.app.cfg.notify_timeout_ms, 1, false, .{ .image = file, .content = isFile(file) });
+    }
+
     fn postFull(self: *Notifs, app_name: []const u8, summary: []const u8, body: []const u8, replaces: u32, timeout: u32, urgency: u8, has_default: bool, ex: Extra) u32 {
         var n = Notif{ .id = 0, .urgency = urgency, .has_default_action = has_default };
         copyTo(&n.entry, &n.entry_len, ex.entry);

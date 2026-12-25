@@ -344,6 +344,8 @@ pub const App = struct {
         @import("../desktop/opshazard.zig").start(app);
         // 使っている言語・ライブラリの脆弱性の見張り(ame-vuln)。新しく見つかったら通知する
         @import("../desktop/vulnwatch.zig").start(app);
+        // 予定の前の声かけ(remind.zig)
+        @import("../desktop/remind.zig").start(app);
         app.audio = try Audio.create(app);
         // 操作の窓口(ame-ctl)が作れなくてもシェル自体は動かす
         app.ipc_server = ipc.Server.init(app) catch |e| blk: {
@@ -572,6 +574,7 @@ pub const App = struct {
             if (self.musicw) |m| m.configChanged(&old);
             self.redrawBars();
             self.armClock();
+            @import("../desktop/remind.zig").changed(self);
             if (self.initialized) self.supertap.enabled = cfg.super_launcher;
         }
     }

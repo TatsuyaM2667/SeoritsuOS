@@ -56,10 +56,11 @@ pub const Dashboard = struct {
     watch_added: bool = false,
     /// カレンダーの予定(どの画面のダッシュボードも同じものを見る)
     agenda: agenda.Agenda,
+    mail: @import("../frame/mailcard.zig").Mail,
 
     pub fn create(app: *App) !*Dashboard {
         const self = try app.alloc.create(Dashboard);
-        self.* = .{ .app = app, .tick_timer = try loop.Timer.init(), .agenda = .{ .app = app } };
+        self.* = .{ .app = app, .tick_timer = try loop.Timer.init(), .agenda = .{ .app = app }, .mail = .{ .app = app } };
         try app.loop.add(self.tick_timer.fd, c.EPOLLIN, self, onTick);
         return self;
     }
@@ -274,6 +275,7 @@ pub const Dashboard = struct {
         if (self.is_open) return;
         const app = self.app;
         self.agenda.refresh();
+        self.mail.refresh();
         if (!self.loaded) self.loadWidgets();
         if (self.surf == null) {
             const out = app.activeOutput() orelse return;

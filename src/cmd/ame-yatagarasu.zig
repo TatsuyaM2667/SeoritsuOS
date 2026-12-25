@@ -21,33 +21,7 @@
 //   22 -f で HTTP の誤り / 23 書けない / 28 時間切れ / 35 暗号の握手に失敗 / 47 転送が多すぎる / 56 受け取りに失敗 /
 //   60 証明書が正しくない / 63 --max-filesize を超えた
 const std = @import("std");
-
-// ---------------- OpenSSL(使う関数だけ。ヘッダのマクロに頼らない) ----------------
-
-const SSL = opaque {};
-const SSL_CTX = opaque {};
-const SSL_METHOD = opaque {};
-extern fn TLS_client_method() ?*const SSL_METHOD;
-extern fn SSL_CTX_new(m: ?*const SSL_METHOD) ?*SSL_CTX;
-extern fn SSL_CTX_set_default_verify_paths(ctx: *SSL_CTX) c_int;
-extern fn SSL_CTX_set_verify(ctx: *SSL_CTX, mode: c_int, cb: ?*anyopaque) void;
-extern fn SSL_CTX_ctrl(ctx: *SSL_CTX, cmd: c_int, larg: c_long, parg: ?*anyopaque) c_long;
-extern fn SSL_new(ctx: *SSL_CTX) ?*SSL;
-extern fn SSL_ctrl(s: *SSL, cmd: c_int, larg: c_long, parg: ?*anyopaque) c_long;
-extern fn SSL_set1_host(s: *SSL, host: [*:0]const u8) c_int;
-extern fn SSL_set_fd(s: *SSL, fd: c_int) c_int;
-extern fn SSL_connect(s: *SSL) c_int;
-extern fn SSL_read(s: *SSL, buf: [*]u8, n: c_int) c_int;
-extern fn SSL_write(s: *SSL, buf: [*]const u8, n: c_int) c_int;
-extern fn SSL_get_error(s: *SSL, ret: c_int) c_int;
-extern fn SSL_get_verify_result(s: *SSL) c_long;
-extern fn SSL_free(s: *SSL) void;
-const SSL_VERIFY_PEER = 1;
-const SSL_CTRL_SET_TLSEXT_HOSTNAME = 55;
-const SSL_CTRL_SET_MIN_PROTO_VERSION = 123;
-const TLS1_2_VERSION = 0x0303;
-const SSL_ERROR_ZERO_RETURN = 6;
-const SSL_ERROR_SYSCALL = 5;
+const tls = @import("tls.zig");
 
 extern "c" fn alarm(secs: c_uint) c_uint;
 
@@ -162,7 +136,7 @@ fn apply(a: std.mem.Allocator, o: *Opts, name: []const u8, v: []const u8) void {
     } else usage();
 }
 
-/// curl の設定(-K)の 1 行: 名前 = "値"(\" と \\ を戻す)。空行と # は飛ばす
+/// curl の設定(-K)の 1 行: 名前 = "値"(\" \\ \n \r \t を戻す)。空行と # は飛ばす
 fn configLine(a: std.mem.Allocator, line: []const u8) ?struct { name: []const u8, val: []const u8 } {
     const l = std.mem.trim(u8, line, " \t\r");
     if (l.len == 0 or l[0] == '#') return null;
@@ -174,8 +148,17 @@ fn configLine(a: std.mem.Allocator, line: []const u8) ?struct { name: []const u8
         var v = std.ArrayList(u8).init(a);
         var i: usize = 0;
         while (i < rest.len and rest[i] != '"') : (i += 1) {
-            if (rest[i] == '\\' and i + 1 < rest.len) i += 1;
-            v.append(rest[i]) catch {};
+            var ch = rest[i];
+            if (ch == '\\' and i + 1 < rest.len) {
+                i += 1;
+                ch = switch (rest[i]) {
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    else => rest[i],
+                };
+            }
+            v.append(ch) catch {};
         }
         return .{ .name = name, .val = v.items };
     }
@@ -301,84 +284,30 @@ fn resolve(a: std.mem.Allocator, base: Url, loc: []const u8) []const u8 {
 // ---------------- つなぐ ----------------
 
 const Conn = struct {
-    fd: std.posix.socket_t,
-    ssl: ?*SSL = null,
+    t: tls.Conn,
 
     fn write(self: *Conn, data: []const u8) void {
-        var off: usize = 0;
-        while (off < data.len) {
-            if (self.ssl) |s| {
-                const n = SSL_write(s, data[off..].ptr, @intCast(@min(data.len - off, 1 << 30)));
-                if (n <= 0) die(55, "送れません", .{});
-                off += @intCast(n);
-            } else {
-                off += std.posix.write(self.fd, data[off..]) catch die(55, "送れません", .{});
-            }
-        }
+        self.t.write(data) catch die(55, "送れません", .{});
     }
 
     /// 0 = 相手が閉じた
     fn read(self: *Conn, buf: []u8) usize {
-        if (self.ssl) |s| {
-            const n = SSL_read(s, buf.ptr, @intCast(buf.len));
-            if (n > 0) return @intCast(n);
-            const e = SSL_get_error(s, n);
-            // 閉じる合図なしに切るサーバも多い(Connection: close)ので、それも終わりとみなす
-            if (e == SSL_ERROR_ZERO_RETURN or e == SSL_ERROR_SYSCALL) return 0;
-            die(56, "受け取りに失敗しました", .{});
-        }
-        return std.posix.read(self.fd, buf) catch die(56, "受け取りに失敗しました", .{});
+        return self.t.read(buf) catch die(56, "受け取りに失敗しました", .{});
     }
 };
 
-var ssl_ctx: ?*SSL_CTX = null;
-
 fn connect(a: std.mem.Allocator, u: Url, connect_timeout: u32) Conn {
-    const list = std.net.getAddressList(a, u.host, u.port) catch die(6, "名前を引けません: {s}", .{u.host});
-    if (list.addrs.len == 0) die(6, "名前を引けません: {s}", .{u.host});
-    var fd: std.posix.socket_t = -1;
-    for (list.addrs) |addr| {
-        const s = std.posix.socket(addr.any.family, std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC, std.posix.IPPROTO.TCP) catch continue;
-        if (connect_timeout > 0) {
-            // Linux の connect は SO_SNDTIMEO の時間で諦める
-            const tv = std.posix.timeval{ .tv_sec = @intCast(connect_timeout), .tv_usec = 0 };
-            std.posix.setsockopt(s, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
-        }
-        std.posix.connect(s, &addr.any, addr.getOsSockLen()) catch {
-            std.posix.close(s);
-            continue;
-        };
-        if (connect_timeout > 0) {
-            const zero = std.posix.timeval{ .tv_sec = 0, .tv_usec = 0 };
-            std.posix.setsockopt(s, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&zero)) catch {};
-        }
-        fd = s;
-        break;
-    }
-    if (fd < 0) die(7, "つながりません: {s}:{d}", .{ u.host, u.port });
-    var c = Conn{ .fd = fd };
-    if (!u.https) return c;
-
-    if (ssl_ctx == null) {
-        const ctx = SSL_CTX_new(TLS_client_method()) orelse die(35, "暗号の準備ができません(libssl)", .{});
-        if (SSL_CTX_set_default_verify_paths(ctx) != 1) die(77, "証明書の置き場所を読めません", .{});
-        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, null);
-        _ = SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_2_VERSION, null);
-        ssl_ctx = ctx;
-    }
-    const s = SSL_new(ssl_ctx.?) orelse die(35, "暗号の準備ができません", .{});
-    const hz = a.dupeZ(u8, u.host) catch die(35, "メモリが足りません", .{});
-    // SNI(どのサイトか)と、証明書の名前の確認
-    _ = SSL_ctrl(s, SSL_CTRL_SET_TLSEXT_HOSTNAME, 0, @constCast(@ptrCast(hz.ptr)));
-    _ = SSL_set1_host(s, hz.ptr);
-    _ = SSL_set_fd(s, fd);
-    if (SSL_connect(s) != 1) {
-        const v = SSL_get_verify_result(s);
-        if (v != 0) die(60, "{s} の証明書を確かめられません(X509 の誤り {d})", .{ u.host, v });
-        die(35, "{s} と暗号の握手ができません", .{u.host});
-    }
-    c.ssl = s;
-    return c;
+    var c = tls.Conn.open(a, u.host, u.port, connect_timeout) catch |e| switch (e) {
+        error.NoName => die(6, "名前を引けません: {s}", .{u.host}),
+        else => die(7, "つながりません: {s}:{d}", .{ u.host, u.port }),
+    };
+    if (u.https) c.secure(a, u.host) catch |e| switch (e) {
+        error.BadCert => die(60, "{s} の証明書を確かめられません(X509 の誤り {d})", .{ u.host, tls.verify_code }),
+        error.Handshake => die(35, "{s} と暗号の握手ができません", .{u.host}),
+        error.NoCaFiles => die(77, "証明書の置き場所を読めません", .{}),
+        else => die(35, "暗号の準備ができません(libssl)", .{}),
+    };
+    return .{ .t = c };
 }
 
 // ---------------- 受け取り ----------------
@@ -604,7 +533,7 @@ pub fn main() u8 {
                 method = "GET";
                 send_body = null;
             }
-            std.posix.close(c.fd);
+            c.t.close();
             continue;
         }
         if (o.fail and code >= 400) die(22, "HTTP の誤り {d}", .{code});

@@ -8,7 +8,8 @@ pub const Civil = struct { days: i64, sec: i64 = 0 };
 /// 場所(TZID)の壁の時計 → 世界時の秒。tz: "UTC" = 世界時、null = この PC の場所
 pub const ToUnix = *const fn (tz: ?[]const u8, c: Civil) i64;
 
-pub const Event = struct { start: i64, end: i64, all_day: bool, title: []const u8, place: []const u8 };
+/// orig = くり返しの中のこの回の、もともとの始まり(書き換えるときに回を指す)。guests = 参加者のいる予定
+pub const Event = struct { start: i64, end: i64, all_day: bool, title: []const u8, place: []const u8, orig: i64 = 0, repeat: bool = false, guests: bool = false };
 
 /// 1970-01-01 からの日数(グレゴリオ暦)
 pub fn daysFromCivil(y0: i64, m: i64, d: i64) i64 {
@@ -39,7 +40,7 @@ fn monthLen(y: i64, m: i64) i64 {
     return daysFromCivil(if (m == 12) y + 1 else y, if (m == 12) 1 else m + 1, 1) - daysFromCivil(y, m, 1);
 }
 
-const Stamp = struct { c: Civil, tz: ?[]const u8, date_only: bool };
+pub const Stamp = struct { c: Civil, tz: ?[]const u8, date_only: bool };
 
 fn int(s: []const u8) ?i64 {
     return std.fmt.parseInt(i64, s, 10) catch null;
@@ -62,6 +63,20 @@ fn stamp(v: []const u8, tzid: ?[]const u8) ?Stamp {
     s.date_only = false;
     if (v.len > 15 and v[15] == 'Z') s.tz = "UTC";
     return s;
+}
+
+/// 2026-12-24 / 2026-12-24T09:30(この PC の時刻)
+pub fn localStamp(s: []const u8) ?Stamp {
+    var b: [15]u8 = "00000000T000000".*;
+    if ((s.len != 10 and s.len != 16) or s[4] != '-' or s[7] != '-') return null;
+    @memcpy(b[0..4], s[0..4]);
+    @memcpy(b[4..6], s[5..7]);
+    @memcpy(b[6..8], s[8..10]);
+    if (s.len == 10) return stamp(b[0..8], null);
+    if (s[10] != 'T' or s[13] != ':') return null;
+    @memcpy(b[9..11], s[11..13]);
+    @memcpy(b[11..13], s[14..16]);
+    return stamp(&b, null);
 }
 
 /// PT1H30M・P1D・P2W → 秒
@@ -256,12 +271,15 @@ const Raw = struct {
     rule: ?[]const u8 = null,
     recur_id: ?Stamp = null,
     cancelled: bool = false,
+    guests: bool = false,
+    /// BEGIN と END の行(unfold した中の番号)
+    first: usize = 0,
+    last: usize = 0,
     ex: std.ArrayListUnmanaged(Stamp) = .{},
 };
 
-/// ics の中の予定のうち、[from, to) にかかるものを out へ足す(文字は a に写す)
-pub fn expand(a: std.mem.Allocator, ics: []const u8, from: i64, to: i64, toUnix: ToUnix, out: *std.ArrayList(Event)) !void {
-    // 折り返し(改行 + 空白)をつなぐ
+/// 折り返し(改行 + 空白)をつなぐ。改行は \n だけにする
+fn unfold(a: std.mem.Allocator, ics: []const u8) ![]const u8 {
     var flat = try std.ArrayList(u8).initCapacity(a, ics.len);
     var i: usize = 0;
     while (i < ics.len) : (i += 1) {
@@ -272,20 +290,26 @@ pub fn expand(a: std.mem.Allocator, ics: []const u8, from: i64, to: i64, toUnix:
         }
         flat.appendAssumeCapacity(ics[i]);
     }
+    return flat.items;
+}
+
+fn parse(a: std.mem.Allocator, flat: []const u8) ![]Raw {
     var raws = std.ArrayList(Raw).init(a);
     var cur: ?Raw = null;
     var nested: usize = 0; // 予定の中の別の組(VALARM など)は読まない
-    var it = std.mem.splitScalar(u8, flat.items, '\n');
-    while (it.next()) |line| {
+    var it = std.mem.splitScalar(u8, flat, '\n');
+    var no: usize = 0;
+    while (it.next()) |line| : (no += 1) {
         const p = prop(line) orelse continue;
         const eq = std.ascii.eqlIgnoreCase;
         if (eq(p.name, "BEGIN")) {
-            if (cur != null) nested += 1 else if (eq(p.value, "VEVENT")) cur = .{};
+            if (cur != null) nested += 1 else if (eq(p.value, "VEVENT")) cur = .{ .first = no };
             continue;
         }
         if (eq(p.name, "END")) {
-            if (nested > 0) nested -= 1 else if (cur) |r| {
-                try raws.append(r);
+            if (nested > 0) nested -= 1 else if (cur) |*r| {
+                r.last = no;
+                try raws.append(r.*);
                 cur = null;
             }
             continue;
@@ -301,12 +325,19 @@ pub fn expand(a: std.mem.Allocator, ics: []const u8, from: i64, to: i64, toUnix:
         if (eq(p.name, "RRULE")) r.rule = p.value;
         if (eq(p.name, "RECURRENCE-ID")) r.recur_id = stamp(p.value, p.tzid);
         if (eq(p.name, "STATUS")) r.cancelled = eq(p.value, "CANCELLED");
+        if (eq(p.name, "ATTENDEE")) r.guests = true;
         if (eq(p.name, "EXDATE")) {
             var ei = std.mem.splitScalar(u8, p.value, ',');
             while (ei.next()) |x| if (stamp(x, p.tzid)) |s| try r.ex.append(a, s);
         }
     }
-    for (raws.items) |*r| {
+    return raws.items;
+}
+
+/// ics の中の予定のうち、[from, to) にかかるものを out へ足す(文字は a に写す)
+pub fn expand(a: std.mem.Allocator, ics: []const u8, from: i64, to: i64, toUnix: ToUnix, out: *std.ArrayList(Event)) !void {
+    const raws = try parse(a, try unfold(a, ics));
+    for (raws) |*r| {
         const s = r.start orelse continue;
         if (r.cancelled) continue;
         // 長さ: 終日は日数で数える(夏時間の切り替わる日でもずれないように)
@@ -325,8 +356,8 @@ pub fn expand(a: std.mem.Allocator, ics: []const u8, from: i64, to: i64, toUnix:
                 n += 1;
                 if (rule != null and rule.?.count != null and n > rule.?.count.?) break;
                 const end = if (s.date_only) toUnix(s.tz, .{ .days = d + span_days }) else t + span;
-                if ((end > from or (end == t and t >= from)) and !skipped(raws.items, r, t, toUnix)) {
-                    try out.append(.{ .start = t, .end = end, .all_day = s.date_only, .title = r.title, .place = r.place });
+                if ((end > from or (end == t and t >= from)) and !skipped(raws, r, t, toUnix)) {
+                    try out.append(.{ .start = t, .end = end, .all_day = s.date_only, .title = r.title, .place = r.place, .orig = if (r.recur_id) |x| toUnix(x.tz, x.c) else t, .repeat = r.rule != null or r.recur_id != null, .guests = r.guests });
                 }
             }
             if (rule == null or (d + 1) * 86400 > to + 2 * 86400) break;
@@ -344,6 +375,272 @@ fn skipped(all: []const Raw, r: *const Raw, t: i64, toUnix: ToUnix) bool {
     return false;
 }
 
+// ---------------------------------------------------------------------------
+// 書き換え。知らない項目(通知・説明・参加者など)には触らず、変わった行だけを差し替える
+// ---------------------------------------------------------------------------
+
+/// ame-cal write への頼み(JSON)。a = つなぎ先、u = 足すときはカレンダー・ほかは予定の URL、g = 版(ETag)、
+/// o = くり返しのこの回のもともとの始まり、all = くり返しの全部。null = 変えない。
+/// from・to = この PC の時刻の「2026-12-25T10:00」、終日は「2026-12-25」(to = 最後の日)
+pub const Write = struct { op: enum { add, edit, del }, a: []const u8, u: []const u8, g: []const u8 = "", o: i64 = 0, all: bool = false, t: ?[]const u8 = null, p: ?[]const u8 = null, from: ?[]const u8 = null, to: ?[]const u8 = null };
+
+/// days = 終日(始まりの日と、終わりの次の日)、time = 始まりと終わり(世界時の秒)
+pub const When = union(enum) { days: [2]i64, time: [2]i64 };
+/// 書きたい中身。null = 変えない(元の行に触らない)
+pub const Draft = struct { title: ?[]const u8 = null, place: ?[]const u8 = null, when: ?When = null };
+
+const Out = struct {
+    b: std.ArrayList(u8),
+
+    /// 1 行。75 バイトごとに折り返す(文字の途中では切らない)
+    fn line(o: *Out, s: []const u8) !void {
+        var r = s;
+        var room: usize = 75;
+        while (r.len > room) {
+            var n = room;
+            while (n > 1 and r[n] & 0xC0 == 0x80) n -= 1;
+            try o.b.appendSlice(r[0..n]);
+            try o.b.appendSlice("\r\n ");
+            r = r[n..];
+            room = 74;
+        }
+        try o.b.appendSlice(r);
+        try o.b.appendSlice("\r\n");
+    }
+    fn print(o: *Out, comptime fmt: []const u8, args: anytype) !void {
+        try o.line(try std.fmt.allocPrint(o.b.allocator, fmt, args));
+    }
+    fn textLine(o: *Out, name: []const u8, v: []const u8) !void {
+        var e = std.ArrayList(u8).init(o.b.allocator);
+        for (v) |ch| switch (ch) {
+            '\n' => try e.appendSlice("\\n"),
+            '\\', ',', ';' => try e.appendSlice(&.{ '\\', ch }),
+            else => if (ch >= 0x20) try e.append(ch),
+        };
+        if (e.items.len > 0) try o.print("{s}:{s}", .{ name, e.items });
+    }
+    fn times(o: *Out, w: When) !void {
+        const a = o.b.allocator;
+        switch (w) {
+            .days => |x| {
+                try o.print("DTSTART;VALUE=DATE:{s}", .{try dateText(a, x[0])});
+                try o.print("DTEND;VALUE=DATE:{s}", .{try dateText(a, @max(x[1], x[0] + 1))});
+            },
+            .time => |x| {
+                try o.print("DTSTART:{s}", .{try utcText(a, x[0])});
+                try o.print("DTEND:{s}", .{try utcText(a, @max(x[1], x[0]))});
+            },
+        }
+    }
+};
+
+fn dateText(a: std.mem.Allocator, days: i64) ![]const u8 {
+    const d = civilFromDays(days);
+    return std.fmt.allocPrint(a, "{d:0>4}{d:0>2}{d:0>2}", .{ @as(u32, @intCast(d.y)), @as(u32, @intCast(d.m)), @as(u32, @intCast(d.d)) });
+}
+fn clockText(a: std.mem.Allocator, c: Civil) ![]const u8 {
+    const s: u32 = @intCast(c.sec);
+    return std.fmt.allocPrint(a, "{s}T{d:0>2}{d:0>2}{d:0>2}", .{ try dateText(a, c.days), s / 3600, s / 60 % 60, s % 60 });
+}
+/// 世界時の秒 → 20261224T093000Z
+pub fn utcText(a: std.mem.Allocator, t: i64) ![]const u8 {
+    return std.fmt.allocPrint(a, "{s}Z", .{try clockText(a, .{ .days = @divFloor(t, 86400), .sec = @mod(t, 86400) })});
+}
+
+/// 新しい予定 1 件
+pub fn create(a: std.mem.Allocator, uid: []const u8, now: i64, d: Draft) ![]const u8 {
+    var o = Out{ .b = std.ArrayList(u8).init(a) };
+    try o.b.appendSlice("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//ame-shell//ame-cal//JA\r\nBEGIN:VEVENT\r\n");
+    try o.print("UID:{s}", .{uid});
+    try o.print("DTSTAMP:{s}", .{try utcText(a, now)});
+    try o.times(d.when orelse return error.NoTime);
+    try o.textLine("SUMMARY", d.title orelse "");
+    try o.textLine("LOCATION", d.place orelse "");
+    try o.b.appendSlice("END:VEVENT\r\nEND:VCALENDAR\r\n");
+    return o.b.items;
+}
+
+/// くり返しの「この回」(もともとの始まり = orig)の、元の予定の場所での日と時刻
+fn civilOf(s: Stamp, orig: i64, toUnix: ToUnix) !Civil {
+    var d = @divFloor(orig, 86400) - 2;
+    const end = d + 5;
+    while (d < end) : (d += 1) {
+        const x = Civil{ .days = d, .sec = s.c.sec };
+        if (toUnix(s.tz, x) == orig) return x;
+    }
+    return error.NotFound;
+}
+
+/// 「この回」を、元の予定と同じ書き方で指す行
+fn occurrence(a: std.mem.Allocator, name: []const u8, s: Stamp, orig: i64, toUnix: ToUnix) ![]const u8 {
+    const c = try civilOf(s, orig, toUnix);
+    if (s.date_only) return std.fmt.allocPrint(a, "{s};VALUE=DATE:{s}", .{ name, try dateText(a, c.days) });
+    const t = try clockText(a, c);
+    const tz = s.tz orelse return std.fmt.allocPrint(a, "{s}:{s}", .{ name, t });
+    if (std.mem.eql(u8, tz, "UTC")) return std.fmt.allocPrint(a, "{s}:{s}Z", .{ name, t });
+    const q = if (std.mem.indexOfAny(u8, tz, ":;,") != null) "\"" else "";
+    return std.fmt.allocPrint(a, "{s};TZID={s}{s}{s}:{s}", .{ name, q, tz, q, t });
+}
+
+const Picked = struct { lines: []const []const u8, raws: []Raw, master: ?*Raw, moved: ?*Raw };
+
+/// 書き換える相手を探す。moved = この回だけ前に動かしてあったもの
+fn pick(a: std.mem.Allocator, ics: []const u8, orig: i64, toUnix: ToUnix) !Picked {
+    const flat = try unfold(a, ics);
+    var lines = std.ArrayList([]const u8).init(a);
+    var it = std.mem.splitScalar(u8, flat, '\n');
+    while (it.next()) |l| try lines.append(l);
+    var p = Picked{ .lines = lines.items, .raws = try parse(a, flat), .master = null, .moved = null };
+    for (p.raws) |*r| if (r.recur_id) |x| {
+        if (toUnix(x.tz, x.c) == orig) p.moved = r;
+    } else if (r.start != null) {
+        p.master = r;
+    };
+    return p;
+}
+
+/// 1 件の予定を写す。d があれば中身を差し替え、once があればくり返しの行を外して「この回」にする
+fn copyEvent(o: *Out, lines: []const []const u8, r: *const Raw, d: Draft, once: ?[]const u8, extra: ?[]const u8, now: i64) !void {
+    const a = o.b.allocator;
+    const eq = std.ascii.eqlIgnoreCase;
+    var rest = Out{ .b = std.ArrayList(u8).init(a) };
+    var seq: i64 = 0;
+    var nested: usize = 0;
+    for (lines[r.first + 1 .. r.last]) |l| {
+        const p = prop(l) orelse continue;
+        if (eq(p.name, "END")) nested -|= 1 else if (eq(p.name, "BEGIN")) nested += 1 else if (nested == 0) {
+            if (eq(p.name, "SEQUENCE")) {
+                seq = int(p.value) orelse 0;
+                continue;
+            }
+            if (eq(p.name, "DTSTAMP") or eq(p.name, "LAST-MODIFIED")) continue;
+            if (d.when != null and (eq(p.name, "DTSTART") or eq(p.name, "DTEND") or eq(p.name, "DURATION"))) continue;
+            if (d.title != null and eq(p.name, "SUMMARY")) continue;
+            if (d.place != null and eq(p.name, "LOCATION")) continue;
+            if (once != null) {
+                if (eq(p.name, "RRULE") or eq(p.name, "RDATE") or eq(p.name, "EXRULE") or eq(p.name, "EXDATE")) continue;
+            }
+        }
+        try rest.line(l);
+    }
+    // 項目は中の組(VALARM など)より前に書く決まりなので、変えた分は先頭に置く
+    try o.line(lines[r.first]);
+    if (once) |x| try o.line(x);
+    if (extra) |x| try o.line(x);
+    try o.print("DTSTAMP:{s}", .{try utcText(a, now)});
+    try o.print("LAST-MODIFIED:{s}", .{try utcText(a, now)});
+    try o.print("SEQUENCE:{d}", .{@as(u64, @intCast(@max(0, @min(seq, 1 << 30)))) + 1});
+    if (d.when) |x| try o.times(x);
+    if (d.title) |x| try o.textLine("SUMMARY", x);
+    if (d.place) |x| try o.textLine("LOCATION", x);
+    try o.b.appendSlice(rest.b.items);
+    try o.line(lines[r.last]);
+}
+
+/// 予定を変える。くり返しの予定は「この回」だけを、別の予定として書き足す
+pub fn edit(a: std.mem.Allocator, ics: []const u8, orig: i64, d: Draft, now: i64, toUnix: ToUnix) ![]const u8 {
+    const p = try pick(a, ics, orig, toUnix);
+    const hit = p.moved orelse p.master orelse return error.NotFound;
+    const split = p.moved == null and hit.rule != null;
+    var o = Out{ .b = std.ArrayList(u8).init(a) };
+    for (p.lines, 0..) |l, i| {
+        if (split and i == hit.last) {
+            try o.line(l);
+            var x = d;
+            const s = hit.start.?;
+            // 時刻を変えないときも、この回の時刻を書く(元の行は初回の時刻なので)
+            if (x.when == null) x.when = if (s.date_only) blk: {
+                const c = try civilOf(s, orig, toUnix);
+                break :blk .{ .days = .{ c.days, c.days + if (hit.end) |e| e.c.days - s.c.days else @divFloor(hit.dur orelse 0, 86400) } };
+            } else .{ .time = .{ orig, orig + if (hit.end) |e| toUnix(e.tz, e.c) - toUnix(s.tz, s.c) else hit.dur orelse 0 } };
+            try copyEvent(&o, p.lines, hit, x, try occurrence(a, "RECURRENCE-ID", s, orig, toUnix), null, now);
+        } else if (!split and i == hit.first) {
+            try copyEvent(&o, p.lines, hit, d, null, null, now);
+        } else if ((split or i < hit.first or i > hit.last) and l.len > 0) try o.line(l);
+    }
+    return o.b.items;
+}
+
+/// 予定を消す。null = 残るものが無いので、ファイルごと消してよい。all = くり返しの全部
+pub fn remove(a: std.mem.Allocator, ics: []const u8, orig: i64, all: bool, now: i64, toUnix: ToUnix) !?[]const u8 {
+    if (all) return null;
+    const p = try pick(a, ics, orig, toUnix);
+    const m: ?*Raw = if (p.master) |x| (if (x.rule != null) x else null) else null;
+    if (m == null and (p.moved == null or p.raws.len == 1)) return null;
+    var o = Out{ .b = std.ArrayList(u8).init(a) };
+    for (p.lines, 0..) |l, i| {
+        if (p.moved) |x| if (i >= x.first and i <= x.last) continue;
+        if (m) |x| if (i >= x.first and i <= x.last) {
+            if (i == x.first) try copyEvent(&o, p.lines, x, .{}, null, try occurrence(a, "EXDATE", x.start.?, orig, toUnix), now);
+            continue;
+        };
+        if (l.len > 0) try o.line(l);
+    }
+    return o.b.items;
+}
+
+/// 「10:00-11:30」「9時半〜10時」「1030」などの時刻 → 始まりと終わり(分)。終わりが無ければ 1 時間後
+pub fn clockRange(s: []const u8) ?[2]u16 {
+    var nums: [2]?u16 = .{ null, null };
+    var k: usize = 0;
+    var h: ?u16 = null; // 今読んでいる側の時
+    var n: ?u16 = null;
+    var digits: usize = 0;
+    var u = (std.unicode.Utf8View.init(s) catch return null).iterator();
+    while (true) {
+        const cp = u.nextCodepoint();
+        const ch: u21 = cp orelse '-';
+        const v: ?u16 = switch (ch) {
+            '0'...'9' => @intCast(ch - '0'),
+            '０'...'９' => @intCast(ch - '０'),
+            else => null,
+        };
+        if (v) |x| {
+            if (digits == 4) return null;
+            n = (n orelse 0) * 10 + x;
+            digits += 1;
+            continue;
+        }
+        switch (ch) {
+            ' ', '　' => continue,
+            ':', '：', '時' => {
+                if (h != null or n == null or digits > 2) return null;
+                h = n;
+            },
+            '半' => {
+                if (h == null or n != null) return null;
+                n = 30;
+                digits = 2;
+                continue;
+            },
+            '分' => continue,
+            '-', '~', '〜', '～', '－', 'ー', '–' => {
+                const last = cp == null;
+                if (n == null and h == null) {
+                    if (last and k == 1) break;
+                    return null;
+                }
+                var hh = h orelse n.?;
+                var mm: u16 = if (h != null) n orelse 0 else 0;
+                if (h == null and digits > 2) {
+                    hh = n.? / 100;
+                    mm = n.? % 100;
+                }
+                if (hh > 24 or mm > 59 or hh * 60 + mm > 1440 or k == 2) return null;
+                nums[k] = hh * 60 + mm;
+                k += 1;
+                h = null;
+                if (last) break;
+            },
+            else => return null,
+        }
+        n = null;
+        digits = 0;
+    }
+    const a = nums[0] orelse return null;
+    if (a == 1440) return null;
+    return .{ a, nums[1] orelse @min(a + 60, 1440) };
+}
 // ---------------------------------------------------------------------------
 // CalDAV の返事(XML)
 // ---------------------------------------------------------------------------
@@ -501,4 +798,92 @@ test "CalDAV の返事" {
     const r2 = elem(x, r.next, "response").?;
     try std.testing.expectEqualStrings("/z", elem(r2.inner, 0, "href").?.inner);
     try std.testing.expect(elem(x, r2.next, "response") == null);
+}
+
+test "書き換え: 変わった行だけ、ほかは残す" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const has = struct {
+        fn f(s: []const u8, x: []const u8) bool {
+            return std.mem.indexOf(u8, s, x) != null;
+        }
+    }.f;
+    const ok = std.testing.expect;
+    const src = "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:Asia/Tokyo\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:x\r\nSUMMARY:会議\r\nLOCATION:本社\\n3F\r\nDTSTART;TZID=Asia/Tokyo:20261224T100000\r\nDURATION:PT1H\r\nSEQUENCE:4\r\nX-APPLE:残す\r\nATTENDEE:mailto:a@example.org\r\nBEGIN:VALARM\r\nSUMMARY:通知\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    const t0 = testUnix(null, .{ .days = daysFromCivil(2026, 12, 24), .sec = 36000 });
+    // 題だけ: 時刻と場所の行はそのまま
+    const x = try edit(a, src, t0, .{ .title = "打ち合わせ, 2" }, 0, testUnix);
+    try ok(has(x, "SUMMARY:打ち合わせ\\, 2\r\n") and !has(x, "SUMMARY:会議") and has(x, "SUMMARY:通知") and has(x, "DTSTART;TZID=Asia/Tokyo:20261224T100000\r\nDURATION:PT1H") and has(x, "本社\\n3F") and has(x, "SEQUENCE:5") and has(x, "X-APPLE:残す") and has(x, "TZID:Asia/Tokyo"));
+    // 時刻だけ・終日に
+    const y = try edit(a, src, t0, .{ .place = "", .when = .{ .time = .{ t0 + 60, t0 + 120 } } }, 0, testUnix);
+    try ok(has(y, "DTSTART:20261224T010100Z\r\nDTEND:20261224T010200Z") and !has(y, "DURATION") and !has(y, "LOCATION") and has(y, "SUMMARY:会議"));
+    const d = daysFromCivil(2026, 12, 24);
+    try ok(has(try edit(a, src, t0, .{ .when = .{ .days = .{ d, d + 2 } } }, 0, testUnix), "DTSTART;VALUE=DATE:20261224\r\nDTEND;VALUE=DATE:20261226"));
+    try ok(try remove(a, src, t0, false, 0, testUnix) == null);
+}
+
+test "くり返しの 1 回だけを動かす・消す" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const src = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a\r\nSUMMARY:朝\r\nDTSTART;TZID=America/New_York:20260101T090000\r\nDURATION:PT1H\r\nRRULE:FREQ=DAILY;COUNT=4\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    const at = struct {
+        fn f(day: i64) i64 {
+            return testUnix("America/New_York", .{ .days = daysFromCivil(2026, 1, day), .sec = 9 * 3600 });
+        }
+        fn list(al: std.mem.Allocator, ics: []const u8) ![]const u8 {
+            var ev = std.ArrayList(Event).init(al);
+            try expand(al, ics, 0, 1 << 40, testUnix, &ev);
+            var o = std.ArrayList(u8).init(al);
+            for (ev.items) |e| try o.writer().print("{d}{s} ", .{ @divFloor(e.start - f(1), 3600), e.title });
+            return o.items;
+        }
+    };
+    const eq = std.testing.expectEqualStrings;
+    try eq("0朝 24朝 48朝 72朝 ", try at.list(a, src));
+    // 2 日目を 2 時間遅らせる → もう一度変える → 消す
+    const m = try edit(a, src, at.f(2), .{ .title = "昼", .when = .{ .time = .{ at.f(2) + 7200, at.f(2) + 9000 } } }, 0, testUnix);
+    try eq("0朝 48朝 72朝 26昼 ", try at.list(a, m));
+    const m2 = try edit(a, m, at.f(2), .{ .title = "夕", .when = .{ .time = .{ at.f(2) + 10800, at.f(2) + 12000 } } }, 0, testUnix);
+    try eq("0朝 48朝 72朝 27夕 ", try at.list(a, m2));
+    try eq("0朝 48朝 72朝 ", try at.list(a, (try remove(a, m2, at.f(2), false, 0, testUnix)).?));
+    try eq("0朝 24朝 72朝 ", try at.list(a, (try remove(a, src, at.f(3), false, 0, testUnix)).?));
+    try std.testing.expect(try remove(a, src, at.f(3), true, 0, testUnix) == null);
+    // 題だけ: 時刻はこの回のまま
+    const m3 = try edit(a, src, at.f(3), .{ .title = "休" }, 0, testUnix);
+    try eq("0朝 24朝 72朝 48休 ", try at.list(a, m3));
+    try std.testing.expect(std.mem.indexOf(u8, m3, "DTEND:20260103T150000Z") != null);
+    try std.testing.expectError(error.NotFound, edit(a, src, at.f(2) + 1, .{ .title = "x" }, 0, testUnix));
+}
+
+test "新しい予定: 読み戻せる・長い行は折り返す" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const long = "とても長い予定の名前; 折り返しの試験, " ** 4 ++ "\\おわり";
+    const s = try create(a, "u1", 0, .{ .title = long, .place = "駅", .when = .{ .time = .{ 1000 * 60, 1060 * 60 } } });
+    var it = std.mem.splitSequence(u8, s, "\r\n");
+    while (it.next()) |l| try std.testing.expect(l.len <= 75 and std.unicode.utf8ValidateSlice(l));
+    var ev = std.ArrayList(Event).init(a);
+    try expand(a, s, 0, 1 << 40, testUnix, &ev);
+    try std.testing.expectEqualStrings(long, ev.items[0].title);
+    try std.testing.expectEqualStrings("駅", ev.items[0].place);
+    try std.testing.expectEqual(@as(i64, 60000), ev.items[0].start);
+    try std.testing.expectEqual(@as(i64, 63600), ev.items[0].end);
+    // 改行を入れて別の項目を紛れ込ませることはできない
+    try std.testing.expect(std.mem.indexOf(u8, try create(a, "u", 0, .{ .title = "a\r\nATTENDEE:mailto:x", .when = .{ .days = .{ 0, 1 } } }), "\nATTENDEE") == null);
+}
+
+test "時刻の読み取り" {
+    const T = struct { []const u8, ?[2]u16 };
+    for ([_]T{
+        .{ "10:00-11:30", .{ 600, 690 } }, .{ "9時半〜10時", .{ 570, 600 } }, .{ "1030", .{ 630, 690 } }, .{ "９：０５", .{ 545, 605 } },
+        .{ "23", .{ 1380, 1440 } },        .{ "22:00 - 1:00", .{ 1320, 60 } },    .{ "10-", .{ 600, 660 } },  .{ "9時15分～", .{ 555, 615 } },
+        .{ "", null },                     .{ "25:00", null },                    .{ "10:60", null },         .{ "10-11-12", null },
+        .{ "あ", null },                  .{ "-5", null },                       .{ "10::", null },          .{ "99999", null },
+    }) |t| {
+        errdefer std.debug.print("{s}\n", .{t[0]});
+        try std.testing.expectEqual(t[1], clockRange(t[0]));
+    }
 }

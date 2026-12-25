@@ -12,6 +12,7 @@ const sys = @import("../platform/sys.zig");
 const barmod = @import("../desktop/bar.zig");
 const data = @import("data.zig");
 const agenda = @import("agenda.zig");
+const mailcard = @import("mailcard.zig");
 const abi = @import("../widget/widget_abi.zig");
 const Frame = @import("frame.zig").Frame;
 const loop = @import("../platform/loop.zig");
@@ -21,7 +22,7 @@ fn lyrManual(v: anytype) bool {
     return v.lyr_touch_ms != 0 and loop.nowMs() -| v.lyr_touch_ms < 5000;
 }
 
-const TAB_H: f32 = 58;
+pub const TAB_H: f32 = 58;
 const PAD: f32 = 14;
 const GAP: f32 = 10;
 
@@ -32,7 +33,7 @@ const tabs = [_]struct { icon: []const u8, label: []const u8 }{
     .{ .icon = "\u{F0570}", .label = "ワークスペース" },
 };
 
-const Btn = enum(u8) { none, tab0, tab1, tab2, tab3, prev, play, next, big_prev, big_play, big_next, ws0, shuffle, loop, avatar, cal_sync, cal_google, cal_icloud };
+const Btn = enum(u8) { none, tab0, tab1, tab2, tab3, prev, play, next, big_prev, big_play, big_next, ws0, shuffle, loop, avatar, mail };
 
 pub const View = struct {
     tab: usize = 0,
@@ -76,7 +77,7 @@ const WS_GAP: f32 = 10;
 
 pub fn size(f: *Frame) [2]f32 {
     return switch (f.dashv.tab) {
-        0 => .{ 900, TAB_H + 100 + GAP + 250 + GAP + agenda.H + PAD },
+        0 => .{ 900, TAB_H + 100 + GAP + 250 + GAP + f.app.dashboard.agenda.height() + GAP + mailcard.H + PAD },
         // メディアは横に広いので、画面に収まる幅に抑える(中身は幅に合わせて配置する)
         1 => .{ @min(1180, f.W - f.BW() - f.T() - 2 * f.R() - 30), TAB_H + 380 + PAD },
         2 => .{ @min(1040, f.W - f.BW() - f.T() - 2 * f.R() - 30), TAB_H + 330 + PAD },
@@ -104,6 +105,8 @@ pub fn draw(f: *Frame, cv: *gfx.Canvas, dt: f32) bool {
     const app = f.app;
     const w = f.dash.w.x;
     var animating = false;
+    // 書いている途中でほかのタブへ移ったら、書くのはやめる
+    if (v.tab != 0 and app.dashboard.agenda.ed.frame == f) app.dashboard.agenda.end();
     v.ind_a.set(@floatFromInt(v.tab));
     v.ind_b.set(@floatFromInt(v.tab));
     var sp = [_]*Spring{ &v.ind_a, &v.ind_b, &v.fade };
@@ -280,16 +283,12 @@ fn drawDash(f: *Frame, cv: *gfx.Canvas, dt: f32, w: f32) bool {
     // 予定(カレンダーで選んだ日と、その先)
     {
         const y2 = y1 + 250 + GAP;
-        card(cv, PAD, y2, w - PAD * 2, agenda.H);
-        const h = agenda.draw(&app.dashboard.agenda, cv, PAD, y2, w - PAD * 2, switch (v.hover) {
-            .cal_sync => .sync,
-            .cal_google => .google,
-            .cal_icloud => .icloud,
-            else => .none,
-        });
-        for ([_][4]f32{ h.sync, h.google, h.icloud }, [_]Btn{ .cal_sync, .cal_google, .cal_icloud }) |r, k| if (r[2] > 0) {
-            _ = addBtn(v, k, r[0], r[1] + TAB_H, r[2], r[3]);
-        };
+        card(cv, PAD, y2, w - PAD * 2, app.dashboard.agenda.height());
+        agenda.draw(&app.dashboard.agenda, cv, PAD, y2, w - PAD * 2);
+        // 未読メール(押すとメールアプリ)
+        const y3 = y2 + app.dashboard.agenda.height() + GAP;
+        card(cv, PAD, y3, w - PAD * 2, mailcard.H);
+        app.dashboard.mail.draw(cv, PAD, y3, w - PAD * 2, addBtn(v, .mail, PAD, y3 + TAB_H, w - PAD * 2, mailcard.H));
     }
     return animating;
 }
@@ -964,11 +963,9 @@ pub fn pointer(f: *Frame, ev: surface.PointerEvent, lx: f32, ly: f32) bool {
             };
             if (wd.pointer(k, lx - cr[0], cy - cr[1])) redraw = true;
         }
-        // 予定の札の上のホイール: その日の入りきらない予定を送る(行き過ぎは描くときに直す)
-        if (ev.kind == .scroll and cy > cr[1] + cr[3] + GAP) {
-            const ag = &app.dashboard.agenda;
-            ag.off = if (ev.scroll < 0) ag.off -| 1 else ag.off + 1;
-            redraw = true;
+        // 予定の札(ホイールは、札の上だけ)
+        if (ev.kind != .scroll or cy > cr[1] + cr[3] + GAP) {
+            if (app.dashboard.agenda.pointer(f, ev, lx, cy)) redraw = true;
         }
     }
     // 同期歌詞: 行の上でクリックするとその時間へ
@@ -1039,10 +1036,9 @@ pub fn pointer(f: *Frame, ev: surface.PointerEvent, lx: f32, ly: f32) bool {
                 f.closeAll();
                 app.wallpick.openAvatar();
             },
-            .cal_sync => app.dashboard.agenda.sync(),
-            .cal_google, .cal_icloud => {
+            .mail => {
                 f.closeAll();
-                sys.spawnDetachedArgs("ame-terminal --title ame-cal -e sh -c 'ame-cal login \"$1\"; echo; printf \"Enter で閉じます \"; read x' sh \"$1\"", &.{if (hov == .cal_google) "google" else "icloud"});
+                sys.spawnDetached("ame-fumi");
             },
             else => {},
         }

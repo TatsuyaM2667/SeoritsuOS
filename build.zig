@@ -32,6 +32,7 @@ const protocols = [_][]const u8{
     "protocol/ext-image-copy-capture-v1.xml",
     "protocol/ext-data-control-v1.xml",
     "protocol/viewporter.xml",
+    "protocol/fractional-scale-v1.xml",
     "protocol/single-pixel-buffer-v1.xml",
     "protocol/text-input-unstable-v3.xml",
 };
@@ -192,6 +193,22 @@ pub fn build(b: *std.Build) void {
     iwato.linkSystemLibrary("wayland-client");
     iwato.linkSystemLibrary("xkbcommon");
     b.installArtifact(iwato);
+
+    // --- メール(ame-fumi。src/fumi_main.zig)---
+    // 窓・字・クリップボードは src/platform/fumi_*.zig。ビルドする OS のものだけが入り、使うライブラリもそのぶんだけ
+    const fumi = b.addExecutable(.{ .name = "ame-fumi", .root_source_file = b.path("src/fumi_main.zig"), .target = target, .optimize = optimize, .strip = strip });
+    const fumi_t = b.addTest(.{ .name = "fumi-test", .root_source_file = b.path("src/fumi_main.zig"), .target = target, .optimize = optimize });
+    for ([_]*std.Build.Step.Compile{ fumi, fumi_t }) |x| {
+        x.root_module.addImport("ame_lib", lib_mod);
+        x.addIncludePath(gen.getDirectory());
+        x.addIncludePath(.{ .cwd_relative = b.fmt("{s}{s}/include/freetype2", .{ sr, pre }) });
+        for (proto_c.items) |c_file| x.addCSourceFile(.{ .file = c_file, .flags = &.{"-std=c11"} });
+        useDbus(b, x, sr, pre, bsd);
+        for ([_][]const u8{ "wayland-client", "xkbcommon", "freetype", "fontconfig", "ssl", "crypto" }) |l| {
+            if (bsd) x.linkSystemLibrary2(l, .{ .use_pkg_config = .no }) else x.linkSystemLibrary(l);
+        }
+    }
+    b.installArtifact(fumi);
 
     // --- キャラクター・ステージを縮める道具(ame-pack。libwebp と libzstd は実行時に開く。src/pack_main.zig)---
     const pack = b.addExecutable(.{ .name = "ame-pack", .root_source_file = b.path("src/pack_main.zig"), .target = target, .optimize = optimize, .strip = strip });
@@ -412,6 +429,7 @@ pub fn build(b: *std.Build) void {
     for (proto_c.items) |c_file| rec_t.addCSourceFile(.{ .file = c_file, .flags = &.{"-std=c11"} });
     rec_t.linkSystemLibrary("wayland-client");
     test_step.dependOn(&b.addRunArtifact(rec_t).step);
+    test_step.dependOn(&b.addRunArtifact(fumi_t).step);
     const iwato_t = b.addTest(.{ .root_source_file = b.path("src/cmd/ame-iwato.zig"), .target = target, .optimize = optimize });
     iwato_t.linkLibC();
     iwato_t.addIncludePath(gen.getDirectory());

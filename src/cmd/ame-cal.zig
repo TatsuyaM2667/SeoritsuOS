@@ -1,11 +1,15 @@
-// ame-cal: Google・iCloud などのカレンダーの予定を取ってくる(CalDAV。読むだけ)。
+// ame-cal: Google・iCloud などのカレンダーの予定を取ってくる・書き込む(CalDAV)。
 //
 //   ame-cal login google|icloud           つなぐ(中で聞く。パスワードは画面に出ない)
 //   ame-cal login caldav https://…        ほかの CalDAV(Nextcloud など)
+//   ame-cal login ics [google]            見るだけ: .ics の URL かファイル(Google の「秘密のアドレス」・書き出したファイルなど)
 //   ame-cal logout [メールアドレス]        つなぐのをやめる(省くと全部)。しまった秘密も消す
 //   ame-cal accounts                      つないでいるもの
 //   ame-cal sync [--json]                 取り直して ~/.cache/ame-shell/calendar.json(0600)に置く
 //   ame-cal [日数] / ame-cal --json       覚えている予定(つながっていなくても見られる)
+//   ame-cal write                         予定を足す・変える・消す(標準入力に Write の JSON。ダッシュボードが使う)
+//
+// 書き込みは、取ってきたときの版(ETag)のままのときだけ行う。ほかの端末で変わっていたら、上書きせずにやめる。
 //
 // 秘密(iCloud のアプリ用パスワード・Google の更新用の合言葉)は鍵束(secrets.zig)にだけ置き、
 // コマンドラインにも出さない(ame-yatagarasu へは標準入力で渡す)。送り先は https の決まったサーバーだけ。
@@ -13,6 +17,11 @@
 const std = @import("std");
 const ical = @import("ame_lib").ical;
 const secrets = @import("secrets.zig");
+const google = @import("google.zig");
+const http = google.http;
+const enc = google.enc;
+const b64 = google.b64;
+const prompt = google.prompt;
 
 const SERVICE = "ame-cal";
 const DAY = 86400;
@@ -21,11 +30,16 @@ const PAST = 62 * DAY;
 const AHEAD = 400 * DAY;
 const MAX_EVENTS = 2000;
 
-const Kind = enum { google, icloud, caldav };
+/// ics は見るだけ。secret に URL かファイルの場所を入れる(URL を知っていれば誰でも読めるので、秘密として扱う)
+const Kind = enum { google, icloud, caldav, ics };
 const Account = struct { kind: Kind, user: []const u8, url: []const u8, secret: []const u8 };
-/// 覚えておく形。s・e = 世界時の秒、d = 終日、t = 名前、p = 場所、c = カレンダー、k = 色(0xRRGGBB)、a = つなぎ先
-const Ev = struct { s: i64, e: i64, d: bool, t: []const u8, p: []const u8, c: []const u8, k: u32, a: []const u8 };
-const Cache = struct { synced: i64 = 0, accounts: u32 = 0, @"error": []const u8 = "", events: []const Ev = &.{} };
+/// 覚えておく形。s・e = 世界時の秒、d = 終日、t = 名前、p = 場所、c = カレンダー、k = 色(0xRRGGBB)、a = つなぎ先。
+/// 書き換えに使うもの: u = 予定の URL、g = 版(ETag)、o = くり返しのこの回のもともとの始まり、r = くり返し、m = 参加者がいる
+const Ev = struct { s: i64, e: i64, d: bool, t: []const u8, p: []const u8, c: []const u8, k: u32, a: []const u8, u: []const u8 = "", g: []const u8 = "", o: i64 = 0, r: bool = false, m: bool = false };
+/// カレンダー。a = つなぎ先、u = URL、n = 名前、k = 色、w = 書き込める
+const Cal = struct { a: []const u8, u: []const u8, n: []const u8, k: u32, w: bool };
+const Cache = struct { synced: i64 = 0, accounts: u32 = 0, @"error": []const u8 = "", events: []const Ev = &.{}, cals: []const Cal = &.{} };
+const Write = ical.Write;
 
 fn fail(code: u8, comptime fmt: []const u8, args: anytype) noreturn {
     std.io.getStdErr().writer().print("ame-cal: " ++ fmt ++ "\n", args) catch {};
@@ -88,42 +102,6 @@ fn local(t: i64) Tm {
 
 // ---------------- 通信 ----------------
 
-const Res = struct { code: u16, body: []const u8 };
-
-/// ame-yatagarasu の設定(-K -)の値: " と \ を逃がす。改行は入れられない
-fn quoted(w: anytype, name: []const u8, v: []const u8) !void {
-    try w.print("{s} = \"", .{name});
-    for (v) |ch| {
-        if (ch < 0x20) return error.BadValue;
-        if (ch == '"' or ch == '\\') try w.writeByte('\\');
-        try w.writeByte(ch);
-    }
-    try w.writeAll("\"\n");
-}
-
-fn http(a: std.mem.Allocator, method: []const u8, url: []const u8, headers: []const []const u8, body: []const u8) !Res {
-    var conf = std.ArrayList(u8).init(a);
-    const w = conf.writer();
-    try quoted(w, "url", url);
-    try quoted(w, "request", method);
-    for (headers) |h| try quoted(w, "header", h);
-    if (body.len > 0) try quoted(w, "data-binary", body);
-    var ch = std.process.Child.init(&.{ "ame-yatagarasu", "-s", "--compressed", "--max-time", "40", "--max-filesize", "33554432", "-w", "\n%{http_code}", "-K", "-" }, a);
-    ch.stdin_behavior = .Pipe;
-    ch.stdout_behavior = .Pipe;
-    ch.stderr_behavior = .Ignore;
-    ch.spawn() catch return error.NoYatagarasu;
-    ch.stdin.?.writeAll(conf.items) catch {};
-    ch.stdin.?.close();
-    ch.stdin = null;
-    @memset(conf.items, 0);
-    const out = try ch.stdout.?.readToEndAlloc(a, 64 << 20);
-    const term = try ch.wait();
-    if (term != .Exited or term.Exited != 0) return error.Offline;
-    const nl = std.mem.lastIndexOfScalar(u8, out, '\n') orelse return error.Offline;
-    return .{ .code = std.fmt.parseInt(u16, out[nl + 1 ..], 10) catch return error.Offline, .body = out[0..nl] };
-}
-
 const Parts = struct { scheme: []const u8, host: []const u8, path: []const u8 };
 fn parts(url: []const u8) ?Parts {
     const s = std.mem.indexOf(u8, url, "://") orelse return null;
@@ -153,16 +131,46 @@ fn resolve(a: std.mem.Allocator, base: []const u8, href: []const u8) ![]const u8
     return std.fmt.allocPrint(a, "{s}://{s}{s}", .{ b.scheme, b.host, href });
 }
 
-fn enc(a: std.mem.Allocator, s: []const u8) ![]const u8 {
-    var o = std.ArrayList(u8).init(a);
-    for (s) |ch| if (std.ascii.isAlphanumeric(ch) or std.mem.indexOfScalar(u8, "-_.~", ch) != null) try o.append(ch) else try o.writer().print("%{X:0>2}", .{ch});
-    return o.items;
-}
-fn b64(a: std.mem.Allocator, e: std.base64.Base64Encoder, s: []const u8) ![]const u8 {
-    return e.encode(try a.alloc(u8, e.calcSize(s.len)), s);
+// ---------------- CalDAV ----------------
+
+/// .ics を読む(URL かファイル)
+fn icsRead(a: std.mem.Allocator, where: []const u8) ![]const u8 {
+    if (std.mem.startsWith(u8, where, "/")) return std.fs.cwd().readFileAlloc(a, where, 32 << 20) catch error.NoFile;
+    if (!trusted(.ics, where, where)) return error.Untrusted;
+    const r = try http(a, "GET", where, &.{}, "");
+    return switch (r.code) {
+        200 => if (std.mem.indexOf(u8, r.body[0..@min(r.body.len, 1000)], "BEGIN:VCALENDAR") != null) r.body else error.Server,
+        401, 403, 404 => error.Denied,
+        else => error.Server,
+    };
 }
 
-// ---------------- CalDAV ----------------
+fn icsEvents(a: std.mem.Allocator, acc: Account, now: i64, key: []const u8, evs: *std.ArrayList(Ev), cals: *std.ArrayList(Cal)) !void {
+    const ics = try icsRead(a, acc.secret);
+    const colors = [_]u32{ 0x7ab8ff, 0x5ee6a0, 0xffb35c, 0xe58cff, 0xff8fa3, 0xf2d95c };
+    const k = colors[std.hash.Wyhash.hash(0, acc.user) % colors.len];
+    try cals.append(.{ .a = key, .u = "", .n = clip(acc.user, 60), .k = k, .w = false });
+    var out = std.ArrayList(ical.Event).init(a);
+    try ical.expand(a, ics, now - PAST, now + AHEAD, toUnix, &out);
+    for (out.items) |e| try evs.append(.{ .s = e.start, .e = e.end, .d = e.all_day, .t = clip(if (e.title.len > 0) e.title else "(名前なし)", 160), .p = clip(e.place, 120), .c = clip(acc.user, 60), .k = k, .a = key });
+}
+
+/// 打ち込まれた URL・場所を整える(webcal:// は https://、~/ はホーム)
+fn icsWhere(a: std.mem.Allocator, s: []const u8) ![]const u8 {
+    if (std.ascii.startsWithIgnoreCase(s, "webcal://")) return std.fmt.allocPrint(a, "https://{s}", .{s[9..]});
+    if (std.mem.startsWith(u8, s, "~/")) return std.fmt.allocPrint(a, "{s}{s}", .{ std.posix.getenv("HOME") orelse "", s[1..] });
+    return s;
+}
+
+/// カレンダーの名前(X-WR-CALNAME)。無ければサーバーかファイルの名前
+fn icsName(a: std.mem.Allocator, ics: []const u8, where: []const u8) ![]const u8 {
+    if (std.mem.indexOf(u8, ics, "\nX-WR-CALNAME:")) |p| {
+        const v = ics[p + 14 ..];
+        const n = clip(std.mem.trim(u8, v[0 .. std.mem.indexOfAny(u8, v, "\r\n") orelse v.len], " "), 60);
+        if (n.len > 0) return std.mem.replaceOwned(u8, a, n, "\\,", ",");
+    }
+    return if (parts(where)) |u| u.host else std.fs.path.basename(where);
+}
 
 const Dav = struct {
     a: std.mem.Allocator,
@@ -171,7 +179,7 @@ const Dav = struct {
 
     fn init(a: std.mem.Allocator, acc: Account) !Dav {
         return .{ .a = a, .acc = acc, .auth = if (acc.kind == .google)
-            try std.fmt.allocPrint(a, "Authorization: Bearer {s}", .{try googleToken(a, acc.secret)})
+            try std.fmt.allocPrint(a, "Authorization: Bearer {s}", .{try google.token(a, acc.secret)})
         else
             try std.fmt.allocPrint(a, "Authorization: Basic {s}", .{try b64(a, std.base64.standard.Encoder, try std.fmt.allocPrint(a, "{s}:{s}", .{ acc.user, acc.secret }))}) };
     }
@@ -194,13 +202,13 @@ const Dav = struct {
         return resolve(d.a, url, try ical.unescape(d.a, std.mem.trim(u8, h.inner, " \t\r\n")));
     }
 
-    const Calendar = struct { url: []const u8, name: []const u8, color: u32 };
+    const Calendar = struct { url: []const u8, name: []const u8, color: u32, write: bool };
 
     fn calendars(d: *Dav) ![]Calendar {
         // Google のつなぎ先は、それ自体が利用者を表す(principal)。ほかはサーバーに聞く
         const me = if (d.acc.kind == .google) d.acc.url else try d.find(d.acc.url, "current-user-principal", "<d:current-user-principal/>");
         const home = try d.find(me, "calendar-home-set", "<c:calendar-home-set/>");
-        const x = try d.ask("PROPFIND", home, "Depth: 1", "<?xml version=\"1.0\"?><d:propfind xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\" xmlns:i=\"http://apple.com/ns/ical/\"><d:prop><d:displayname/><d:resourcetype/><c:supported-calendar-component-set/><i:calendar-color/></d:prop></d:propfind>");
+        const x = try d.ask("PROPFIND", home, "Depth: 1", "<?xml version=\"1.0\"?><d:propfind xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\" xmlns:i=\"http://apple.com/ns/ical/\"><d:prop><d:displayname/><d:resourcetype/><c:supported-calendar-component-set/><i:calendar-color/><d:current-user-privilege-set/></d:prop></d:propfind>");
         var out = std.ArrayList(Calendar).init(d.a);
         var at: usize = 0;
         while (ical.elem(x, at, "response")) |r| {
@@ -214,24 +222,94 @@ const Dav = struct {
                 .url = try resolve(d.a, home, try ical.unescape(d.a, std.mem.trim(u8, h.inner, " \t\r\n"))),
                 .name = if (ical.elem(r.inner, 0, "displayname")) |n| try ical.unescape(d.a, n.inner) else "",
                 .color = color(if (ical.elem(r.inner, 0, "calendar-color")) |k| k.inner else ""),
+                // 答えないサーバー(Google は ACL に対応していない)では、書けるものとして扱う
+                .write = if (ical.elem(r.inner, 0, "current-user-privilege-set")) |p| p.inner.len == 0 or for ([_][]const u8{ "all", "write", "write-content", "bind" }) |n| {
+                    if (ical.elem(p.inner, 0, n) != null) break true;
+                } else false else true,
             });
         }
         return out.items;
     }
 
-    fn events(d: *Dav, now: i64, key: []const u8, out: *std.ArrayList(Ev)) !void {
+    fn events(d: *Dav, now: i64, key: []const u8, out: *std.ArrayList(Ev), cals: *std.ArrayList(Cal)) !void {
         for (try d.calendars()) |cal| {
-            const x = try d.ask("REPORT", cal.url, "Depth: 1", try std.fmt.allocPrint(d.a, "<?xml version=\"1.0\"?><c:calendar-query xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\"><d:prop><c:calendar-data/></d:prop><c:filter><c:comp-filter name=\"VCALENDAR\"><c:comp-filter name=\"VEVENT\"><c:time-range start=\"{s}\" end=\"{s}\"/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>", .{ try utc(d.a, now - PAST), try utc(d.a, now + AHEAD) }));
+            try cals.append(.{ .a = key, .u = cal.url, .n = clip(cal.name, 60), .k = cal.color, .w = cal.write });
+            const x = try d.ask("REPORT", cal.url, "Depth: 1", try std.fmt.allocPrint(d.a, "<?xml version=\"1.0\"?><c:calendar-query xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\"><d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name=\"VCALENDAR\"><c:comp-filter name=\"VEVENT\"><c:time-range start=\"{s}\" end=\"{s}\"/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>", .{ try utc(d.a, now - PAST), try utc(d.a, now + AHEAD) }));
             var at: usize = 0;
-            while (ical.elem(x, at, "calendar-data")) |r| {
+            while (ical.elem(x, at, "response")) |r| {
                 at = r.next;
+                const it = try d.item(cal.url, r.inner) orelse continue;
                 var evs = std.ArrayList(ical.Event).init(d.a);
-                try ical.expand(d.a, try ical.unescape(d.a, r.inner), now - PAST, now + AHEAD, toUnix, &evs);
-                for (evs.items) |e| try out.append(.{ .s = e.start, .e = e.end, .d = e.all_day, .t = clip(if (e.title.len > 0) e.title else "(名前なし)", 160), .p = clip(e.place, 120), .c = clip(cal.name, 60), .k = cal.color, .a = key });
+                try ical.expand(d.a, it.ics, now - PAST, now + AHEAD, toUnix, &evs);
+                for (evs.items) |e| try out.append(.{ .s = e.start, .e = e.end, .d = e.all_day, .t = clip(if (e.title.len > 0) e.title else "(名前なし)", 160), .p = clip(e.place, 120), .c = clip(cal.name, 60), .k = cal.color, .a = key, .u = it.url, .g = it.tag, .o = e.orig, .r = e.repeat, .m = e.guests });
             }
         }
     }
+
+    const Item = struct { url: []const u8, tag: []const u8, ics: []const u8 };
+    fn item(d: *Dav, base: []const u8, response: []const u8) !?Item {
+        const data = ical.elem(response, 0, "calendar-data") orelse return null;
+        const h = ical.elem(response, 0, "href") orelse return null;
+        const g = ical.elem(response, 0, "getetag");
+        return .{
+            .url = try resolve(d.a, base, try ical.unescape(d.a, std.mem.trim(u8, h.inner, " \t\r\n"))),
+            .tag = if (g) |x| try ical.unescape(d.a, std.mem.trim(u8, x.inner, " \t\r\n")) else "",
+            .ics = try ical.unescape(d.a, data.inner),
+        };
+    }
+
+    /// 書き込む(ics が null なら消す)。tag があれば、その版のままのときだけ
+    fn put(d: *Dav, url: []const u8, tag: ?[]const u8, ics: ?[]const u8) !void {
+        if (!trusted(d.acc.kind, d.acc.url, url)) return error.Untrusted;
+        var hs: [3][]const u8 = .{ d.auth, "Content-Type: text/calendar; charset=utf-8", "" };
+        if (tag) |t| hs[2] = try std.fmt.allocPrint(d.a, "If-Match: {s}", .{t});
+        const r = try http(d.a, if (ics != null) "PUT" else "DELETE", url, hs[0..if (tag != null) 3 else 2], ics orelse "");
+        switch (r.code) {
+            200, 201, 204 => {},
+            401 => return error.Denied,
+            403, 405 => return error.ReadOnly,
+            404, 409, 410, 412 => return error.Changed,
+            else => return error.Server,
+        }
+    }
+
+    fn write(d: *Dav, w: Write, now: i64) !void {
+        const draft = ical.Draft{ .title = w.t, .place = w.p, .when = try whenOf(w) };
+        if (w.op == .add) {
+            var rnd: [16]u8 = undefined;
+            std.crypto.random.bytes(&rnd);
+            const uid = try std.fmt.allocPrint(d.a, "{s}-ame", .{std.fmt.bytesToHex(rnd, .lower)});
+            return d.put(try std.fmt.allocPrint(d.a, "{s}{s}{s}.ics", .{ w.u, if (std.mem.endsWith(u8, w.u, "/")) "" else "/", uid }), null, try ical.create(d.a, uid, now, draft));
+        }
+        if (w.g.len == 0) return error.ReadOnly;
+        const u = parts(w.u) orelse return error.BadUrl;
+        const dir = w.u[0 .. (std.mem.lastIndexOfScalar(u8, w.u, '/') orelse return error.BadUrl) + 1];
+        const x = try d.ask("REPORT", dir, "Depth: 1", try std.fmt.allocPrint(d.a, "<?xml version=\"1.0\"?><c:calendar-multiget xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\"><d:prop><d:getetag/><c:calendar-data/></d:prop><d:href>{s}</d:href></c:calendar-multiget>", .{try xmlText(d.a, u.path)}));
+        const r = ical.elem(x, 0, "response") orelse return error.Changed;
+        const it = try d.item(dir, r.inner) orelse return error.Changed;
+        if (!std.mem.eql(u8, it.tag, w.g)) return error.Changed;
+        const ics = if (w.op == .edit) try ical.edit(d.a, it.ics, w.o, draft, now, toUnix) else try ical.remove(d.a, it.ics, w.o, w.all, now, toUnix);
+        try d.put(w.u, w.g, ics);
+    }
 };
+
+fn whenOf(w: Write) !?ical.When {
+    const f = ical.localStamp(w.from orelse return null) orelse return error.BadTime;
+    const t = ical.localStamp(w.to orelse return null) orelse return error.BadTime;
+    if (f.date_only != t.date_only) return error.BadTime;
+    if (f.date_only) return .{ .days = .{ f.c.days, t.c.days + 1 } };
+    return .{ .time = .{ toUnix(null, f.c), toUnix(null, t.c) } };
+}
+
+fn xmlText(a: std.mem.Allocator, s: []const u8) ![]const u8 {
+    var o = std.ArrayList(u8).init(a);
+    for (s) |ch| switch (ch) {
+        '&' => try o.appendSlice("&amp;"),
+        '<' => try o.appendSlice("&lt;"),
+        else => try o.append(ch),
+    };
+    return o.items;
+}
 
 /// UTF-8 の途中で切らずに n バイトまで。壊れた文字列は捨てる
 fn clip(s: []const u8, n: usize) []const u8 {
@@ -248,102 +326,7 @@ fn color(s0: []const u8) u32 {
     return std.fmt.parseInt(u32, s[1..7], 16) catch 0x7ab8ff;
 }
 
-fn utc(a: std.mem.Allocator, t: i64) ![]const u8 {
-    const d = ical.civilFromDays(@divFloor(t, DAY));
-    const s: u32 = @intCast(@mod(t, DAY));
-    return std.fmt.allocPrint(a, "{d:0>4}{d:0>2}{d:0>2}T{d:0>2}{d:0>2}{d:0>2}Z", .{ @as(u32, @intCast(d.y)), @as(u32, @intCast(d.m)), @as(u32, @intCast(d.d)), s / 3600, s / 60 % 60, s % 60 });
-}
-
-// ---------------- Google の許可(OAuth 2.0。ブラウザで許可し、この PC の中だけの窓口で受け取る) ----------------
-
-const TOKEN_URL = "https://oauth2.googleapis.com/token";
-const SCOPE = "https://www.googleapis.com/auth/calendar.readonly";
-const Google = struct { id: []const u8, key: []const u8, refresh: []const u8 };
-
-fn tokenCall(a: std.mem.Allocator, form: []const u8) !struct { access: []const u8, refresh: []const u8 } {
-    const r = try http(a, "POST", TOKEN_URL, &.{"Content-Type: application/x-www-form-urlencoded"}, form);
-    if (r.code == 400 or r.code == 401) return error.Denied;
-    if (r.code != 200) return error.Server;
-    const T = struct { access_token: []const u8, refresh_token: []const u8 = "" };
-    const v = std.json.parseFromSliceLeaky(T, a, r.body, .{ .ignore_unknown_fields = true }) catch return error.Server;
-    return .{ .access = v.access_token, .refresh = v.refresh_token };
-}
-
-fn googleToken(a: std.mem.Allocator, secret: []const u8) ![]const u8 {
-    const g = std.json.parseFromSliceLeaky(Google, a, secret, .{}) catch return error.Denied;
-    return (try tokenCall(a, try std.fmt.allocPrint(a, "grant_type=refresh_token&client_id={s}&client_secret={s}&refresh_token={s}", .{ try enc(a, g.id), try enc(a, g.key), try enc(a, g.refresh) }))).access;
-}
-
-fn param(line: []const u8, name: []const u8) ?[]const u8 {
-    const q = std.mem.indexOfScalar(u8, line, '?') orelse return null;
-    var it = std.mem.tokenizeAny(u8, line[q + 1 ..], "& \r\n");
-    while (it.next()) |kv| if (kv.len > name.len and std.mem.startsWith(u8, kv, name) and kv[name.len] == '=') return kv[name.len + 1 ..];
-    return null;
-}
-
-fn googleLogin(a: std.mem.Allocator, user: []const u8) ![]const u8 {
-    say("Google Cloud で作った「デスクトップ アプリ」の接続用の ID が要ります(作り方は README の「カレンダー」)。", .{});
-    const id = prompt(a, "クライアント ID: ", false);
-    const key = prompt(a, "クライアント シークレット(画面に出ません): ", true);
-    var rnd: [32]u8 = undefined;
-    std.crypto.random.bytes(&rnd);
-    const verifier = try b64(a, std.base64.url_safe_no_pad.Encoder, &rnd);
-    var sum: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(verifier, &sum, .{});
-    std.crypto.random.bytes(&rnd);
-    const state = try b64(a, std.base64.url_safe_no_pad.Encoder, rnd[0..18]);
-    var srv = try (try std.net.Address.parseIp("127.0.0.1", 0)).listen(.{});
-    defer srv.deinit();
-    const back = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{srv.listen_address.getPort()});
-    const url = try std.fmt.allocPrintZ(a, "https://accounts.google.com/o/oauth2/v2/auth?response_type=code&client_id={s}&redirect_uri={s}&scope={s}&code_challenge={s}&code_challenge_method=S256&state={s}&login_hint={s}&prompt=consent", .{ try enc(a, id), try enc(a, back), try enc(a, SCOPE), try b64(a, std.base64.url_safe_no_pad.Encoder, &sum), state, try enc(a, user) });
-    say("ブラウザで許可してください。開かなければ、次の URL を開いてください。\n{s}", .{url});
-    var br = std.process.Child.init(&.{ "xdg-open", url }, a);
-    br.stdout_behavior = .Ignore;
-    br.stderr_behavior = .Ignore;
-    br.spawn() catch {};
-    _ = alarm(300); // 5 分待っても許可が無ければ終わる
-    const code = while (true) {
-        const con = try srv.accept();
-        defer con.stream.close();
-        var b: [4096]u8 = undefined;
-        const n = con.stream.read(&b) catch continue;
-        const line = b[0 .. std.mem.indexOfScalar(u8, b[0..n], '\n') orelse n];
-        // state が違うものは、ほかのページからの割り込み
-        const ok = std.mem.eql(u8, param(line, "state") orelse "", state);
-        const cd = if (ok) param(line, "code") else null;
-        const msg = if (cd != null) "許可を受け取りました。この画面は閉じてかまいません。" else "許可を受け取れませんでした。";
-        con.stream.writer().print("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nContent-Length: {d}\r\n\r\n{s}", .{ msg.len, msg }) catch {};
-        if (cd) |x| break try a.dupe(u8, x);
-        if (ok) fail(3, "許可されませんでした", .{});
-    } else unreachable;
-    _ = alarm(0);
-    // code は URL の形(% で逃がしたまま)で来るので、そのまま送る
-    const t = try tokenCall(a, try std.fmt.allocPrint(a, "grant_type=authorization_code&code={s}&client_id={s}&client_secret={s}&redirect_uri={s}&code_verifier={s}", .{ code, try enc(a, id), try enc(a, key), try enc(a, back), verifier }));
-    if (t.refresh.len == 0) return error.Denied;
-    return std.json.stringifyAlloc(a, Google{ .id = id, .key = key, .refresh = t.refresh }, .{});
-}
-extern "c" fn alarm(s: c_uint) c_uint;
-
-// ---------------- 入力 ----------------
-
-fn prompt(a: std.mem.Allocator, label: []const u8, hide: bool) []const u8 {
-    const in = std.io.getStdIn();
-    std.io.getStdOut().writeAll(label) catch {};
-    const old: ?std.posix.termios = if (hide) std.posix.tcgetattr(in.handle) catch null else null;
-    if (old) |o| {
-        var t = o;
-        t.lflag.ECHO = false;
-        std.posix.tcsetattr(in.handle, .FLUSH, t) catch {};
-    }
-    const line = in.reader().readUntilDelimiterOrEofAlloc(a, '\n', 4096) catch null;
-    if (old) |o| {
-        std.posix.tcsetattr(in.handle, .FLUSH, o) catch {};
-        std.io.getStdOut().writeAll("\n") catch {};
-    }
-    const s = std.mem.trim(u8, line orelse "", " \t\r\n");
-    if (s.len == 0) fail(1, "入力がありません", .{});
-    return s;
-}
+const utc = ical.utcText;
 
 // ---------------- 覚えておく ----------------
 
@@ -390,6 +373,10 @@ fn reason(e: anyerror) []const u8 {
         error.Offline => "つながりません",
         error.NoYatagarasu => "ame-yatagarasu がありません",
         error.Untrusted => "知らないサーバーへ案内されたので、やめました",
+        error.NoFile => "ファイルが読めません",
+        error.ReadOnly => "このカレンダーには書き込めません(Google は、前の版でつないだなら ame-cal login google でつなぎ直してください)",
+        error.Changed, error.NotFound => "ほかの端末で変わっていたので、書き込みませんでした。いったん閉じて、開き直してください",
+        error.BadTime => "日付か時刻が読めません",
         else => "サーバーの返事が読めません",
     };
 }
@@ -398,55 +385,106 @@ fn byStart(_: void, x: Ev, y: Ev) bool {
     return if (x.s != y.s) x.s < y.s else x.d and !y.d;
 }
 
-/// 全部のつなぎ先から取り直す。失敗したつなぎ先は、前の予定を残す
-fn sync(a: std.mem.Allocator, kr: *secrets.Keyring) !struct { cache: Cache, code: u8 } {
+/// 全部のつなぎ先(only があれば、それだけ)から取り直す。取り直さない・失敗したつなぎ先は、前の予定を残す
+fn sync(a: std.mem.Allocator, kr: *secrets.Keyring, only: ?[]const u8) !struct { cache: Cache, code: u8 } {
     const old = load(a);
     const now = std.time.timestamp();
     const accs = try accounts(a, kr);
     var evs = std.ArrayList(Ev).init(a);
+    var cals = std.ArrayList(Cal).init(a);
     var err: []const u8 = "";
     var code: u8 = 0;
     for (accs) |acc| {
         const key = try std.fmt.allocPrint(a, "{s}:{s}", .{ @tagName(acc.kind), acc.user });
         const mark = evs.items.len;
-        if (one(a, acc, now, key, &evs)) |_| {} else |e| {
+        const cmark = cals.items.len;
+        const skip = if (only) |k| !std.mem.eql(u8, k, key) else false;
+        if (if (skip) error.Skipped else one(a, acc, now, key, &evs, &cals)) |_| {} else |e| {
             evs.shrinkRetainingCapacity(mark);
+            cals.shrinkRetainingCapacity(cmark);
             for (old.events) |o| if (std.mem.eql(u8, o.a, key)) try evs.append(o);
+            for (old.cals) |o| if (std.mem.eql(u8, o.a, key)) try cals.append(o);
+            if (skip) continue;
             err = try std.fmt.allocPrint(a, "{s}: {s}", .{ @tagName(acc.kind), reason(e) });
             code = if (e == error.Denied) 3 else @max(code, 2);
         }
     }
     std.mem.sort(Ev, evs.items, {}, byStart);
     // 多すぎるときは、先の予定から落とす
-    const c = Cache{ .synced = if (code == 0) now else old.synced, .accounts = @intCast(accs.len), .@"error" = err, .events = evs.items[0..@min(evs.items.len, MAX_EVENTS)] };
+    const c = Cache{ .synced = if (code == 0 and only == null) now else old.synced, .accounts = @intCast(accs.len), .@"error" = if (only != null and err.len == 0) old.@"error" else err, .cals = cals.items, .events = evs.items[0..@min(evs.items.len, MAX_EVENTS)] };
     try save(a, c);
     return .{ .cache = c, .code = code };
 }
 
-fn one(a: std.mem.Allocator, acc: Account, now: i64, key: []const u8, evs: *std.ArrayList(Ev)) !void {
+fn one(a: std.mem.Allocator, acc: Account, now: i64, key: []const u8, evs: *std.ArrayList(Ev), cals: *std.ArrayList(Cal)) !void {
+    if (acc.kind == .ics) return icsEvents(a, acc, now, key, evs, cals);
     var d = try Dav.init(a, acc);
-    try d.events(now, key, evs);
+    try d.events(now, key, evs, cals);
+}
+
+/// 標準入力の頼みを書き込み、そのつなぎ先を取り直す。うまくいけば何も出さない
+fn write(a: std.mem.Allocator) !void {
+    const s = try std.io.getStdIn().readToEndAlloc(a, 1 << 20);
+    const w = std.json.parseFromSliceLeaky(Write, a, s, .{}) catch fail(1, "頼みの JSON が読めません", .{});
+    for ([_]?[]const u8{ w.t, w.p }) |x| if (x) |v| if (!std.unicode.utf8ValidateSlice(v)) fail(1, "文字が壊れています", .{});
+    var kr = openKeyring(a);
+    defer kr.close();
+    const acc = for (try accounts(a, &kr)) |x| {
+        if (std.mem.eql(u8, w.a, try std.fmt.allocPrint(a, "{s}:{s}", .{ @tagName(x.kind), x.user }))) break x;
+    } else fail(1, "つないでいないカレンダーです", .{});
+    const done = if (if (acc.kind == .ics) error.ReadOnly else Dav.init(a, acc)) |d| blk: {
+        var x = d;
+        break :blk x.write(w, std.time.timestamp());
+    } else |e| e;
+    if (done) |_| {} else |e| {
+        if (e == error.Changed or e == error.NotFound) _ = sync(a, &kr, w.a) catch {}; // 新しい方を見せる
+        std.io.getStdOut().writeAll(reason(e)) catch {};
+        std.process.exit(if (e == error.Denied) 3 else 2);
+    }
+    const r = try sync(a, &kr, w.a);
+    if (r.code != 0) say("書き込みました。予定の取り直しはできませんでした: {s}", .{r.cache.@"error"});
 }
 
 fn login(a: std.mem.Allocator, args: []const []const u8) !void {
     const kind = std.meta.stringToEnum(Kind, if (args.len > 0) args[0] else "") orelse usage();
-    if ((kind == .caldav) != (args.len == 2)) usage();
+    if (kind != .ics and (kind == .caldav) != (args.len == 2)) usage();
     var kr = openKeyring(a);
     defer kr.close();
+    if (kind == .ics) {
+        if (args.len > 1 and std.mem.eql(u8, args[1], "google")) {
+            say("Google カレンダーを「見るだけ」でつなぎます(Google Cloud の準備は要りません)。", .{});
+            say(" 1. PC のブラウザで calendar.google.com を開き、右上の歯車 → 設定", .{});
+            say(" 2. 左の「マイカレンダーの設定」から、つなぎたいカレンダーを選ぶ", .{});
+            say(" 3. 「カレンダーの統合」の「iCal 形式の非公開 URL」(秘密のアドレス)をコピーして、ここに貼り付ける", .{});
+            say("この URL を知っている人は誰でも予定を読めます。ほかの人に渡さないでください。", .{});
+        } else say("見るだけでつなぎます。https:// か webcal:// で始まる URL、または書き出した .ics ファイルの場所(/ か ~/ で始まる)を入れてください。", .{});
+        const where = try icsWhere(a, prompt(a, "URL かファイルの場所(画面に出ません): ", true));
+        const ics = icsRead(a, where) catch |e| fail(if (e == error.Denied) 3 else 2, "{s}", .{switch (e) {
+            error.Denied => "断られました。URL を確かめてください",
+            error.Untrusted => "https:// か webcal:// で始まる URL、または / か ~/ で始まる場所にしてください",
+            error.Server => "カレンダー(.ics)ではないようです",
+            else => reason(e),
+        }});
+        const name = try icsName(a, ics, where);
+        try kr.put(try std.fmt.allocPrint(a, "カレンダー({s})", .{name}), &.{ .{ "service", SERVICE }, .{ "kind", "ics" }, .{ "user", name }, .{ "url", if (parts(where)) |u| u.host else "file" } }, where);
+        return finish(a, &kr, 1);
+    }
     const user = prompt(a, if (kind == .caldav) "ユーザー名: " else "メールアドレス: ", false);
     const url = switch (kind) {
         .google => try std.fmt.allocPrint(a, "https://apidata.googleusercontent.com/caldav/v2/{s}/user", .{try enc(a, user)}),
         .icloud => "https://caldav.icloud.com/",
         .caldav => args[1],
+        .ics => unreachable,
     };
     if (!trusted(kind, url, url)) fail(1, "https:// で始まる URL にしてください", .{});
     const secret = switch (kind) {
-        .google => googleLogin(a, user) catch |e| fail(if (e == error.Denied) 3 else 2, "Google: {s}", .{reason(e)}),
+        .google => google.login(a, user, "https://www.googleapis.com/auth/calendar") catch |e| fail(if (e == error.Denied) 3 else 2, "Google: {s}", .{reason(e)}),
         .icloud => blk: {
             say("Apple Account のパスワードではなく、account.apple.com で作る「アプリ用パスワード」を入れてください。", .{});
             break :blk prompt(a, "アプリ用パスワード(画面に出ません): ", true);
         },
         .caldav => prompt(a, "パスワード(画面に出ません): ", true),
+        .ics => unreachable,
     };
     // しまう前に、本当につながるか確かめる
     var d = Dav.init(a, .{ .kind = kind, .user = user, .url = url, .secret = secret }) catch |e| fail(2, "{s}", .{reason(e)});
@@ -455,8 +493,12 @@ fn login(a: std.mem.Allocator, args: []const []const u8) !void {
         else => fail(2, "{s}", .{reason(e)}),
     };
     try kr.put(try std.fmt.allocPrint(a, "カレンダー({s})", .{user}), &.{ .{ "service", SERVICE }, .{ "kind", @tagName(kind) }, .{ "user", user }, .{ "url", url } }, secret);
-    say("つなぎました(カレンダー {d} 個)。予定を取っています…", .{cals.len});
-    const r = try sync(a, &kr);
+    return finish(a, &kr, cals.len);
+}
+
+fn finish(a: std.mem.Allocator, kr: *secrets.Keyring, n: usize) !void {
+    say("つなぎました(カレンダー {d} 個)。予定を取っています…", .{n});
+    const r = try sync(a, kr, null);
     say("予定 {d} 件", .{r.cache.events.len});
     std.process.exit(r.code);
 }
@@ -466,7 +508,7 @@ fn openKeyring(a: std.mem.Allocator) secrets.Keyring {
 }
 
 fn usage() noreturn {
-    std.io.getStdErr().writeAll("使い方: ame-cal [日数] | --json | sync [--json] | login google|icloud | login caldav URL | logout [メールアドレス] | accounts\n") catch {};
+    std.io.getStdErr().writeAll("使い方: ame-cal [日数] | --json | sync [--json] | login google|icloud | login caldav URL | login ics [google] | logout [メールアドレス] | accounts\n") catch {};
     std.process.exit(1);
 }
 
@@ -500,7 +542,7 @@ pub fn main() !void {
     } else if (eq(u8, cmd, "sync")) {
         var kr = openKeyring(a);
         defer kr.close();
-        const r = try sync(a, &kr);
+        const r = try sync(a, &kr, null);
         if (args.len > 1 and eq(u8, args[1], "--json")) try std.json.stringify(r.cache, .{}, out) else if (r.cache.@"error".len > 0) say("{s}", .{r.cache.@"error"}) else say("予定 {d} 件", .{r.cache.events.len});
         std.process.exit(r.code);
     } else if (eq(u8, cmd, "login")) {
@@ -517,8 +559,10 @@ pub fn main() !void {
             try kr.delete(it.path);
             n += 1;
         }
-        _ = try sync(a, &kr); // 外したつなぎ先の予定も、覚えているものから消す
+        _ = try sync(a, &kr, null); // 外したつなぎ先の予定も、覚えているものから消す
         say("{d} 件外しました", .{n});
+    } else if (eq(u8, cmd, "write")) {
+        try write(a);
     } else if (eq(u8, cmd, "accounts")) {
         var kr = openKeyring(a);
         defer kr.close();
@@ -556,8 +600,8 @@ test "時差は夏時間も含めて libc のデータで" {
 
 test "小さな部品" {
     const e = std.testing.expectEqualStrings;
-    try e("abc", param("GET /?state=x&code=abc HTTP/1.1\r", "code").?);
-    try std.testing.expect(param("GET / HTTP/1.1", "code") == null);
+    try e("abc", google.param("GET /?state=x&code=abc HTTP/1.1\r", "code").?);
+    try std.testing.expect(google.param("GET / HTTP/1.1", "code") == null);
     try e("あ", clip("あい", 5));
     try std.testing.expectEqual(@as(u32, 0xff2968), color("#FF2968FF"));
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);

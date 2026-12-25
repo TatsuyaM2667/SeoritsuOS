@@ -1,4 +1,5 @@
-// 日本語入力(text-input-v3): fcitx5 などの入力メソッドで変換した文字を、ame-shell の入力欄(AI チャット)に入れる。
+// 日本語入力(text-input-v3): fcitx5 などの入力メソッドで変換した文字を、ame-shell の入力欄(AI チャットと、
+// ダッシュボードの予定)に入れる。
 // 入力欄にキーボードが向いている間だけ有効にする(enable)。変換中の文字(preedit)は下線つきで、確定した文字は
 // そのまま入力欄へ。入力メソッドが無い・直接入力のときは、今までどおり wl_keyboard のキーで入る。
 const std = @import("std");
@@ -37,10 +38,16 @@ fn ensure(app: *App) ?*c.struct_zwp_text_input_v3 {
     return st.ti;
 }
 
-/// 入力欄を使う場面か(AI チャットを開いていて、文字を入れる画面)
+/// 入力欄を使う場面か(予定を書いている、または AI チャットを開いていて、文字を入れる画面)
 fn wanted(app: *App) bool {
+    if (app.dashboard.agenda.ed.frame) |f| return st.focus != null and st.focus == f.surf.wl;
     const f = app.activeFrame() orelse return false;
     return f.aiOpen() and aipanel.wantsText() and st.focus != null and st.focus == f.surf.wl;
+}
+
+fn setPreedit(s: []const u8) void {
+    if (st.app) |a| if (a.dashboard.agenda.editing()) return a.dashboard.agenda.setPreedit(s);
+    aipanel.setPreedit(s);
 }
 
 /// 状態が変わったとき(パネルの開閉・画面の切り替え・キーボードの行き先)に呼ぶ
@@ -56,7 +63,7 @@ pub fn update(app: *App) void {
         sendRect(app, t);
     } else {
         c.zwp_text_input_v3_disable(t);
-        aipanel.setPreedit("");
+        setPreedit("");
     }
     c.zwp_text_input_v3_commit(t);
     _ = c.wl_display_flush(app.display);
@@ -64,8 +71,8 @@ pub fn update(app: *App) void {
 
 /// 変換候補の窓を入力位置に出してもらう(開き切った位置で計算する)
 fn sendRect(app: *App, t: *c.struct_zwp_text_input_v3) void {
-    const f = app.activeFrame() orelse return;
-    const r = aipanel.caretRect(f);
+    const ag = &app.dashboard.agenda;
+    const r = if (ag.ed.frame) |f| ag.caretRect(f) else aipanel.caretRect(app.activeFrame() orelse return);
     c.zwp_text_input_v3_set_cursor_rectangle(t, r[0], r[1], r[2], r[3]);
 }
 
@@ -84,7 +91,7 @@ fn tiLeave(_: ?*anyopaque, t: ?*c.struct_zwp_text_input_v3, _: ?*c.struct_wl_sur
         c.zwp_text_input_v3_commit(t);
         st.enabled = false;
     }
-    aipanel.setPreedit("");
+    setPreedit("");
 }
 
 /// max バイトに収まる s の先頭の長さ(UTF-8 の文字の途中で切らない)
@@ -120,8 +127,9 @@ fn tiDelete(_: ?*anyopaque, _: ?*c.struct_zwp_text_input_v3, _: u32, _: u32) cal
 fn tiDone(_: ?*anyopaque, _: ?*c.struct_zwp_text_input_v3, _: u32) callconv(.C) void {
     dbg("done: 確定 \"{s}\" 変換中 \"{s}\"", .{ st.commit[0..st.commit_len], st.pre[0..st.pre_len] });
     if (st.commit_len > 0) {
-        aipanel.insert(st.commit[0..st.commit_len]);
+        const s = st.commit[0..st.commit_len];
         st.commit_len = 0;
+        if (st.app) |a| if (a.dashboard.agenda.editing()) a.dashboard.agenda.insert(s) else aipanel.insert(s);
     }
     // 変換を始めたとき: 今の入力位置を伝え直す(文字が増えて位置が動くため)
     if (st.pre_len > 0 and !st.composing) {
@@ -131,7 +139,7 @@ fn tiDone(_: ?*anyopaque, _: ?*c.struct_zwp_text_input_v3, _: u32) callconv(.C) 
         };
     }
     st.composing = st.pre_len > 0;
-    aipanel.setPreedit(st.pre[0..st.pre_len]);
+    setPreedit(st.pre[0..st.pre_len]);
     st.pre_len = 0;
 }
 

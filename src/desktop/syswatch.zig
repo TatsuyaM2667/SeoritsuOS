@@ -175,8 +175,11 @@ pub const SysWatch = struct {
                 c.dbus_message_is_signal(msg, "org.freedesktop.ConsoleKit.Manager", "PrepareForSleep") != 0)
             {
                 var b: c.dbus_bool_t = 0;
-                if (c.dbus_message_get_args(msg, null, c.DBUS_TYPE_BOOLEAN, &b, c.DBUS_TYPE_INVALID) != 0)
+                if (c.dbus_message_get_args(msg, null, c.DBUS_TYPE_BOOLEAN, &b, c.DBUS_TYPE_INVALID) != 0) {
                     @import("../device/btresume.zig").prepareForSleep(self.app, conn, b != 0);
+                    // 眠っている間は時計のタイマーが止まるので、戻ったら予定を見直す
+                    if (b == 0) @import("remind.zig").changed(self.app);
+                }
                 continue;
             }
             const path = std.mem.sliceTo(c.dbus_message_get_path(msg) orelse continue, 0);

@@ -398,6 +398,8 @@ const Talk = struct {
     text: [192]u8 = undefined,
     len: usize = 0,
     until_ms: u64 = 0,
+    /// 予定の声かけ
+    reminder: bool = false,
     /// 種類ごとの最後に言った時刻(連発しないように)
     last: [5]u64 = .{0} ** 5,
 };
@@ -3898,6 +3900,7 @@ fn wantFront(app: *App) ?FrontMode {
     const running = st.task.active and now -| st.task.start_ms >= SHOW_AFTER_MS and (stage.kind() == .terminal or !stage.busy(st.time)); // 横の窓で操作している間は、手前に出ない
     const done = st.task.done_ms != 0 and now -| st.task.done_ms < STAY_AFTER_MS;
     const m: FrontMode = if (running or done) .task else if (st.talk.until_ms > now) .talk else return null;
+
     return if (aiInUse()) null else m; // AI を使っている間は邪魔になるので、窓の後ろ(壁紙の上)で作業する
 }
 
@@ -3972,10 +3975,32 @@ fn say(app: *App, kind: Say, text: []const u8) void {
     const now = loop.nowMs();
     const k = @intFromEnum(kind);
     if (st.talk.last[k] != 0 and now -| st.talk.last[k] < say_cool_ms[k]) return;
+    // 予定の声かけの途中は、ほかの一言で消さない
+    if (st.talk.reminder and st.talk.until_ms > now) return;
+    st.talk.reminder = false;
     st.talk.last[k] = now;
     st.talk.len = @min(text.len, st.talk.text.len);
     @memcpy(st.talk.text[0..st.talk.len], text[0..st.talk.len]);
     st.talk.until_ms = now + 7000;
+}
+
+/// 予定の声かけ(remind.zig)。12 秒だけ手前に出てきて言う(通知は別に出る)。踊っている間と、AI を使っている間は手前に出ない
+pub fn remind(app: *App, text: []const u8) void {
+    st.app = app;
+    if (!hasModel(app)) return;
+    const now = loop.nowMs();
+    st.talk.len = copyLabel(&st.talk.text, text);
+    st.talk.until_ms = now + 12_000;
+    st.talk.reminder = true;
+    st.poke_until_ms = now + 6000; // 伴侶がこちらを突いて知らせる
+    sync(app);
+    for (app.outputs.items) |o| if (o.wall) |w| w.characterChanged();
+}
+
+/// 予定の通知。キャラクターの顔と名前で出す
+pub fn remindCard(app: *App, summary: []const u8, body: []const u8) void {
+    var b: [512]u8 = undefined;
+    app.notifs.postImage(if (hasModel(app)) who() else "カレンダー", summary, body, (if (hasModel(app)) thumbPath(currentModel(), &b) else null) orelse "");
 }
 
 fn copyLabel(dst: []u8, src: []const u8) usize {
@@ -4248,7 +4273,7 @@ fn frontDraw(_: *anyopaque, s: *Surface, cv: *gfx.Canvas, _: f32) bool {
     const sc: i32 = @max(s.scale, 1);
     const pw: c_int = @intCast(@as(i32, @intCast(s.width)) * sc);
     const ph: c_int = @intCast(@as(i32, @intCast(s.height)) * sc);
-    var cam = if (isBig(m)) camera(pw, ph, 0.95, if (m == .task and drumOk()) 0 else 0.1, -0.93) else camera(pw, ph, 0.92, 0, -0.93);
+    var cam = if (isBig(m)) camera(pw, ph, 0.95, if (m == .task and drumOk()) 0 else 0.1, -0.93) else camera(pw, ph, 0.80, 0, -0.93); // 頭の上に、一言のパネルの分を空ける
     if (m == .task) peekZoom(&cam);
     behave(dt, st.time, st.hi[1] - st.lo[1], 0, 0, null, false, m);
     // 出てくる・戻るときは、ふわっと
@@ -4277,7 +4302,7 @@ fn panel(app: *App, s: *Surface, cv: *gfx.Canvas, cam: Cam, alpha: f32, m: Front
             const secs = if (done) st.task.secs else (now -| st.task.start_ms) / 1000;
             if (done) acc = if (st.task.ok) anim.Color.hex(0x5ee6a0) else anim.Color.hex(0xff6b6b);
             full = done;
-            status = if (talking) talk else if (!done)
+            status = if (talking) talk[0 .. std.mem.indexOfScalar(u8, talk, '\n') orelse talk.len] else if (!done)
                 std.fmt.bufPrint(&tb, "作業中… {d}:{d:0>2}", .{ secs / 60, secs % 60 }) catch ""
             else if (st.task.ok)
                 std.fmt.bufPrint(&tb, "完了 {d}:{d:0>2}", .{ secs / 60, secs % 60 }) catch ""
@@ -4286,7 +4311,10 @@ fn panel(app: *App, s: *Surface, cv: *gfx.Canvas, cam: Cam, alpha: f32, m: Front
         },
         .talk => {
             if (!talking) return;
-            title = talk;
+            // 2 行目があれば、下に小さく
+            const nl = std.mem.indexOfScalar(u8, talk, '\n') orelse talk.len;
+            title = talk[0..nl];
+            if (nl < talk.len) status = talk[nl + 1 ..];
             full = true;
         },
     }
@@ -4295,7 +4323,7 @@ fn panel(app: *App, s: *Surface, cv: *gfx.Canvas, cam: Cam, alpha: f32, m: Front
     // 頭の上(今の姿勢の頭の骨)に浮かべる
     const H = st.hi[1] - st.lo[1];
     const head = bonePos(st.bn.head) orelse [3]f32{ 0, st.lo[1] + H * 0.85, 0 };
-    const q = xform(mul(cam.vp, rot(0, st.facing, 0)), .{ head[0], head[1] + H * 0.1, head[2] });
+    const q = xform(mul(cam.vp, rot(0, st.facing, 0)), .{ head[0], head[1] + H * (if (isBig(m)) @as(f32, 0.1) else 0.15), head[2] });
     const cx = (q[0] / q[3] * 0.5 + 0.5) * W;
     const cy = (0.5 - q[1] / q[3] * 0.5) * Hs;
     const big = isBig(m);
