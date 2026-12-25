@@ -71,6 +71,8 @@ const Act = union(enum) {
     link_copy,
     link_no,
     from,
+    attach,
+    detach: usize,
     send,
     drop,
     drop_yes,
@@ -95,6 +97,11 @@ const Compose = struct {
     refs: []const u8 = "",
     box: []const u8 = "",
     answers: u32 = 0,
+    /// 付けるもの(名前と場所は gpa)。fwd = 添付ごと転送するメール
+    files: std.ArrayListUnmanaged(send.File) = .{},
+    fwd: u32 = 0,
+    /// 何通目か(ファイルを選んでいる間に、別のメールを書き始めていないか)
+    serial: u32 = 0,
     /// 手を加えたか(加えていなければ、確かめずに閉じる)
     touched: bool = false,
     sending: bool = false,
@@ -122,6 +129,10 @@ var search: Edit = undefined;
 var searching = false;
 var focus: Focus = .list;
 var compose: ?Compose = null;
+var serial: u32 = 0;
+/// ファイルを選ぶ画面。選び終わると got に入る(hub.lock で守る)
+var picking = false;
+var got: ?struct { ar: std.heap.ArenaAllocator, serial: u32, paths: []const []const u8 } = null;
 var asking_drop = false; // 書きかけを捨てるか聞いている
 var quitting = false;
 var link: ?usize = null;
@@ -284,6 +295,12 @@ fn wake() void {
     hub.lock.lock();
     defer hub.lock.unlock();
     if (hub.note_len > 0 and win.nowMs() >= hub.note_at + NOTE_MS) hub.note_len = 0;
+    if (got) |*g| {
+        if (compose) |*x| if (x.serial == g.serial and !x.sending) for (g.paths) |p| addFile(x, p);
+        g.ar.deinit();
+        got = null;
+        picking = false;
+    }
     if (compose) |*x| if (x.sending) switch (hub.sent) {
         .none => {},
         .ok => closeCompose(),
@@ -444,6 +461,7 @@ fn typing(e: *Edit, k: win.Key, ch: u21, ctrl: bool, shift: bool) void {
                 defer gpa.free(s);
                 insert(s);
             },
+            'z', 'y' => if (!locked() and e.step(ch == 'z' and !shift)) changed(),
             else => {},
         },
         else => {},
@@ -692,8 +710,14 @@ fn act(x: Act, p: ?[2]f32) void {
             }
             openUrl(url);
         },
-        .from => if (compose) |*y| if (!y.sending and y.answers == 0) {
+        .from => if (compose) |*y| if (canSwitch(y)) {
             y.acct = (y.acct + 1) % hub.accts.len;
+        },
+        .attach => pickFiles(),
+        .detach => |i| if (compose) |*y| if (!y.sending and i < y.files.items.len) {
+            freeFile(y.files.orderedRemove(i));
+            y.touched = true;
+            y.note = "";
         },
         .send => sendNow(),
         .drop => if (compose) |*y| {
@@ -731,13 +755,16 @@ fn openUrl(url: []const u8) void {
 
 fn startCompose(acct: usize) void {
     if (hub.accts.len == 0) return;
-    compose = .{ .acct = acct, .to = Edit.init(gpa, false), .cc = Edit.init(gpa, false), .bcc = Edit.init(gpa, false), .subject = Edit.init(gpa, false), .text = Edit.init(gpa, true) };
+    serial += 1;
+    compose = .{ .serial = serial, .acct = acct, .to = Edit.init(gpa, false), .cc = Edit.init(gpa, false), .bcc = Edit.init(gpa, false), .subject = Edit.init(gpa, false), .text = Edit.init(gpa, true) };
     asking_drop = false;
     link = null;
 }
 fn closeCompose() void {
     if (compose) |*x| {
-        for ([_]*Edit{ &x.to, &x.cc, &x.bcc, &x.subject, &x.text }) |e| e.buf.deinit();
+        for ([_]*Edit{ &x.to, &x.cc, &x.bcc, &x.subject, &x.text }) |e| e.deinit();
+        for (x.files.items) |f| freeFile(f);
+        x.files.deinit(gpa);
         gpa.free(x.irt);
         gpa.free(x.refs);
     }
@@ -762,7 +789,15 @@ fn answer(how: enum { one, all, forward }) void {
     if (how == .forward) {
         x.subject.insert(prefixed(a, "Fwd: ", m.subject));
         x.text.set(std.fmt.allocPrint(a, "\n\n---------- 転送 ----------\n差出人: {s} <{s}>\n日時: {s}\n件名: {s}\n\n{s}", .{ who.name, who.addr, when(a, m.date, true), m.subject, d.text }) catch return);
-        if (attachments(m.*) > 0) x.note = "添付は付きません(本文だけを転送します)";
+        for (m.parts, 0..) |p, i| if (!p.body) {
+            const nm = gpa.dupe(u8, if (p.name.len > 0) store.clip(p.name, 120) else "file") catch continue;
+            x.files.append(gpa, .{ .name = nm, .part = i, .size = realSize(p) }) catch {
+                gpa.free(nm);
+                continue;
+            };
+            x.fwd = r.uid;
+            x.box = r.raw;
+        };
         return setFocus(.to);
     }
     const to = if (m.reply.len > 0) m.reply else m.from;
@@ -780,6 +815,59 @@ fn answer(how: enum { one, all, forward }) void {
     x.answers = r.uid;
     setFocus(.text);
 }
+/// 受け取った・転送するアカウントのまま送るとき、差出人は変えられない
+fn canSwitch(x: *const Compose) bool {
+    return hub.accts.len > 1 and x.answers == 0 and x.fwd == 0 and !x.sending;
+}
+
+fn pickFiles() void {
+    const x = &(compose orelse return);
+    if (x.sending or picking) return;
+    const t = std.Thread.spawn(.{ .stack_size = 512 << 10 }, struct {
+        fn f(n: u32) void {
+            var ar = std.heap.ArenaAllocator.init(gpa);
+            const l: []const []const u8 = win.pickFiles(ar.allocator()) catch blk: {
+                hub.say(.quit, "ファイルを選ぶ画面を出せません(xdg-desktop-portal と -gtk を入れてください)");
+                break :blk &.{};
+            };
+            hub.lock.lock();
+            defer hub.lock.unlock();
+            got = .{ .ar = ar, .serial = n, .paths = l };
+            hub.wake();
+        }
+    }.f, .{x.serial}) catch return;
+    t.detach();
+    picking = true;
+}
+fn addFile(x: *Compose, path: []const u8) void {
+    for (x.files.items) |f| if (mem.eql(u8, f.path, path)) return;
+    const base = store.clip(std.fs.path.basename(path), 200);
+    const st = std.fs.cwd().statFile(path) catch {
+        x.note = std.fmt.allocPrint(gpa, "{s} を読めません", .{base}) catch "読めません";
+        return;
+    };
+    if (st.kind != .file) {
+        x.note = "付けられるのはファイルだけです(フォルダは zip などにまとめてください)";
+        return;
+    }
+    var all = st.size;
+    for (x.files.items) |f| all += f.size;
+    if (all > send.MAX_FILES or x.files.items.len >= 20) {
+        x.note = std.fmt.allocPrint(gpa, "{s} は付けられません(合わせて 18MB・20 個まで)", .{base}) catch "大きすぎます";
+        return;
+    }
+    const p = gpa.dupe(u8, path) catch return;
+    const n = gpa.dupe(u8, base) catch return gpa.free(p);
+    const f = send.File{ .name = n, .path = p, .size = st.size };
+    x.files.append(gpa, f) catch return freeFile(f);
+    x.touched = true;
+    x.note = "";
+}
+fn freeFile(f: send.File) void {
+    gpa.free(f.name);
+    gpa.free(f.path);
+}
+
 /// つながりの印に変な字があれば、付けずに送る
 fn clean(s: []const u8) []const u8 {
     for (s) |ch| if (ch < 0x20 or ch >= 0x7f) return "";
@@ -821,21 +909,37 @@ fn sendNow() void {
         x.note = NO_SUBJECT;
         return;
     }
-    // 頼みが済むまで消えないよう、1 つの置き場にまとめる(裏方が手放す)
-    const parts = [_][]const u8{ x.to.text(), x.cc.text(), x.bcc.text(), x.subject.text(), x.text.text(), x.irt, x.refs };
-    const block = mem.concat(gpa, u8, &parts) catch return;
-    var at: usize = 0;
-    var s: [7][]const u8 = undefined;
-    for (parts, &s) |q, *o| {
-        o.* = block[at..][0..q.len];
-        at += q.len;
-    }
+    var d = send.Draft{ .to = x.to.text(), .cc = x.cc.text(), .bcc = x.bcc.text(), .subject = x.subject.text(), .text = x.text.text(), .irt = x.irt, .refs = x.refs, .box = x.box, .answers = x.answers, .fwd = if (forwards(x)) x.fwd else 0 };
+    keep(&d, x.files.items) catch {
+        x.note = "メモリが足りません";
+        return;
+    };
     hub.lock.lock();
     hub.sent = .none;
     hub.lock.unlock();
     x.sending = true;
     x.note = "";
-    hub.ask(x.acct, .{ .send = .{ .mem = block, .to = s[0], .cc = s[1], .bcc = s[2], .subject = s[3], .text = s[4], .irt = s[5], .refs = s[6], .box = x.box, .answers = x.answers } });
+    hub.ask(x.acct, .{ .send = d });
+}
+/// 頼みが済むまで消えないよう、1 つの置き場に写す(裏方が手放す)
+fn keep(d: *send.Draft, files: []const send.File) !void {
+    const ar = try gpa.create(std.heap.ArenaAllocator);
+    errdefer gpa.destroy(ar);
+    ar.* = std.heap.ArenaAllocator.init(gpa);
+    errdefer ar.deinit();
+    const a = ar.allocator();
+    inline for (.{ "to", "cc", "bcc", "subject", "text", "irt", "refs" }) |n| @field(d, n) = try a.dupe(u8, @field(d, n));
+    const l = try a.dupe(send.File, files);
+    for (l) |*f| {
+        f.name = try a.dupe(u8, f.name);
+        f.path = try a.dupe(u8, f.path);
+    }
+    d.files = l;
+    d.mem = ar;
+}
+fn forwards(x: *const Compose) bool {
+    for (x.files.items) |f| if (f.path.len == 0) return true;
+    return false;
 }
 const NO_SUBJECT = "件名がありません。このまま送るなら、もう一度「送る」を押してください";
 
@@ -951,12 +1055,13 @@ fn drawSide(cv: *canvas.Canvas) void {
         cv.fill(.{ .x = 14, .y = y + 12, .w = 7, .h = 7 }, 3.5, if (s.online) col else 0x55627d, 1);
         _ = cv.textFit(28, y, 30, P.w - 40, s.acc.user, 12, false, SUB);
         y += 28;
-        if (s.err.len > 0 or s.busy) {
+        const joining = s.busy and !s.online;
+        if (s.err.len > 0 or joining) {
             // 直し方まで読めるように折り返す
-            const t = if (s.busy) "つないでいます…" else s.err;
+            const t = if (joining) "つないでいます…" else s.err;
             const ls = canvas.wrap(scratch.allocator(), cv.font, t, 11.5, false, P.w - 42) catch &.{};
             for (ls) |l| {
-                _ = cv.text(28, y, 17, t[l.from..l.to], 11.5, false, if (s.busy) SUB else BAD);
+                _ = cv.text(28, y, 17, t[l.from..l.to], 11.5, false, if (joining) SUB else BAD);
                 y += 17;
             }
             y += 5;
@@ -1078,6 +1183,10 @@ fn attachments(m: Msg) usize {
     for (m.parts) |p| n += @intFromBool(!p.body);
     return n;
 }
+/// base64 は元の 4/3 の大きさ
+fn realSize(p: lib.imap.Part) u32 {
+    return if (std.ascii.eqlIgnoreCase(p.enc, "base64")) p.size / 4 * 3 else p.size;
+}
 fn person(m: Msg) lib.imap.Addr {
     return if (m.from.len > 0) m.from[0] else .{ .name = "", .addr = "" };
 }
@@ -1136,8 +1245,7 @@ fn drawBody(cv: *canvas.Canvas) void {
         var ax = x;
         for (m.parts, 0..) |p, i| if (!p.body) {
             const nm = if (p.name.len > 0) store.clip(p.name, 60) else "名前のない添付";
-            // base64 は元の 4/3 の大きさ
-            const s = std.fmt.allocPrint(a, "{s} {s}", .{ nm, bytes(a, if (std.ascii.eqlIgnoreCase(p.enc, "base64")) p.size / 4 * 3 else p.size) }) catch nm;
+            const s = std.fmt.allocPrint(a, "{s} {s}", .{ nm, bytes(a, realSize(p)) }) catch nm;
             const bw = cv.width(s, 13, false) + 24;
             if (ax > x and ax + bw > x + w) {
                 ax = x;
@@ -1299,6 +1407,7 @@ fn drawCompose(cv: *canvas.Canvas) void {
     const top = P.h - BAR;
     cv.fill(.{ .x = P.x, .y = top, .w = P.w, .h = 1 }, 0, LINE, 1);
     var bx = button(cv, P.x + 20, top + 10, if (x.sending) "送っています…" else "送る", .main, if (x.sending) .nothing else .send) + 8;
+    bx = button(cv, bx, top + 10, "添付", .plain, .attach) + 8;
     bx = button(cv, bx, top + 10, "やめる", .plain, .drop) + 14;
     _ = cv.textFit(bx, top + 10, 32, P.x + P.w - bx - 12, if (x.note.len > 0) x.note else "Ctrl+Enter で送る", 12.5, false, if (x.note.len > 0) WARN else 0x5d6d8c);
     var y: f32 = 44;
@@ -1309,7 +1418,7 @@ fn drawCompose(cv: *canvas.Canvas) void {
     _ = cv.text(fx, y, 34, "差出人", 12.5, false, SUB);
     const acc = hub.accts[x.acct].acc;
     const fr = Rect{ .x = fx + lw, .y = y + 2, .w = fw - lw, .h = 30 };
-    const can = hub.accts.len > 1 and x.answers == 0 and !x.sending;
+    const can = canSwitch(x);
     if (can and hot(fr)) cv.fill(fr, 8, CARD, 1);
     _ = cv.textFit(fr.x + 10, y, 34, fr.w - 20, if (acc.name.len > 0) std.fmt.allocPrint(a, "{s} <{s}>{s}", .{ acc.name, acc.user, if (can) "  ⇄" else "" }) catch acc.user else acc.user, 13.5, false, TEXT);
     if (can) hit(fr, .from);
@@ -1317,6 +1426,26 @@ fn drawCompose(cv: *canvas.Canvas) void {
     for ([_]struct { []const u8, Focus }{ .{ "宛先", .to }, .{ "Cc", .cc }, .{ "Bcc", .bcc }, .{ "件名", .subject } }) |f| {
         _ = cv.text(fx, y, 34, f[0], 12.5, false, SUB);
         drawEdit(cv, f[1], .{ .x = fx + lw, .y = y, .w = fw - lw, .h = 34 }, "", focus == f[1]);
+        y += 38;
+    }
+    // 付けるもの(押すと外す)。窓が低くても、本文を書く所は残す
+    if (x.files.items.len > 0) {
+        y += 2;
+        var ax = fx;
+        for (x.files.items, 0..) |f, i| {
+            const s = std.fmt.allocPrint(a, "{s} {s}  ×", .{ store.clip(f.name, 60), bytes(a, @intCast(f.size)) }) catch continue;
+            const bw = cv.width(s, 13, false) + 24;
+            if (ax > fx and ax + bw > fx + fw) {
+                if (y + 38 * 2 + 90 > top) {
+                    _ = cv.text(fx, y + 30, 20, std.fmt.allocPrint(a, "ほか {d} 個", .{x.files.items.len - i}) catch "", 12, false, SUB);
+                    y += 16;
+                    break;
+                }
+                ax = fx;
+                y += 38;
+            }
+            ax = button(cv, ax, y, s, .plain, .{ .detach = i }) + 8;
+        }
         y += 38;
     }
     y += 4;

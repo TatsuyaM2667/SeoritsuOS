@@ -1,4 +1,4 @@
-// メールを作って送る(SMTP)。本文は文字だけ(UTF-8)。
+// メールを作って送る(SMTP)。本文は文字だけ(UTF-8)、添付は base64。
 //
 // 宛先・件名に改行や制御文字が入っていたら送らない(ヘッダの割り込みを防ぐ)。Bcc は封筒(RCPT)にだけ書き、本体には残さない。
 const std = @import("std");
@@ -8,9 +8,23 @@ const tls = @import("../cmd/tls.zig");
 
 const A = std.mem.Allocator;
 
+/// 付けるファイルの大きさの合計(base64 で 4/3 になる。Gmail は全体で 25MB まで)
+pub const MAX_FILES = 18 << 20;
+
+pub const File = struct {
+    name: []const u8,
+    /// この PC のファイル。空なら、転送するメール(Draft.fwd)の part 番目の添付
+    path: []const u8 = "",
+    part: usize = 0,
+    size: u64 = 0,
+    mime: []const u8 = "",
+    /// 送る直前に、裏方が読んで入れる
+    data: []const u8 = "",
+};
+
 pub const Draft = struct {
-    /// 下の文字の置き場(裏方が使い終わったら手放す)
-    mem: []const u8 = "",
+    /// 下のものの置き場(裏方が使い終わったら手放す)
+    mem: ?*std.heap.ArenaAllocator = null,
     to: []const u8,
     cc: []const u8 = "",
     bcc: []const u8 = "",
@@ -22,6 +36,9 @@ pub const Draft = struct {
     /// 返信した印を付けるメール(箱と番号。0 = 新しいメール)
     box: []const u8 = "",
     answers: u32 = 0,
+    files: []const File = &.{},
+    /// 添付ごと転送するメール(box の番号。0 = なし)
+    fwd: u32 = 0,
 };
 
 /// "山田 <a@b>, c@d" を分ける。形が変なら error
@@ -122,7 +139,11 @@ pub fn compose(a: A, acc: cl.Account, d: Draft, now: i64, id: []const u8) ![]con
         for ([_][]const u8{ d.irt, d.refs }) |x| for (x) |ch| if (ch < 0x20 or ch >= 0x7f) return error.BadText;
         try w.print("In-Reply-To: {s}\r\nReferences: {s}{s}{s}\r\n", .{ d.irt, d.refs, if (d.refs.len > 0) "\r\n " else "", d.irt });
     }
-    try w.writeAll("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n");
+    try w.writeAll("MIME-Version: 1.0\r\n");
+    // 区切りの "=_" は base64 には出てこない
+    const cut = try std.fmt.allocPrint(a, "=_{s}", .{id[0 .. std.mem.indexOfScalar(u8, id, '@') orelse id.len]});
+    if (d.files.len > 0) try w.print("Content-Type: multipart/mixed; boundary=\"{s}\"\r\n\r\n--{s}\r\n", .{ cut, cut });
+    try w.writeAll("Content-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n");
     // 行の終わりは CRLF で送る決まり
     var crlf = std.ArrayList(u8).init(a);
     for (d.text) |ch| switch (ch) {
@@ -131,14 +152,44 @@ pub fn compose(a: A, acc: cl.Account, d: Draft, now: i64, id: []const u8) ![]con
         else => try crlf.append(ch),
     };
     if (!std.mem.endsWith(u8, crlf.items, "\r\n")) try crlf.appendSlice("\r\n");
-    var r: []const u8 = crlf.items;
+    try lines(&o, crlf.items);
+    if (d.files.len == 0) return o.items;
+    for (d.files) |f| {
+        try w.print("--{s}\r\nContent-Type: {s}\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename*=UTF-8''", .{ cut, mime(f) });
+        for (f.name) |ch| if (std.ascii.isAlphanumeric(ch) or std.mem.indexOfScalar(u8, "-._~", ch) != null) try w.writeByte(ch) else try w.print("%{X:0>2}", .{ch});
+        try w.writeAll("\r\n\r\n");
+        try lines(&o, f.data);
+    }
+    try w.print("--{s}--\r\n", .{cut});
+    return o.items;
+}
+
+/// base64 を 76 字ずつの行で
+fn lines(o: *std.ArrayList(u8), data: []const u8) !void {
+    try o.ensureUnusedCapacity(data.len / 57 * 78 + 256);
+    var r = data;
     while (r.len > 0) {
         const n = @min(57, r.len);
         var b: [80]u8 = undefined;
-        try w.print("{s}\r\n", .{std.base64.standard.Encoder.encode(&b, r[0..n])});
+        try o.appendSlice(std.base64.standard.Encoder.encode(&b, r[0..n]));
+        try o.appendSlice("\r\n");
         r = r[n..];
     }
-    return o.items;
+}
+
+/// 中身の種類。転送する添付は元のメールの言うまま(変な字があれば信じない)、この PC のものはよくある拡張子だけ
+fn mime(f: File) []const u8 {
+    const other = "application/octet-stream";
+    if (f.path.len == 0) {
+        const s = std.mem.indexOfScalar(u8, f.mime, '/') orelse return other;
+        for (f.mime, 0..) |ch, i| if (!std.ascii.isAlphanumeric(ch) and i != s and std.mem.indexOfScalar(u8, "-+._", ch) == null) return other;
+        // 入れ子のメールは base64 にしてはいけない決まりなので、ただのファイルとして送る
+        for ([_][]const u8{ "message/", "multipart/" }) |x| if (std.ascii.startsWithIgnoreCase(f.mime, x)) return other;
+        return if (s == 0 or s + 1 == f.mime.len) other else f.mime;
+    }
+    const ext = std.fs.path.extension(f.name);
+    for ([_][2][]const u8{ .{ ".pdf", "application/pdf" }, .{ ".png", "image/png" }, .{ ".jpg", "image/jpeg" }, .{ ".jpeg", "image/jpeg" }, .{ ".gif", "image/gif" }, .{ ".webp", "image/webp" }, .{ ".zip", "application/zip" } }) |x| if (std.ascii.eqlIgnoreCase(ext, x[0])) return x[1];
+    return other;
 }
 
 /// 送る。返り値 = 送ったメール(控えに残すため)
@@ -236,5 +287,22 @@ test "送る形" {
     try t.expectEqualStrings("こんにちは\r\n.\r\nend\r\n", try lib.mail.base64(a, s[std.mem.indexOf(u8, s, "\r\n\r\n").? + 4 ..]));
     var it = std.mem.splitSequence(u8, s, "\r\n");
     while (it.next()) |l| try t.expect(l.len <= 78);
+    // 添付
+    const bin = "\x00\xff\r\n.\r\n--=_" ** 40;
+    const f = try compose(a, acc, .{ .to = "b@example.org", .subject = "s", .text = "本文", .files = &.{
+        .{ .name = "資料 \"1\"\r\nX: y.pdf", .path = "/x", .data = bin },
+        .{ .name = "a.eml", .mime = "message/rfc822", .data = "" },
+        .{ .name = "b", .mime = "text/x\r\nBcc: z", .data = "z" },
+    } }, 0, "abc@example.org");
+    var ps = std.mem.splitSequence(u8, f, "--=_abc");
+    _ = ps.next();
+    try t.expect(std.mem.indexOf(u8, ps.next().?, "text/plain") != null);
+    const p1 = ps.next().?;
+    try t.expect(std.mem.indexOf(u8, p1, "Content-Type: application/pdf\r\n") != null);
+    try t.expect(std.mem.indexOf(u8, p1, "filename*=UTF-8''%E8%B3%87%E6%96%99%20%221%22%0D%0AX%3A%20y.pdf\r\n") != null);
+    try t.expectEqualStrings(bin, try lib.mail.base64(a, p1[std.mem.indexOf(u8, p1, "\r\n\r\n").? + 4 ..]));
+    for (0..2) |_| try t.expect(std.mem.indexOf(u8, ps.next().?, "Content-Type: application/octet-stream\r\n") != null);
+    try t.expectEqualStrings("--\r\n", ps.next().?);
+    try t.expect(ps.next() == null);
     try t.expectError(error.BadText, compose(a, acc, .{ .to = "b@example.org", .subject = "a\r\nBcc: x@y.z", .text = "" }, 0, "i"));
 }

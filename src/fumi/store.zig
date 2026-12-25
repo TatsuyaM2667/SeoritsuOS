@@ -149,7 +149,7 @@ pub const Acct = struct {
             const a = ar.allocator();
             const job: ?Job = s.take();
             if (job) |j| if (j == .quit) return;
-            defer if (job) |j| s.hub.gpa.free(jobMem(j));
+            defer if (job) |j| drop(s.hub.gpa, j);
             if (client == null) {
                 s.setBusy(true);
                 if (s.connect(a)) |c| {
@@ -358,7 +358,9 @@ pub const Acct = struct {
                 defer s.hub.lock.unlock();
                 s.setFound(j.box, j.words, got);
             },
-            .send => |d| {
+            .send => |d0| {
+                var d = d0;
+                d.files = try s.gather(a, c, d0) orelse return;
                 // ここで失敗を返すと、つなぎ直してもう一度送ってしまう。送るのは必ず 1 回だけ
                 const eml = send.deliver(s.hub.gpa, a, s.acc, d) catch |e| return s.hub.say(job, cl.reason(e));
                 s.hub.say(job, "送りました");
@@ -367,6 +369,33 @@ pub const Acct = struct {
             },
             .quit => {},
         }
+    }
+
+    /// 付けるものの中身を読む(まだ何も送っていないので、ここでの失敗はやり直してよい)。null = わけを伝えてやめた
+    fn gather(s: *Acct, a: A, c: *cl.Client, d: send.Draft) !?[]const send.File {
+        const out = try a.dupe(send.File, d.files);
+        var left: usize = send.MAX_FILES;
+        for (out) |*f| {
+            if (f.path.len > 0) {
+                f.data = std.fs.cwd().readFileAlloc(a, f.path, left) catch |e| {
+                    s.hub.say(.{ .send = d }, try std.fmt.allocPrint(a, "{s}: {s}", .{ clip(f.name, 60), if (e == error.FileTooBig) "添付が大きすぎます(合わせて 18MB まで)" else "読めません" }));
+                    return null;
+                };
+            } else {
+                const b, const m = try s.find(a, d.box, d.fwd);
+                if (f.part >= m.parts.len) return error.Gone;
+                try c.select(a, d.box);
+                if (c.validity != b.validity) return error.Gone;
+                const p = m.parts[f.part];
+                const max = left / 3 * 4 + 1000;
+                if (p.size > max) return error.TooBig; // 途中までの添付を送らない
+                f.mime = p.mime;
+                f.data = try c.part(a, d.fwd, p, max);
+                if (f.data.len > left) return error.TooBig;
+            }
+            left -= f.data.len;
+        }
+        return out;
     }
 
     fn after(s: *Acct, a: A, c: *cl.Client, d: send.Draft, eml: []const u8) !void {
@@ -407,12 +436,16 @@ pub const Acct = struct {
     }
 };
 
-fn jobMem(j: Job) []const u8 {
-    return switch (j) {
-        .send => |d| d.mem,
-        .search => |x| x.words,
-        else => "",
-    };
+/// 頼みが持っていたものを手放す
+fn drop(gpa: A, j: Job) void {
+    switch (j) {
+        .send => |d| if (d.mem) |m| {
+            m.deinit();
+            gpa.destroy(m);
+        },
+        .search => |x| gpa.free(x.words),
+        else => {},
+    }
 }
 
 pub const Hub = struct {

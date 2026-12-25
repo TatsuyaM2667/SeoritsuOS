@@ -15,6 +15,9 @@ const c = @cImport({
 
 extern "c" fn memfd_create(name: [*:0]const u8, flags: c_uint) c_int;
 
+/// 添付するファイルを選んでもらう(選び終わるまで返らないので、別のスレッドで)
+pub const pickFiles = @import("fumi_files.zig").pick;
+
 pub const Key = enum { char, enter, back, del, left, right, up, down, home, end, pgup, pgdn, tab, esc };
 pub const Event = union(enum) {
     /// Ctrl を押したままの字も .char で来る(小文字)

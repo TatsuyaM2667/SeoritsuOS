@@ -10,6 +10,7 @@ const c = @import("../c.zig");
 const App = @import("../core/app.zig").App;
 const loop = @import("../platform/loop.zig");
 const deps = @import("../core/deps.zig");
+const lib = @import("ame_lib");
 
 pub const Callback = *const fn (app: *App, path: []const u8) void;
 
@@ -185,7 +186,7 @@ pub fn handle(app: *App, msg: *c.DBusMessage) bool {
         c.dbus_message_iter_get_basic(&arr, @ptrCast(&uri));
         if (uri == null) continue;
         var pb: [1024]u8 = undefined;
-        const p = uriToPath(std.mem.sliceTo(uri, 0), &pb) orelse {
+        const p = lib.paths.uriToPath(std.mem.sliceTo(uri, 0), &pb) orelse {
             fail(app, "ローカルのファイルを選んでください");
             return true;
         };
@@ -212,35 +213,6 @@ fn fail(app: *App, why: []const u8) void {
     app.notifs.post("SeoritsuOS", "ファイル選択の画面を開けません", body, 0);
 }
 
-/// "file:///a/b%20c.png" → "/a/b c.png"(file: 以外は null)
-pub fn uriToPath(uri: []const u8, out: []u8) ?[]const u8 {
-    const prefix = "file://";
-    if (!std.mem.startsWith(u8, uri, prefix)) return null;
-    var rest = uri[prefix.len..];
-    // file://localhost/… の形
-    if (std.mem.startsWith(u8, rest, "localhost/")) rest = rest["localhost".len..];
-    if (rest.len == 0 or rest[0] != '/') return null;
-    var n: usize = 0;
-    var i: usize = 0;
-    while (i < rest.len) : (i += 1) {
-        if (n >= out.len) return null;
-        if (rest[i] == '%' and i + 2 < rest.len) {
-            const v = std.fmt.parseInt(u8, rest[i + 1 .. i + 3], 16) catch {
-                out[n] = rest[i];
-                n += 1;
-                continue;
-            };
-            out[n] = v;
-            n += 1;
-            i += 2;
-        } else {
-            out[n] = rest[i];
-            n += 1;
-        }
-    }
-    return out[0..n];
-}
-
 fn appendStr(it: *c.DBusMessageIter, s: [*:0]const u8) void {
     var p: [*c]const u8 = s;
     _ = c.dbus_message_iter_append_basic(it, c.DBUS_TYPE_STRING, @ptrCast(&p));
@@ -255,12 +227,4 @@ fn openEntry(dict: *c.DBusMessageIter, e: *c.DBusMessageIter, v: *c.DBusMessageI
 fn closeEntry(dict: *c.DBusMessageIter, e: *c.DBusMessageIter, v: *c.DBusMessageIter) void {
     _ = c.dbus_message_iter_close_container(e, v);
     _ = c.dbus_message_iter_close_container(dict, e);
-}
-
-test "uriToPath" {
-    var b: [128]u8 = undefined;
-    try std.testing.expectEqualStrings("/home/a/b c.png", uriToPath("file:///home/a/b%20c.png", &b).?);
-    try std.testing.expectEqualStrings("/x/写真.jpg", uriToPath("file:///x/%E5%86%99%E7%9C%9F.jpg", &b).?);
-    try std.testing.expectEqualStrings("/x.png", uriToPath("file://localhost/x.png", &b).?);
-    try std.testing.expect(uriToPath("https://example.com/a.png", &b) == null);
 }
