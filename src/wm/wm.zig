@@ -1201,18 +1201,14 @@ pub const Wm = struct {
             self.layoutFloating(o, area);
             return;
         }
-        var tiled: [128]*Window = undefined;
         var n: usize = 0;
-        for (self.windows.items) |w| {
-            if (w.out != o or !w.visible() or w.floating or w.fullscreen or w.closing) continue;
-            if (n < tiled.len) {
-                tiled[n] = w;
-                n += 1;
-            }
-        }
+        for (self.windows.items) |w| n += @intFromBool(tiles(w, o));
         const gi = self.gap_in;
         var r = area;
-        for (tiled[0..n], 0..) |w, i| {
+        var i: usize = 0;
+        for (self.windows.items) |w| {
+            if (!tiles(w, o)) continue;
+            defer i += 1;
             var cell = r;
             if (i + 1 < n) {
                 const ratio = if (i == 0) self.ratio else 0.5;
@@ -1229,6 +1225,11 @@ pub const Wm = struct {
             self.place(w, cell);
         }
         self.layoutFloating(o, area);
+    }
+
+    /// この出力に並べる窓か
+    fn tiles(w: *Window, o: *WOut) bool {
+        return w.out == o and w.visible() and !w.floating and !w.fullscreen and !w.closing;
     }
 
     fn layoutFloating(self: *Wm, o: *WOut, area: [4]f32) void {

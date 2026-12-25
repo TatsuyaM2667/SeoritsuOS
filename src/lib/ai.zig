@@ -130,7 +130,8 @@ pub fn saveKey(alloc: std.mem.Allocator, i: usize, k: []const u8) bool {
     var db: [400]u8 = undefined;
     std.fs.cwd().makePath(configDir(&db) orelse return false) catch {};
     var fb: [8192]u8 = undefined;
-    const old = readSmall(path, &fb) orelse "";
+    // あるのに読めないとき(大きすぎるなど)に、空とみなして書くと、ほかのキーが消える
+    const old = readSmall(path, &fb) orelse if (std.fs.cwd().access(path, .{})) |_| return false else |e| if (e == error.FileNotFound) "" else return false;
     var out = std.ArrayList(u8).init(alloc);
     defer out.deinit();
     if (old.len == 0) out.appendSlice("# ame-shell の AI チャットの API キー(<会社> <キー>)。このファイルは自分だけが読めます\n") catch return false;
