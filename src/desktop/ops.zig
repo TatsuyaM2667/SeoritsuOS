@@ -555,6 +555,11 @@ pub fn visibleOn(out: *const Output) bool {
     return out.focused_tags == TAG;
 }
 
+/// 画面の更新のたびに描くか(電池の間と、動きを減らす設定では、壁紙と同じ間隔のまま)
+pub fn smooth(app: *const App) bool {
+    return jp.on and app.sys.battery.on_ac and !app.cfg.reduce_motion;
+}
+
 /// Super+O・ame-ctl ops: オペレーションスペースへ移る・前のワークスペースへもどる
 pub fn command(app: *App, arg: []const u8) []const u8 {
     var o = app.activeOutput() orelse return "error: no output";

@@ -643,7 +643,8 @@ pub const Wallpaper = struct {
             app.backdropChanged(self.out);
             if (self.first_frames < 2) self.first_frames += 1;
         }
-        return transitioning or flipping;
+        // 「日本」の地図はカメラが動き続けるので、電源の間は wall_fps のタイマーではなく画面の更新に合わせる
+        return transitioning or flipping or (ops_on and ops.smooth(app));
     }
 };
 
