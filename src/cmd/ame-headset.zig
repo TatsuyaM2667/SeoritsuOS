@@ -4,11 +4,12 @@
 //   ame-headset profile <番地>   PipeWire で今使っているプロファイルの名前(a2dp-sink-aac など。data/bt-connect.sh が使う)
 //
 // 標準入力の命令(状態の JSON に値が載っているものだけが使える):
-//   anc N / eq N / spatial 0|1|2 / ldac 0|1 / latency 0|1 / dual 0|1   … Nothing・CMF(値は src/lib/nothing.zig)
+//   anc N / eq N / spatial 0〜4 / ldac 0|1 / latency 0|1 / dual 0|1    … Nothing・CMF(値は src/lib/nothing.zig)
 //   anc 1〜4 / conversation 0|1 / adaptive-volume 0|1 / one-bud 0|1     … AirPods
 //   codec <プロファイルの番号> / quality -1|0|1|2                          … 音の側(PipeWire)。すぐ効く
 //   conf <周波数>   LDAC などを候補に入れ、送る周波数を決める(~/.config に ame-shell 用のファイルを書き、WirePlumber を再起動)
 //   unconf          conf・quality が書いたファイルを消して元に戻す
+//   relink          Bluetooth をつなぎ直す(通話用のつながりしか残っていないとき)
 //
 // 変えたあとは必ず読み直し、本当に変わったときだけ「変えた」と伝える。待つのは poll だけで、決まった間隔の見回りはしない
 // (音の側は pw-dump -m、機器の側は機器からの知らせで動く)。
@@ -109,7 +110,9 @@ const Wait = struct {
     what: enum { profile, quality, card },
     want: i64 = 0,
     until: i64,
-    reconnect_at: i64 = 0,
+    /// card: 次につなぎ直す時刻(0 = もうしない)と、つないだ回数
+    relink_at: i64 = 0,
+    relinks: u8 = 0,
 };
 
 const Watch = struct {
@@ -180,6 +183,11 @@ const Watch = struct {
     /// つながらない・切れた。ほかのチャンネルを試し、全部だめなら少しずつ間を空けて試し直す
     fn failConnect(self: *Watch) void {
         const was_up = self.phase == .up;
+        if (was_up) if (self.verify) |v| if (v.field != .ldac) {
+            // 設定したとたんに落ちたのかもしれないので、つながり直しても同じものは送らない
+            self.verify = null;
+            self.say(true, "設定の途中でヘッドホンとの通信が切れました", .{});
+        };
         if (self.fd >= 0) posix.close(self.fd);
         self.fd = -1;
         self.parser = .{};
@@ -235,7 +243,8 @@ const Watch = struct {
             return;
         }
         const g = nt.get;
-        for ([_]u16{ g.battery, g.anc, g.eq, g.spatial, g.ldac, g.latency, g.dual, g.firmware }) |q| self.ask(q, &.{});
+        // 機種を最初に読む(ほかの返事の読み方が機種で変わる)
+        for ([_]u16{ g.model, g.battery, g.anc, g.eq, g.eq_cmf, g.spatial, g.ldac, g.latency, g.dual, g.firmware }) |q| self.ask(q, &.{});
     }
 
     fn ask(self: *Watch, cmd: u16, payload: []const u8) void {
@@ -297,8 +306,9 @@ const Watch = struct {
     fn setField(self: *Watch, f: Field, v: u8) void {
         if (self.phase != .up) return self.say(true, "ヘッドホンと話せていません", .{});
         if (self.cur(f) == null) return self.say(true, "この機器にはない設定です", .{});
+        if (f == .spatial and std.mem.indexOfScalar(u8, self.st.model.spatial, v) == null) return self.say(true, "この機種にはない空間オーディオです", .{});
         const slow = f == .ldac;
-        self.verify = .{ .field = f, .want = v, .tries = if (slow) 0 else 3, .at = now() + @as(i64, if (slow) 25_000 else 600) };
+        self.verify = .{ .field = f, .want = v, .tries = if (slow) 0 else if (self.kind == .airpods) 3 else 1, .at = now() + @as(i64, if (slow) 25_000 else 600) };
         self.sendSet(0);
         if (slow) self.say(false, "ヘッドホンが再起動します。10 秒ほど切れます…", .{}) else self.say(false, "", .{});
     }
@@ -323,9 +333,8 @@ const Watch = struct {
         const s = nt.set;
         switch (v.field) {
             .anc => self.ask(s.anc, &.{ 1, v.want, 0 }),
-            // 版によって効く命令が違うので、効かなければもう片方で送り直す
-            .eq => self.ask(if (attempt % 2 == 0) s.eq else s.eq_dirac, &.{v.want}),
-            .spatial => self.ask(s.spatial, &.{ @intFromBool(v.want != 0), @intFromBool(v.want == 2) }),
+            .eq => if (self.st.model.cmf_eq) self.ask(s.eq_cmf, &.{ v.want, 0 }) else self.ask(s.eq, &.{ v.want, 0 }),
+            .spatial => self.ask(s.spatial, &nt.spatialPayload(v.want)),
             .ldac => self.ask(s.ldac, &.{v.want}),
             .latency => self.ask(s.latency, &.{ if (v.want == 1) 1 else 2, 0 }),
             .dual => self.ask(s.dual, &.{v.want}),
@@ -337,7 +346,10 @@ const Watch = struct {
         const v = self.verify orelse return;
         if (self.cur(v.field) != v.want) return;
         self.verify = null;
-        if (v.field == .ldac) self.say(false, "ヘッドホンの LDAC を{s}にしました", .{if (v.want == 1) "入" else "切"}) else self.say(false, "", .{});
+        if (v.field != .ldac) return self.say(false, "", .{});
+        self.say(false, "ヘッドホンの LDAC を{s}にしました", .{if (v.want == 1) "入" else "切"});
+        // 再起動のあと、音楽用のつながりまで戻るのを見届ける
+        if (!self.audio.music()) self.wait = .{ .what = .card, .until = now() + 15_000, .relink_at = now() + 6000 };
     }
 
     /// 確かめる時刻が来た: まだなら読み直し、それでも違えば送り直す
@@ -347,7 +359,7 @@ const Watch = struct {
         if (!v.asked and v.field != .ldac and self.kind == .nothing) {
             self.ask(switch (v.field) {
                 .anc => nt.get.anc,
-                .eq => nt.get.eq,
+                .eq => if (self.st.model.cmf_eq) nt.get.eq_cmf else nt.get.eq,
                 .spatial => nt.get.spatial,
                 .latency => nt.get.latency,
                 else => nt.get.dual,
@@ -364,7 +376,7 @@ const Watch = struct {
         vp.tries -= 1;
         vp.asked = false;
         vp.at = now() + 700;
-        self.sendSet(3 - vp.tries);
+        self.sendSet(1);
     }
 
     // ---- 音の側 ----
@@ -382,9 +394,12 @@ const Watch = struct {
                 self.wait = null;
                 self.say(false, "", .{});
             },
-            .card => if (au.dev != null and au.node != null) {
+            .card => if (au.music()) {
                 self.wait = null;
                 self.say(false, "設定を反映しました", .{});
+            } else if (au.dev != null and au.node != null) {
+                // 音楽用も選べるのに通話用になっている。音楽用が 1 つも無ければ、つなぎ直すまで待つ
+                if (au.best()) |i| self.setCodec(i);
             },
         }
     }
@@ -471,12 +486,30 @@ const Watch = struct {
 
     fn restartWp(self: *Watch) void {
         self.refreshBlocked();
+        // つないだまま WirePlumber を再起動すると、BlueZ は音楽用(A2DP)だけを切ってつなぎ直さず、
+        // 通話用(8 kHz のモノラル)だけが残る。先に切り、再起動のあとでつなぐ
+        self.waitRelink(1500, "音の仕組みを再起動しています…");
+        self.unlink();
         const ok = runOk(&.{ "dinitctl", "--user", "restart", "wireplumber" }) or runOk(&.{ "systemctl", "--user", "restart", "wireplumber" });
-        if (!ok) return self.say(true, "設定は書きました。WirePlumber を再起動できなかったので、ログインし直すと効きます", .{});
-        // 再起動の前に見えていた機器は消えたものとして待つ(新しい番号で現れ直す)
+        self.waitRelink(1500, if (ok) "音の仕組みを再起動しています…" else "設定は書きました。WirePlumber を再起動できなかったので、ログインし直すと効きます");
+    }
+
+    /// Bluetooth を切る。機器との通信も閉じ、つなぎ直しが終わるころまで始めない
+    fn unlink(self: *Watch) void {
+        _ = runOk(&.{ "bluetoothctl", "--timeout", "6", "disconnect", self.mac });
+        if (self.kind == .other) return;
+        self.failConnect();
+        self.deadline = now() + 6000;
+    }
+
+    /// ms あとにつなぎ、音楽用のつながりが現れるのを待つ。切る前にも呼び、変えている途中だと先に伝える
+    /// (伝える前に切れると、画面は「機器がいなくなった」と見てこのコマンドを終わらせてしまう)
+    fn waitRelink(self: *Watch, ms: i64, msg: []const u8) void {
+        // 今まで見えていた機器は消えたものとして待つ(新しい番号で現れ直す)
         self.audio = .{ .mac = self.mac, .allowed = self.audio.allowed, .allowed_len = self.audio.allowed_len };
-        self.wait = .{ .what = .card, .until = now() + 15_000, .reconnect_at = now() + 5000 };
-        self.say(false, "音の仕組みを再起動しています…", .{});
+        self.wait = .{ .what = .card, .until = now() + ms + 15_000, .relink_at = now() + ms };
+        self.say(false, "{s}", .{msg});
+        self.emit() catch {};
     }
 
     /// ほかの設定ファイルが LDAC を候補から外しているか。名前の順で最後のものが効く
@@ -512,6 +545,12 @@ const Watch = struct {
         const name = it.next() orelse return;
         const eq = std.mem.eql;
         if (eq(u8, name, "unconf")) return self.unsetConf();
+        if (eq(u8, name, "relink")) {
+            const msg = "音楽用につなぎ直しています…";
+            self.waitRelink(1000, msg);
+            self.unlink();
+            return self.waitRelink(1000, msg);
+        }
         const v = std.fmt.parseInt(i64, it.next() orelse return, 10) catch return;
         if (eq(u8, name, "codec")) {
             if (std.math.cast(u32, v)) |i| self.setCodec(i);
@@ -525,7 +564,7 @@ const Watch = struct {
             for ([_]Range{
                 .{ .n = "anc", .f = .anc, .lo = 1, .hi = if (air) 4 else 7 },
                 .{ .n = "eq", .f = .eq, .lo = 0, .hi = 7 },
-                .{ .n = "spatial", .f = .spatial, .lo = 0, .hi = 2 },
+                .{ .n = "spatial", .f = .spatial, .lo = 0, .hi = 4 },
                 .{ .n = "ldac", .f = .ldac, .lo = 0, .hi = 1 },
                 .{ .n = "latency", .f = .latency, .lo = 0, .hi = 1 },
                 .{ .n = "dual", .f = .dual, .lo = 0, .hi = 1 },
@@ -542,6 +581,9 @@ const Watch = struct {
         const P = struct { index: u32, codec: []const u8 };
         var ps: [12]P = undefined;
         for (au.profiles[0..au.n], 0..) |*p, i| ps[i] = .{ .index = p.index, .codec = p.codec.get() };
+        // []const u8 のままだと文字列として書かれるので、数の並びにする
+        var modes: [8]u16 = undefined;
+        for (self.st.model.spatial, 0..) |m, i| modes[i] = m;
         var b: [4096]u8 = undefined;
         var s = std.io.fixedBufferStream(&b);
         try std.json.stringify(.{
@@ -555,7 +597,9 @@ const Watch = struct {
             .battery = self.st.battery,
             .anc = self.st.anc,
             .eq = self.st.eq,
+            .eq_cmf = self.st.model.cmf_eq,
             .spatial = self.st.spatial,
+            .spatial_modes = modes[0..self.st.model.spatial.len],
             .ldac = bit(self.st.ldac),
             .latency = bit(self.st.latency),
             .dual = bit(self.st.dual),
@@ -597,7 +641,7 @@ const Watch = struct {
         }
         if (self.inflight != null) add(&t, self.inflight_until);
         if (self.verify) |v| add(&t, v.at);
-        if (self.wait) |w| add(&t, if (w.reconnect_at != 0) w.reconnect_at else w.until);
+        if (self.wait) |w| add(&t, if (w.relink_at != 0) w.relink_at else w.until);
         return t;
     }
 
@@ -612,17 +656,23 @@ const Watch = struct {
         if (self.inflight != null and t >= self.inflight_until) self.inflight = null; // 答えない = その機能が無い
         if (self.verify) |v| if (t >= v.at) self.verifyTick();
         if (self.wait) |*w| {
-            if (w.reconnect_at != 0 and t >= w.reconnect_at) {
-                // WirePlumber の再起動のあと機器が現れないときは、つなぎ直しを頼む
-                w.reconnect_at = 0;
+            if (w.relink_at != 0 and t >= w.relink_at) {
+                // 2 回目からは、いちど切ってからつなぐ
+                if (w.relinks > 0) {
+                    self.unlink();
+                    std.time.sleep(std.time.ns_per_s);
+                }
+                w.relinks += 1;
                 _ = runOk(&.{ "bluetoothctl", "--timeout", "8", "connect", self.mac });
+                w.relink_at = if (w.relinks < 3) now() + 6000 else 0;
+                w.until = now() + 10_000;
             } else if (t >= w.until) {
                 const what = w.what;
                 self.wait = null;
                 self.say(true, "{s}", .{switch (what) {
                     .profile => "切り替わりませんでした。ヘッドホンの側でそのコーデックが切になっていないか見てください",
                     .quality => "音質が変わりませんでした",
-                    .card => "音の機器が現れません。いちど切断して、つなぎ直してください",
+                    .card => "音楽用につながりません。ヘッドホンの電源を入れ直してから、つなぎ直してください",
                 }});
             }
         }
@@ -714,6 +764,10 @@ fn watch(mac: []const u8, bd: [6]u8) !void {
     identify(&w);
     if (w.kind != .other) w.phase = .idle; // すぐつなぐ(deadline = 0)
     defer if (w.fd >= 0) posix.close(w.fd);
+    // つなぎ直しの途中で画面が閉じられても、切ったままにはしない
+    defer if (w.wait) |x| if (x.what == .card and x.relink_at != 0) {
+        _ = runOk(&.{ "bluetoothctl", "--timeout", "8", "connect", mac });
+    };
 
     var dump = std.process.Child.init(&.{ "pw-dump", "-m", "-N" }, gpa);
     dump.stdout_behavior = .Pipe;

@@ -69,8 +69,14 @@ pub fn main() !void {
     while (true) {
         scan();
         if (report) return;
-        std.time.sleep(6 * std.time.ns_per_hour);
+        pause(6 * std.time.s_per_hour);
     }
+}
+
+/// 待つ。その間に読み手(ame-shell)が終わったら、ここで終わる
+fn pause(s: i32) void {
+    var pf = [_]std.posix.pollfd{.{ .fd = 1, .events = 0, .revents = 0 }};
+    if ((std.posix.poll(&pf, s * std.time.ms_per_s) catch 0) > 0) std.process.exit(0);
 }
 
 fn statePath(b: []u8) ?[]const u8 {
@@ -157,12 +163,12 @@ fn nvd(a: std.mem.Allocator, query: []const u8) ?std.json.Value {
     var tries: u8 = 0;
     while (tries < 2) : (tries += 1) {
         const wait = last_req + 7 - std.time.timestamp();
-        if (wait > 0) std.time.sleep(@as(u64, @intCast(wait)) * std.time.ns_per_s);
+        if (wait > 0) pause(@intCast(wait));
         last_req = std.time.timestamp();
         const url = std.fmt.allocPrint(a, "{s}?{s}", .{ NVD, query }) catch return null;
         const r = std.process.Child.run(.{ .allocator = a, .argv = &.{ "ame-yatagarasu", "-s", "-f", "--compressed", "--max-time", "120", "-A", UA, url }, .max_output_bytes = 128 << 20 }) catch return null;
         if (r.term == .Exited and r.term.Exited == 0) return std.json.parseFromSliceLeaky(std.json.Value, a, r.stdout, .{}) catch null;
-        std.time.sleep(30 * std.time.ns_per_s);
+        pause(30);
     }
     return null;
 }

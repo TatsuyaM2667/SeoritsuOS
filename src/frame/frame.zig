@@ -29,6 +29,7 @@ const theme = @import("../gfx/theme.zig");
 const dash = @import("dash.zig");
 const data = @import("data.zig");
 const netpanel = @import("netpanel.zig");
+const headset = @import("headset.zig");
 const aipanel = @import("aipanel.zig");
 const island = @import("island.zig");
 const side = @import("side.zig");
@@ -198,6 +199,7 @@ pub const Frame = struct {
         self.spectrum.stop();
         self.weather.cancel();
         netpanel.cancel(&self.netv, &self.app.loop);
+        headset.deinit(&self.dashv.hs);
         aipanel.frameDestroyed(self);
         if (self.app.dashboard.agenda.ed.frame == self) self.app.dashboard.agenda.ed.frame = null;
         self.app.loop.remove(self.osd_timer.fd);
@@ -378,10 +380,10 @@ pub const Frame = struct {
         self.afterOpenChange();
     }
 
-    /// Bluetooth のパネルを開き、ヘッドホンの設定を出す
-    pub fn showHeadset(self: *Frame, mac: []const u8, name: []const u8) void {
-        if (!self.net.open or self.netv.tab != 1) self.toggleNet(1);
-        netpanel.openHeadset(self, mac, name);
+    /// ダッシュボードのヘッドホンのタブを開く(mac が空なら、つながっている最初のもの)
+    pub fn showHeadset(self: *Frame, mac: []const u8) void {
+        self.openDashTab(dash.HEADSET);
+        headset.select(self, &self.dashv.hs, mac);
     }
 
     pub fn updateKeyboardPub(self: *Frame) void {
@@ -408,7 +410,7 @@ pub const Frame = struct {
 
     fn afterOpenChange(self: *Frame) void {
         if (!self.dash.open and self.app.dashboard.agenda.ed.frame == self) self.app.dashboard.agenda.end();
-        if (!self.net.open) netpanel.closed(self);
+        if (!self.dash.open) headset.stop(&self.dashv.hs);
         self.updateKeyboard();
         self.updateTick();
         if (self.dash.open) {
@@ -642,6 +644,7 @@ pub const Frame = struct {
     fn routePointer(self: *Frame, ev: surface.PointerEvent) bool {
         const x = self.px;
         const y = self.py;
+        if (ev.kind == .release) self.dashv.hs.model.release(); // ドロワーの外で離したとき
         if (ev.kind == .leave) {
             _ = self.bar.pointer(self, ev, -1, -1);
             _ = dash.pointer(self, ev, -1, -1);

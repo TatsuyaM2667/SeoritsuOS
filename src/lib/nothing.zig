@@ -18,6 +18,10 @@ pub const get = struct {
     pub const latency: u16 = 0xC041;
     pub const firmware: u16 = 0xC042;
     pub const spatial: u16 = 0xC04F;
+    /// 機種の番号(B175 なら 75 b1)
+    pub const model: u16 = 0xC01C;
+    /// CMF の機種のイコライザ(eq は答えるだけで効かない)
+    pub const eq_cmf: u16 = 0xC050;
 };
 pub const set = struct {
     pub const anc: u16 = 0xF00F;
@@ -25,11 +29,50 @@ pub const set = struct {
     pub const dual: u16 = 0xF01A;
     /// 書くとヘッドホンが再起動する(6〜9 秒切れる)
     pub const ldac: u16 = 0xF01C;
-    /// eq が効かない版のための別の命令
-    pub const eq_dirac: u16 = 0xF01D;
+    pub const eq_cmf: u16 = 0xF01D;
     pub const latency: u16 = 0xF040;
     pub const spatial: u16 = 0xF052;
 };
+
+/// 機種ごとの違い。機種にない値を送るとヘッドホンが落ちることがあるので、ここに載っているものだけを送る
+pub const Model = struct {
+    id: u16 = 0,
+    /// イコライザが CMF の並び(get.eq_cmf・set.eq_cmf)か
+    cmf_eq: bool = false,
+    /// 選べる空間オーディオ(State.spatial の値)。空 = 出さない
+    spatial: []const u8 = &.{},
+};
+const FIXED = [_]u8{ 0, 1 };
+const HEAD = [_]u8{ 0, 1, 2 };
+const SCENE = [_]u8{ 0, 3, 4 };
+const MODELS = [_]Model{
+    .{ .id = 0xB168, .cmf_eq = true }, // CMF Buds
+    .{ .id = 0xB170, .spatial = &HEAD }, // Headphone (1)
+    .{ .id = 0xB172, .cmf_eq = true, .spatial = &FIXED }, // CMF Buds Pro 2
+    .{ .id = 0xB173, .spatial = &FIXED }, // Ear (3)
+    .{ .id = 0xB175, .cmf_eq = true, .spatial = &SCENE }, // CMF Headphone Pro
+    .{ .id = 0xB179, .cmf_eq = true, .spatial = &FIXED }, // CMF Buds 2
+    .{ .id = 0xB184, .cmf_eq = true, .spatial = &FIXED }, // CMF Buds 2 Plus
+    .{ .id = 0xB185, .cmf_eq = true }, // CMF Buds 2a
+    .{ .id = 0xB186, .spatial = &SCENE }, // Headphone (a)
+    .{ .id = 0xB187, .cmf_eq = true, .spatial = &FIXED }, // CMF Buds Pro 2
+    .{ .id = 0xB190, .spatial = &FIXED }, // Ear (3a)
+    .{ .id = 0xB192, .spatial = &HEAD }, // Headphone (1) Pro
+    .{ .id = 0xB198, .spatial = &SCENE }, // Headphone (a)
+    .{ .id = 0xB201, .spatial = &FIXED }, // Ear (3)
+};
+
+/// 空間オーディオの値(State.spatial)を送る形にする
+pub fn spatialPayload(mode: u8) [2]u8 {
+    return switch (mode) {
+        1 => .{ 1, 0 },
+        2 => .{ 1, 1 },
+        3 => .{ 2, 0 },
+        4 => .{ 3, 0 },
+        else => .{ 0, 0 },
+    };
+}
+
 const EV_BATTERY: u16 = 0xE001;
 const EV_ANC: u16 = 0xE003;
 
@@ -109,9 +152,11 @@ pub const Battery = struct { level: ?u8 = null, charging: bool = false };
 pub const State = struct {
     /// 本体・左・右・ケース
     battery: [4]Battery = .{.{}} ** 4,
+    model: Model = .{},
     anc: ?u8 = null,
+    /// 機種に合ったほうのイコライザ(model.cmf_eq)。機種は最初に読む
     eq: ?u8 = null,
-    /// 0 切 / 1 入 / 2 入 + 頭の動きに合わせる
+    /// 0 切 / 1 固定 / 2 頭の動きに合わせる / 3 コンサート / 4 シネマ
     spatial: ?u8 = null,
     ldac: ?bool = null,
     latency: ?bool = null,
@@ -148,8 +193,25 @@ pub const State = struct {
                 };
                 return false;
             },
-            get.eq => self.eq = if (p.len > 0) p[0] else return false,
-            get.spatial => self.spatial = if (p.len == 0) return false else if (p[0] == 0) 0 else if (p.len > 1 and p[1] != 0) 2 else 1,
+            get.model => {
+                if (p.len < 2) return false;
+                const id = std.mem.readInt(u16, p[0..2], .little);
+                self.model = for (MODELS) |m| {
+                    if (m.id == id) break m;
+                } else .{ .id = id };
+            },
+            get.eq => self.eq = if (p.len > 0 and !self.model.cmf_eq) p[0] else return false,
+            get.eq_cmf => self.eq = if (p.len > 0 and self.model.cmf_eq) p[0] else return false,
+            get.spatial => {
+                if (p.len == 0 or self.model.spatial.len == 0) return false;
+                self.spatial = switch (p[0]) {
+                    0 => 0,
+                    1 => if (p.len > 1 and p[1] != 0) 2 else 1,
+                    2 => 3,
+                    3 => 4,
+                    else => return false,
+                };
+            },
             get.ldac => self.ldac = if (p.len > 0) p[p.len - 1] == 1 else return false,
             get.latency => self.latency = if (p.len > 0) p[0] == 1 else return false,
             get.dual => self.dual = if (p.len > 0) p[0] == 1 else return false,
@@ -206,8 +268,32 @@ test "左右とケースの電池・空間オーディオ" {
     try testing.expectEqual(@as(?u8, 80), st.battery[1].level);
     try testing.expect(st.battery[2].charging and st.battery[2].level.? == 75);
     try testing.expectEqual(@as(?u8, null), st.battery[3].level);
+    // 機種が分からないうちは、空間オーディオを出さない
+    try testing.expect(!st.apply(.{ .cmd = 0x404F, .payload = &.{ 1, 1 } }));
+    _ = st.apply(.{ .cmd = 0x401C, .payload = &.{ 0x70, 0xb1 } });
     _ = st.apply(.{ .cmd = 0x404F, .payload = &.{ 1, 1 } });
     try testing.expectEqual(@as(?u8, 2), st.spatial);
     try testing.expect(!st.apply(.{ .cmd = 0x404F, .payload = &.{} }));
     try testing.expect(!st.apply(.{ .cmd = 0x700F, .payload = &.{0} }));
+}
+
+test "CMF Headphone Pro: 実機の返事を読み、機種にある空間オーディオだけを送る" {
+    var p = Parser{};
+    var st = State{};
+    // 機種・空間オーディオ・CMF のイコライザ・ふつうのイコライザ(実機の記録)
+    const stream = [_]u8{ 0x55, 0x60, 0x01, 0x1c, 0x40, 0x02, 0x00, 0x03, 0x75, 0xb1, 0xb6, 0xbd } ++
+        [_]u8{ 0x55, 0x60, 0x01, 0x4f, 0x40, 0x02, 0x00, 0x04, 0x00, 0x00, 0x82, 0x9d } ++
+        [_]u8{ 0x55, 0x60, 0x01, 0x50, 0x40, 0x01, 0x00, 0x05, 0x03, 0x90, 0x79 } ++
+        [_]u8{ 0x55, 0x60, 0x01, 0x1f, 0x40, 0x01, 0x00, 0x06, 0x00, 0xde, 0xb7 };
+    _ = p.feed(&stream);
+    while (p.next()) |f| _ = st.apply(f);
+    try testing.expectEqual(@as(u16, 0xB175), st.model.id);
+    try testing.expectEqual(@as(?u8, 0), st.spatial);
+    try testing.expectEqual(@as(?u8, 3), st.eq);
+    for (st.model.spatial) |m| {
+        const b = spatialPayload(m);
+        try testing.expect(b[0] != 1 and b[1] == 0); // 固定・頭の動きは、この機種にはない
+        _ = st.apply(.{ .cmd = 0x404F, .payload = &b });
+        try testing.expectEqual(@as(?u8, m), st.spatial);
+    }
 }

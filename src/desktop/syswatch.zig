@@ -314,9 +314,8 @@ pub const SysWatch = struct {
         if (self.dirty_net or self.dirty_bt) self.refreshRadios();
         // 開いているネットワークのパネルの一覧も新しく(キャッシュを読むだけなのですぐ終わる)
         for (app.outputs.items) |o| if (o.frame) |f| {
-            if (!f.net.open) continue;
-            if (self.dirty_net and f.netv.tab == 0) netpanel.refreshWifi(&f.netv, false);
-            if (self.dirty_bt and f.netv.tab == 1) netpanel.refreshBt(&f.netv);
+            if (self.dirty_net and f.net.open and f.netv.tab == 0) netpanel.refreshWifi(&f.netv, false);
+            if (self.dirty_bt and ((f.net.open and f.netv.tab == 1) or f.dashv.hs.open)) netpanel.refreshBt(&f.netv);
         };
         self.dirty_power = false;
         self.dirty_net = false;

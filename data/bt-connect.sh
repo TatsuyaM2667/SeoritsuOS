@@ -25,6 +25,13 @@ case "${1:-}" in
     *) echo "使い方: bt-connect.sh --audio <MAC> | --restart-wireplumber" >&2; exit 2 ;;
 esac
 [ -n "$mac" ] || { echo "audio: MAC アドレスがありません"; exit 1; }
+# 今、音楽用(A2DP)で鳴らせるか
+music() {
+    case "$(ame-headset profile "$mac" 2>/dev/null)" in
+        a2dp-*) return 0 ;;
+    esac
+    return 1
+}
 id=$(printf '%s' "$mac" | tr ':' '_')
 
 # ame-uzume(ame-shell と一緒に入る。libpulse で pipewire-pulse に話す)が無いと出力先を切り替えられない。つながったことは知らせる
@@ -54,10 +61,17 @@ if ame-uzume list cards 2>/dev/null | grep -qx "$card"; then
     fi
     # 通話用(HFP)ではなく音楽用の高音質プロファイルに(AirPods は AAC になる)。
     # もう音楽用なら触らない(ヘッドホンの設定で選んだコーデックを、つなぐたびに戻さないため)
-    case "$(ame-headset profile "$mac" 2>/dev/null)" in
-        a2dp-*) ;;
-        *) ame-uzume profile "$card" a2dp-sink >/dev/null 2>&1 ;;
-    esac
+    if ! music; then
+        ame-uzume profile "$card" a2dp-sink >/dev/null 2>&1
+        sleep 1
+        # つながったまま WirePlumber が再起動すると、通話用のつながりだけが残る。足りない分をつなぐ
+        # (つながっている機器への connect は、切れているプロファイルだけをつなぐ)
+        if command -v ame-headset >/dev/null 2>&1 && ! music; then
+            bluetoothctl --timeout 8 connect "$mac" >/dev/null 2>&1
+            sleep 1
+            music || ame-uzume profile "$card" a2dp-sink >/dev/null 2>&1
+        fi
+    fi
     sink=""
     i=0
     while [ $i -lt 20 ]; do

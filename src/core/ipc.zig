@@ -193,7 +193,7 @@ const help =
     \\  launcher toggle|open|close
     \\  ops toggle|show|hide|status   (オペレーションスペース: ニュース・脆弱性・相場の作戦室。Super+O)
     \\  share-pick             (画面共有で見せる画面・窓を選ぶ。候補を標準入力から。xdg-desktop-portal-wlr が使う)
-    \\  dashboard toggle|open|close|dashboard|media|performance|workspaces
+    \\  dashboard toggle|open|close|dashboard|media|performance|workspaces|headset
     \\  volume up|down|mute|<0-100>
     \\  brightness up|down
     \\  osd volume|brightness
@@ -254,8 +254,8 @@ fn handle(app: *App, line: []const u8, out: []u8) []const u8 {
         const m = app.musicw orelse return "error: unavailable";
         return m.command(std.mem.trim(u8, rest[@min(rest.len, arg.len)..], " "));
     } else if (eq(u8, cmd, "dashboard")) {
-        // caelestia: dashboard dashboard|media|performance|workspaces で、そのタブを開く
-        const tabs = [_][]const u8{ "dashboard", "media", "performance", "workspaces" };
+        // caelestia: dashboard dashboard|media|performance|workspaces|headset で、そのタブを開く
+        const tabs = [_][]const u8{ "dashboard", "media", "performance", "workspaces", "headset" };
         if (app.activeFrame()) |f| for (tabs, 0..) |t, i| if (eq(u8, arg, t)) {
             f.openDashTab(i);
             return "ok";
@@ -562,22 +562,8 @@ fn handle(app: *App, line: []const u8, out: []u8) []const u8 {
     } else if (eq(u8, cmd, "headset")) {
         // ヘッドホン・イヤホンの設定(ノイズ制御・音質・コーデックなど)を開く。番地を省くと、つながっている最初のもの
         const f = app.activeFrame() orelse return "error: caelestia レイアウトでのみ使えます";
-        var ob: [2048]u8 = undefined;
-        const s = @import("../platform/netdbus.zig").run(&.{ "bluetoothctl", "devices", "Audio" }, &ob) orelse return "error: BlueZ が応答しません";
-        var lines = std.mem.splitScalar(u8, s, '\n');
-        while (lines.next()) |l| {
-            // "Device AA:BB:CC:DD:EE:FF 名前"
-            if (!std.mem.startsWith(u8, l, "Device ") or l.len < 24) continue;
-            if (arg.len > 0 and !std.ascii.eqlIgnoreCase(arg, l[7..24])) continue;
-            f.showHeadset(l[7..24], std.mem.trim(u8, l[24..], " "));
-            return "ok";
-        }
-        return "error: つながっているヘッドホン・イヤホンがありません";
-    } else if (eq(u8, cmd, "debug-headset")) {
-        // 試験用(AME_DEBUG のときだけ): つながっていない番地でも設定の画面を開く
-        if (std.posix.getenv("AME_DEBUG") == null) return "error: AME_DEBUG が必要です";
-        const f = app.activeFrame() orelse return "error";
-        f.showHeadset(arg, std.mem.trim(u8, rest[@min(rest.len, arg.len)..], " "));
+        if (arg.len != 0 and arg.len != 17) return "error: headset [番地]";
+        f.showHeadset(arg);
     } else if (eq(u8, cmd, "face")) {
         // 顔認証(ロック画面で顔を見てロックを外す)の登録・削除・状態
         const fa = @import("../face/unlock.zig");

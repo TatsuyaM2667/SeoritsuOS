@@ -130,7 +130,7 @@ River 0.3 のセッションでも、シェル部分(ドロワー・壁紙・ラ
 - **明るさ・音量・電源プロファイルを覚える**: 最後に変えた明るさ(`amaterasu`)・音量と消音(`ame-uzume`)・電源プロファイル(`ame-tajikara`)を、ログインのたびに戻す(カーネルは再起動のたびに明るさをファームウェアの値に戻し、音量は出力の機器ごとに別になるため)
 - **スリープのあとに AirPods をつなぎ直す**: スリープの前につながっていたイヤホン・スピーカーを、戻るとすぐつなぎ直して音の出力先にも戻す(`airpods { reconnect-after-sleep off }` で止める)
 - **AirPods をつないだときのカード**: iPhone / iPad のように画面の下からカードが上がり、左右とケースの電池の残りを見せる(`airpods { popup off }` で通知に戻す)
-- **ヘッドホン・イヤホンの設定**(Bluetooth の一覧の歯車・`ame-ctl headset`。Linux のみ): 電池、いま本当に使っているコーデックと周波数、コーデックの切り替え(LDAC・aptX・AAC・SBC)、LDAC の音質(自動 / 990 / 660 / 330 kbps)と周波数(96 kHz まで)。Nothing / CMF(CMF Headphone Pro など)はノイズ制御・イコライザ・空間オーディオ・ヘッドホンの側の LDAC・低遅延・2 台同時接続、AirPods はノイズ制御・会話の検知・音量の自動調整・片耳でのノイズキャンセリングも。変えたあとは読み直して、本当に変わったときだけ変わったと出す(機器が答えない項目は出ない)。「LDAC を使えるようにする」と周波数・音質の変更は `~/.config/wireplumber/wireplumber.conf.d/99-zz-ame-headset.conf` と `~/.config/pipewire/pipewire.conf.d/99-ame-headset.conf` に書く(元からある設定は変えない。「PC の音の設定を元に戻す」で消える)
+- **ヘッドホン・イヤホンの設定**(ダッシュボードの「ヘッドホン」タブ・Bluetooth の一覧の歯車・`ame-ctl headset`。Linux のみ): 真ん中にヘッドホンか AirPods の 3D の模型(ドラッグで回る。ノイズ制御や低遅延の状態で見た目が変わる)、左右に設定。「ハイレゾにする」を押すと、ヘッドホンの側の LDAC・PC の側の LDAC・96 kHz までを順に設定する(途中で音が 10 秒ほど切れるので 2 回押し。ダッシュボードを閉じても最後まで続ける)。通話用の音質(モノラル 8〜16 kHz)のままになっているときは「音楽用につなぎ直す」が出る。電池の残りと、いま本当に使っているコーデック・周波数も出る。設定できるもの: コーデックの切り替え(LDAC・aptX・AAC・SBC)、LDAC の音質(自動 / 990 / 660 / 330 kbps)と周波数(96 kHz まで)。Nothing / CMF(CMF Headphone Pro など)はノイズ制御・イコライザ・空間オーディオ(その機種にある種類だけ。CMF Headphone Pro はコンサートとシネマ)・ヘッドホンの側の LDAC・低遅延・2 台同時接続、AirPods はノイズ制御・会話の検知・音量の自動調整・片耳でのノイズキャンセリングも。変えたあとは読み直して、本当に変わったときだけ変わったと出す(機器が答えない項目は出ない)。「LDAC を使えるようにする」と周波数・音質の変更は `~/.config/wireplumber/wireplumber.conf.d/99-zz-ame-headset.conf` と `~/.config/pipewire/pipewire.conf.d/99-ame-headset.conf` に書く(元からある設定は変えない。「PC の音の設定を元に戻す」で消える)
 - **AirPods の頭の動き**(ユーティリティの「AirPods 操作」・`ame-ctl airpods toggle`・設定 `airpods { enabled on }`。Linux のみ): 頭を左右に振って戻すとワークスペース、上を向いて戻すとランチャー、下を向いて戻すとダッシュボード。AirPods 本来の操作もそのまま使える。AirPods が頭の向きを送るには Bluetooth の DeviceID を Apple(`bluetooth:004C:0000:0000`)にする必要がある
 - **ハンド操作**(ユーティリティの「ハンド操作」ボタン・`ame-ctl hand toggle`・設定 `hand { enabled on }`。既定はオフ): カメラに映った手の動きでカーソルと窓を操作します。クリック・ダブルクリック・右クリック・ドラッグ・スクロールまで手だけでできる。片手・両手のポーズをアプリの起動や操作に割り当てる設定画面つき(ランチャーの「ハンドのポーズ」)。自分で作ったポーズ(手の形そのもの)も登録できる。カーソルを使わず「ポーズでアプリ起動」だけにする「窓の操作」(クリックせず、つまんで窓を動かす・ワークスペース・メニュー)と「アプリ起動だけ」(ポーズでアプリを起動するだけ)の動き方もある(`hand { mode poses }`)
   - 指さすとカーソルが指先に付いて動き、窓のフォーカスも移る / **つまむ**と短くでクリック、つまんだまま動かすと窓をつかんで移動、**持ったまま手を近づける・遠ざけるとズーム** /
@@ -366,7 +366,7 @@ PATH=$PWD/zig-out/bin:$PATH AME_SESSION_NESTED=1 session/ame-session --river5
 設定パネルからのペアリングは、ブロック解除(rfkill)→ 電源 → ペアリング可 → エージェント(`NoInputNoOutput`)つきのペアリング → 信頼 → 接続 → 音の出力先の切り替え、の順に行います(BlueZ を D-Bus で直接。bluetoothctl は使いません。`src/platform/netdbus.zig`)。認証に失敗したら一度ペアリングを消してやり直します。
 つながったのに音が出ないときは、パネルに理由が出ます(`ame-uzume` が無い、PipeWire が動いていない、Bluetooth の音声のプラグインが無い: Arch は `pipewire-audio`)。
 
-音が電話のようにガサガサになるのは、アプリがマイクを開いた瞬間に通話用(HFP、モノラル 16kHz)に切り替わるためです。設定パネルから接続すると、この自動切り替えを止めます(`wpctl settings --save bluetooth.autoswitch-to-headset-profile false`)。通話でイヤホンのマイクを使うときは、音量のポップアウトで入力をイヤホンに切り替えてください。
+音が電話のようにガサガサになるのは、アプリがマイクを開いた瞬間に通話用(HFP、モノラル 16kHz)に切り替わるためです。設定パネルから接続すると、この自動切り替えを止めます(`wpctl settings --save bluetooth.autoswitch-to-headset-profile false`)。通話でイヤホンのマイクを使うときは、音量のポップアウトで入力をイヤホンに切り替えてください。それでも戻らないとき(つないだまま WirePlumber を再起動したあとなど)は、ダッシュボードの「ヘッドホン」タブの「音楽用につなぎ直す」を押すか、いちど切断してつなぎ直してください。
 
 ## キー操作(River 0.5 セッション)
 
@@ -484,7 +484,7 @@ cp /usr/local/share/ame-shell/examples/autostart ~/.config/ame-shell/autostart  
 
 ```
 ame-ctl launcher toggle|open [検索語]|close
-ame-ctl dashboard toggle|open|close|dashboard|media|performance|workspaces
+ame-ctl dashboard toggle|open|close|dashboard|media|performance|workspaces|headset
 ame-ctl network | bluetooth | wallpaper-picker | session | sidebar | utilities | close-all
 ame-ctl volume up|down|mute|<0-100>      ame-ctl brightness up|down
 ame-ctl wallpaper aurora|rain|<画像・GIF・動画のパス>
@@ -494,7 +494,7 @@ ame-ctl screenshot region|full|clip      ame-ctl avatar pick
 ame-ctl media play-pause|next|previous    ame-ctl net wifi|saved|radio|ssid|bt|bt-devices
 ame-ctl hand on|off|toggle|status        (ハンド操作)
 ame-ctl airpods on|off|toggle|status     (AirPods の頭の動きで操作)
-ame-ctl headset [番地]                   (つながっているヘッドホン・イヤホンの設定を開く)
+ame-ctl headset [番地]                   (ダッシュボードの「ヘッドホン」タブを開く)
 ame-ctl face enroll|clear|status        (顔認証: 顔を登録・消す)
 ame-ctl widget music <隅|on|off>       (ホーム画面の曲のウィジェット: top-left / top-right / bottom-left / bottom-right)
 ame-ctl lock [now] | reload | widgets reload | stats | restart | quit

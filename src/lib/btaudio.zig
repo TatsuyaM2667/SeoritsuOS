@@ -92,6 +92,17 @@ pub const Audio = struct {
         }
     }
 
+    /// 音楽用(A2DP)で鳴らせる状態か。false = 通話用(HFP)か、まだ現れていない
+    pub fn music(self: *const Audio) bool {
+        return self.node != null and std.mem.startsWith(u8, self.active_name.get(), "a2dp");
+    }
+
+    /// 音楽用のうち一番良いもの(CODECS の並びで先のもの)
+    pub fn best(self: *const Audio) ?u32 {
+        for (CODECS) |c| for (self.profiles[0..self.n]) |*p| if (std.mem.eql(u8, p.codec.get(), c[1])) return p.index;
+        return if (self.n > 0) self.profiles[0].index else null;
+    }
+
     fn noNode(self: *Audio) void {
         self.node = null;
         self.codec.len = 0;
@@ -275,6 +286,12 @@ test "pw-dump からコーデック・周波数・音質を読む" {
     try testing.expectEqual(@as(?i64, -1), au.quality);
     try testing.expect(au.running);
     try testing.expectEqualStrings("[ 48000 ]", au.allowed[0..au.allowed_len]);
+    try testing.expect(au.music() and au.best() == 1);
+    // 通話用だけが残った(音楽用のプロファイルが 1 つもない)
+    var hfp = au;
+    hfp.n = 0;
+    hfp.active_name.set("headset-head-unit");
+    try testing.expect(!hfp.music() and hfp.best() == null);
     // 出力が消えてから、機器も消える
     au.apply(testing.allocator, "[ {\"id\":81,\"info\":null} ]");
     try testing.expect(au.node == null and au.codec.len == 0 and au.dev == 70);

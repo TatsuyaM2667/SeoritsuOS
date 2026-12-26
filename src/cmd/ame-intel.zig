@@ -662,9 +662,12 @@ fn line(a: std.mem.Allocator, v: anytype) !void {
 }
 
 fn fetch(a: std.mem.Allocator, url: []const u8, max: usize) ![]u8 {
-    const r = try std.process.Child.run(.{ .allocator = a, .argv = &.{ "ame-yatagarasu", "-s", "-L", "-f", "--compressed", "--max-time", "40", "-A", UA, url }, .max_output_bytes = max });
+    // page_allocator で呼ばれることがあるので、そのまま渡さない(download と同じ理由)
+    var ar = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer ar.deinit();
+    const r = try std.process.Child.run(.{ .allocator = ar.allocator(), .argv = &.{ "ame-yatagarasu", "-s", "-L", "-f", "--compressed", "--max-time", "40", "-A", UA, url }, .max_output_bytes = max });
     if (r.term != .Exited or r.term.Exited != 0) return error.FetchFailed;
-    return r.stdout;
+    return a.dupe(u8, r.stdout);
 }
 
 /// キャッシュの名前(URL のハッシュ + 拡張子)

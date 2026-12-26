@@ -1,4 +1,4 @@
-// ダッシュボード(上の縁から生えるドロワー)。タブ: ダッシュボード / メディア / パフォーマンス / ワークスペース。
+// ダッシュボード(上の縁から生えるドロワー)。タブ: ダッシュボード / メディア / パフォーマンス / ワークスペース / ヘッドホン(headset.zig)。
 // タブを切り替えるとドロワー自体の大きさがスプリングで変わり、中身はクロスフェードする。
 const std = @import("std");
 const c = @import("../c.zig");
@@ -13,6 +13,7 @@ const barmod = @import("../desktop/bar.zig");
 const data = @import("data.zig");
 const agenda = @import("agenda.zig");
 const mailcard = @import("mailcard.zig");
+const headset = @import("headset.zig");
 const abi = @import("../widget/widget_abi.zig");
 const Frame = @import("frame.zig").Frame;
 const loop = @import("../platform/loop.zig");
@@ -31,9 +32,12 @@ const tabs = [_]struct { icon: []const u8, label: []const u8 }{
     .{ .icon = "\u{F075A}", .label = "メディア" },
     .{ .icon = "\u{F04C5}", .label = "パフォーマンス" },
     .{ .icon = "\u{F0570}", .label = "ワークスペース" },
+    .{ .icon = "\u{F02CB}", .label = "ヘッドホン" },
 };
+/// ヘッドホンのタブの番号
+pub const HEADSET: usize = 4;
 
-const Btn = enum(u8) { none, tab0, tab1, tab2, tab3, prev, play, next, big_prev, big_play, big_next, ws0, shuffle, loop, avatar, mail };
+const Btn = enum(u8) { none, tab0, tab1, tab2, tab3, tab4, prev, play, next, big_prev, big_play, big_next, ws0, shuffle, loop, avatar, mail };
 
 pub const View = struct {
     tab: usize = 0,
@@ -64,6 +68,7 @@ pub const View = struct {
     /// これからの行の見え方(スクロール中だけ 1)
     lyr_future: Spring = Spring.init(0, 0.3, 1.0),
     lyr_hover: ?usize = null,
+    hs: headset.State = .{},
     // カレンダー(WASM)の配置(入力の転送用)
     cal_rect: [4]f32 = .{ 0, 0, 0, 0 },
     btn_rects: [16][4]f32 = undefined,
@@ -81,6 +86,10 @@ pub fn size(f: *Frame) [2]f32 {
         // メディアは横に広いので、画面に収まる幅に抑える(中身は幅に合わせて配置する)
         1 => .{ @min(1180, f.W - f.BW() - f.T() - 2 * f.R() - 30), TAB_H + 380 + PAD },
         2 => .{ @min(1040, f.W - f.BW() - f.T() - 2 * f.R() - 30), TAB_H + 330 + PAD },
+        HEADSET => blk: {
+            const s = headset.size(f);
+            break :blk .{ s[0], TAB_H + s[1] };
+        },
         // ワークスペース: ほかのタブと同じ幅に(狭いとタブもタイルも押しづらかった)
         else => .{ 900, TAB_H + 3 * WS_TILE_H + 2 * WS_GAP + PAD * 2 },
     };
@@ -117,6 +126,10 @@ pub fn draw(f: *Frame, cv: *gfx.Canvas, dt: f32) bool {
     const txt = theme.text(app);
     const sub = theme.subtext(app);
 
+    // ヘッドホンの道具は、そのタブを見ている間だけ動かす
+    const want_hs = v.tab == HEADSET and f.dash.open;
+    if (want_hs and !v.hs.open) headset.show(f, &v.hs) else if (!want_hs and v.hs.open) headset.stop(&v.hs);
+
     // ---- タブ(下線のインジケータは 2 本のスプリングで伸びながら移動) ----
     const tw = w / @as(f32, @floatFromInt(tabs.len));
     for (tabs, 0..) |t, i| {
@@ -144,6 +157,7 @@ pub fn draw(f: *Frame, cv: *gfx.Canvas, dt: f32) bool {
         0 => drawDash(f, cv, dt, w),
         1 => drawMedia(f, cv, dt, w),
         2 => drawPerf(f, cv, dt, w),
+        HEADSET => headset.draw(f, cv, w, f.dash.h.x - TAB_H, dt),
         else => drawWorkspaces(f, cv, dt, w),
     };
     cv.restore();
@@ -999,6 +1013,11 @@ pub fn pointer(f: *Frame, ev: surface.PointerEvent, lx: f32, ly: f32) bool {
             return true;
         };
     }
+    if (v.tab == HEADSET) {
+        var e = ev;
+        if (ly < TAB_H and ev.kind != .release) e.kind = .leave;
+        if (headset.pointer(f, e, lx, ly - TAB_H, f.dash.w.x, f.dash.h.x - TAB_H)) redraw = true;
+    }
     // ワークスペースのタイル
     if (v.tab == 3) {
         const w = f.dash.w.x;
@@ -1017,7 +1036,7 @@ pub fn pointer(f: *Frame, ev: surface.PointerEvent, lx: f32, ly: f32) bool {
     }
     if (ev.kind == .press) {
         switch (hov) {
-            .tab0, .tab1, .tab2, .tab3 => {
+            .tab0, .tab1, .tab2, .tab3, .tab4 => {
                 const t: usize = @intFromEnum(hov) - 1;
                 if (t != v.tab) {
                     v.tab = t;

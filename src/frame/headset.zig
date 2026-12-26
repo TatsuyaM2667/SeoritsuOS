@@ -1,9 +1,12 @@
-// ヘッドホン・イヤホンの設定(Bluetooth の一覧の歯車から開く。ネットワーク設定パネルの中に出る)。
+// ダッシュボードの「ヘッドホン」タブ。中央に 3D のモデル(headphones3d.zig)、左右に設定を並べる。
 //   電池・ノイズ制御・音質(コーデック / LDAC の音質 / 周波数)・イコライザ・空間オーディオ・そのほかの切り替え
+//   「ハイレゾにする」は、LDAC で 96 kHz になるまでの手順を順に進める(hiresNext)
 //
 // 機器や PipeWire とのやりとりは ame-headset(src/cmd/ame-headset.zig)がする。ここは開いている間だけそれを動かし、
 // 1 行ずつ届く状態を描き、押されたら命令を 1 行書く。機器が答えない項目は出さない。
+// つながっている機器の一覧は、Bluetooth のパネル(netpanel.zig)が BlueZ から読んだものを使う(sync)。
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("../c.zig");
 const anim = @import("../gfx/anim.zig");
 const Spring = anim.Spring;
@@ -13,13 +16,15 @@ const theme = @import("../gfx/theme.zig");
 const surface = @import("../core/surface.zig");
 const sys = @import("../platform/sys.zig");
 const loop = @import("../platform/loop.zig");
+const netpanel = @import("netpanel.zig");
+const model3d = @import("headphones3d.zig");
 const Frame = @import("frame.zig").Frame;
 
-const M: f32 = 18; // 左右の余白
-const FOOT: f32 = 44;
+const M: f32 = 14; // 札の中の左右の余白
+const PAD: f32 = 14;
+const GAP: f32 = 10;
 const ARM_MS = 4000;
 const white = Color.hex(0xffffff);
-
 const Battery = struct { level: ?u8 = null, charging: bool = false };
 const Profile = struct { index: u32, codec: []const u8 };
 
@@ -30,7 +35,10 @@ const Info = struct {
     battery: [4]Battery = .{.{}} ** 4,
     anc: ?u8 = null,
     eq: ?u8 = null,
+    eq_cmf: bool = false,
     spatial: ?u8 = null,
+    /// 選べる空間オーディオ(src/lib/nothing.zig の State.spatial)
+    spatial_modes: []const u16 = &.{},
     ldac: ?u8 = null,
     latency: ?u8 = null,
     dual: ?u8 = null,
@@ -54,25 +62,46 @@ const Info = struct {
     err: bool = false,
 };
 
-/// 押したときの命令(名前がそのまま ame-headset への命令。_ は - にして送る)。back だけはここで処理する
-const Cmd = enum { back, anc, eq, spatial, ldac, latency, dual, conversation, adaptive_volume, one_bud, codec, quality, conf, unconf };
+/// 押したときの命令(名前がそのまま ame-headset への命令。_ は - にして送る)。connect から後ろはここで処理する
+const Cmd = enum { anc, eq, spatial, ldac, latency, dual, conversation, adaptive_volume, one_bud, codec, quality, conf, unconf, relink, connect, bluetooth, hires };
 const Act = struct {
     cmd: Cmd,
     v: i64 = 0,
     /// 音や接続がしばらく切れるので、2 回押してもらう
     fn confirm(self: Act) bool {
         return switch (self.cmd) {
-            .ldac, .conf, .unconf => true,
+            .ldac, .conf, .unconf, .relink, .hires => true,
             else => false,
         };
+    }
+};
+
+/// 登録済みのイヤホン・スピーカー
+const Dev = struct {
+    mac: [17]u8 = undefined,
+    name_buf: [64]u8 = undefined,
+    name_len: usize = 0,
+    connected: bool = false,
+    fn name(self: *const Dev) []const u8 {
+        return self.name_buf[0..self.name_len];
     }
 };
 
 pub const State = struct {
     open: bool = false,
     frame: ?*Frame = null,
-    name_buf: [64]u8 = undefined,
-    name_len: usize = 0,
+    /// BlueZ の一覧を 1 度は受け取った
+    loaded: bool = false,
+    devs: [4]Dev = [_]Dev{.{}} ** 4,
+    n_devs: usize = 0,
+    /// 設定しているもの(無ければ、つながっていない)
+    cur: ?Dev = null,
+    /// 先に選ぶもの(歯車・ame-ctl headset <番地>)
+    prefer: ?[17]u8 = null,
+    /// つなぎに行っているもの(devs の番号)
+    joining: ?usize = null,
+    /// 切れたが、変えている途中(ヘッドホンの再起動など)なので待っている
+    gone: bool = false,
     // ame-headset
     fd: c_int = -1,
     in_fd: c_int = -1,
@@ -87,16 +116,23 @@ pub const State = struct {
     hover: ?Act = null,
     armed: ?Act = null,
     armed_ms: u64 = 0,
-    scroll: f32 = 0,
-    content_h: f32 = 240,
+    content_h: f32 = MIN_H,
     /// ノイズキャンセリングを入れ直すときの強さ
     nc_level: u8 = 1,
-    in_s: Spring = Spring.init(0, 0.32, 0.86),
+    /// 「ハイレゾにする」の途中: 最後に送った手順と、送った時刻
+    hires: bool = false,
+    hires_last: ?Act = null,
+    hires_ms: u64 = 0,
+    hires_err: []const u8 = "",
+    model: model3d.Model = .{},
+    /// モデルの場所(ドラッグの当たり判定)
+    model_rect: [4]f32 = .{ 0, 0, 0, 0 },
     fill: Spring = Spring.init(0, 0.6, 0.9),
     /// ボタンごとの色の移り変わり(番号は springFor)
     on_s: [N_SPRINGS]Spring = [_]Spring{Spring.init(0, 0.24, 0.8)} ** N_SPRINGS,
 };
 
+const MIN_H: f32 = 440;
 const N_SPRINGS = @typeInfo(Cmd).Enum.fields.len * 11;
 
 /// 並びが増減しても同じボタンに同じバネを使う(11 で割ると、周波数の 4 つも重ならない)
@@ -104,16 +140,113 @@ fn springFor(st: *State, cmd: Cmd, v: i64) *Spring {
     return &st.on_s[@as(usize, @intFromEnum(cmd)) * 11 + @as(usize, @intCast(@mod(v + 1, 11)))];
 }
 
-pub fn start(f: *Frame, st: *State, mac: []const u8, name: []const u8) void {
-    stop(st);
-    if (mac.len != 17) return;
-    st.* = .{ .open = true, .frame = f };
-    st.in_s.set(1);
+// ---------------------------------------------------------------------------
+// 開く・閉じる・機器を選ぶ
+// ---------------------------------------------------------------------------
+
+/// タブが見えたとき
+pub fn show(f: *Frame, st: *State) void {
+    if (st.fd >= 0) {
+        // 閉じたあとも手順を続けていた: そのまま見せる
+        st.open = true;
+        return netpanel.refreshBt(&f.netv);
+    }
+    const prefer = st.prefer;
+    detach(st);
+    st.* = .{ .open = true, .frame = f, .prefer = prefer };
+    f.netv.frame = f;
+    if (builtin.os.tag == .freebsd) st.loaded = true else netpanel.refreshBt(&f.netv);
+}
+
+/// タブを離れたとき・ダッシュボードを閉じたとき。ame-headset だけ終わらせ、表示は残す(閉じる動きの間も見えるので)。
+/// ダッシュボードはマウスを外すだけで閉じるので、変えている途中なら、終わるまで続ける(onRead が終わらせる)
+pub fn stop(st: *State) void {
+    if (!st.open) return;
+    st.open = false;
+    st.prefer = null;
+    if (!working(st)) closeWorker(st);
+}
+
+/// 枠を壊す前に
+pub fn deinit(st: *State) void {
+    st.open = false;
+    detach(st);
+}
+
+/// 次に開くときに選ぶ機器(17 文字の番地でなければ、つながっている最初のもの)
+pub fn select(f: *Frame, st: *State, mac: []const u8) void {
+    st.prefer = if (mac.len == 17) mac[0..17].* else null;
+    if (st.open) sync(f);
+}
+
+fn detach(st: *State) void {
+    closeWorker(st);
+    if (st.parsed) |p| p.deinit();
+    st.parsed = null;
+    st.cur = null;
+    st.dead = false;
+    st.gone = false;
+    st.hires = false;
+    st.armed = null;
+    st.hires_err = "";
+    st.fill.snap(0);
+}
+
+/// 変えている途中か(この間は、機器が切れても待つ)
+fn working(st: *const State) bool {
+    return st.hires or (if (st.parsed) |*p| p.value.busy else false);
+}
+
+/// BlueZ の一覧が新しくなった(netpanel.zig から): つながっているものに合わせる
+pub fn sync(f: *Frame) void {
+    const st = &f.dashv.hs;
+    if (!st.open) return;
+    st.loaded = true;
+    st.joining = null;
+    st.n_devs = 0;
+    var pick: ?Dev = null;
+    for (f.netv.devs[0..f.netv.n_devs]) |*d| {
+        if (!d.audio) continue;
+        var x = Dev{ .mac = d.mac, .name_len = d.name_len, .connected = d.connected };
+        @memcpy(x.name_buf[0..x.name_len], d.name_buf[0..d.name_len]);
+        if (st.n_devs < st.devs.len) {
+            st.devs[st.n_devs] = x;
+            st.n_devs += 1;
+        }
+        if (!d.connected) continue;
+        const rank = struct {
+            fn of(s: *const State, m: *const [17]u8) u8 {
+                if (s.prefer) |p| if (std.ascii.eqlIgnoreCase(&p, m)) return 2;
+                if (s.cur) |q| if (std.mem.eql(u8, &q.mac, m)) return 1;
+                return 0;
+            }
+        }.of;
+        if (pick == null or rank(st, &x.mac) > rank(st, &pick.?.mac)) pick = x;
+    }
+    f.schedule();
+    st.gone = false;
+    if (st.cur) |q| {
+        if (pick) |p| if (std.mem.eql(u8, &p.mac, &q.mac)) return;
+        // ヘッドホンの再起動などで切れただけなら、戻るのを待つ(終わったら onRead が選び直す)
+        var still = false;
+        for (st.devs[0..st.n_devs]) |*d| if (d.connected and std.mem.eql(u8, &d.mac, &q.mac)) {
+            still = true;
+        };
+        if (!still and working(st)) {
+            st.gone = true;
+            return;
+        }
+    }
+    detach(st);
+    if (pick) |p| attach(f, st, p);
+}
+
+fn attach(f: *Frame, st: *State, d: Dev) void {
+    st.cur = d;
     st.fill.set(1);
-    st.name_len = @min(name.len, st.name_buf.len);
-    @memcpy(st.name_buf[0..st.name_len], name[0..st.name_len]);
+    st.model.wake();
     var mz: [18]u8 = undefined;
-    const m = std.fmt.bufPrintZ(&mz, "{s}", .{mac}) catch return;
+    const m = std.fmt.bufPrintZ(&mz, "{s}", .{d.mac}) catch return;
     const fd = sys.spawnDuplex(&.{ "ame-headset", "watch", m.ptr }, &.{}, &st.in_fd, &st.pid) orelse {
         st.dead = true;
         return;
@@ -127,15 +260,6 @@ pub fn start(f: *Frame, st: *State, mac: []const u8, name: []const u8) void {
     };
     st.fd = fd;
 }
-
-/// 閉じる(ame-headset も終わらせる)
-pub fn stop(st: *State) void {
-    st.open = false;
-    closeWorker(st);
-    if (st.parsed) |p| p.deinit();
-    st.parsed = null;
-}
-
 fn closeWorker(st: *State) void {
     if (st.fd < 0) return;
     if (st.frame) |f| f.app.loop.remove(st.fd);
@@ -153,13 +277,18 @@ fn onRead(ctx: *anyopaque, fd: c_int, _: u32) void {
         if (n < 0 and std.posix.errno(n) == .AGAIN) return;
         closeWorker(st);
         st.dead = true;
+        st.hires = false;
         f.schedule();
         return;
     }
     st.len += @intCast(n);
     while (std.mem.indexOfScalar(u8, st.buf[0..st.len], '\n')) |e| {
         if (std.json.parseFromSlice(Info, std.heap.c_allocator, st.buf[0..e], .{ .ignore_unknown_fields = true, .allocate = .alloc_always })) |p| {
-            if (st.parsed) |old| old.deinit();
+            // ノイズ制御が変わったら、モデルの波も見せる
+            if (st.parsed) |old| {
+                if (!std.meta.eql(old.value.anc, p.value.anc)) st.model.wake();
+                old.deinit();
+            }
             st.parsed = p;
             if (p.value.kind == .nothing) if (p.value.anc) |a| if (a >= 1 and a <= 4) {
                 st.nc_level = a;
@@ -169,6 +298,9 @@ fn onRead(ctx: *anyopaque, fd: c_int, _: u32) void {
         st.len -= e + 1;
     }
     if (st.len == st.buf.len) st.len = 0;
+    hiresStep(st);
+    if (!st.open) return if (!working(st)) closeWorker(st);
+    if (st.gone and !working(st)) sync(f);
     f.schedule();
 }
 
@@ -185,26 +317,102 @@ fn armed(st: *const State, a: Act) bool {
 }
 
 // ---------------------------------------------------------------------------
+// ハイレゾ(LDAC・96 kHz)にする
+// ---------------------------------------------------------------------------
+
+const HIRES_RATE = 96000;
+
+/// LDAC の番号(無ければ null)
+fn ldacProfile(in: *const Info) ?u32 {
+    for (in.profiles) |p| if (std.mem.eql(u8, p.codec, "LDAC")) return p.index;
+    return null;
+}
+
+fn isHires(in: *const Info) bool {
+    return !in.call and std.mem.eql(u8, in.codec, "LDAC") and in.rate > 48000;
+}
+
+/// 次にすること。null は、もうすることが無い(できあがったか、この機種ではできない)
+fn hiresNext(in: *const Info) ?Act {
+    if (callOnly(in)) return .{ .cmd = .relink };
+    if (in.kind == .airpods) return null;
+    if (in.ldac) |on| if (on == 0) return .{ .cmd = .ldac, .v = 1 };
+    const idx = ldacProfile(in) orelse return if (in.blocked) .{ .cmd = .conf, .v = HIRES_RATE } else null;
+    if (in.conf_rate != HIRES_RATE) return .{ .cmd = .conf, .v = HIRES_RATE };
+    if (in.active != idx) return .{ .cmd = .codec, .v = idx };
+    return null;
+}
+
+/// 状態が届くたびに、前の手順が済んでいれば次を送る。同じ手順は 2 度送らない
+fn hiresStep(st: *State) void {
+    if (!st.hires) return;
+    const in = if (st.parsed) |*p| &p.value else return;
+    if (in.err) return hiresEnd(st, ""); // 理由は ame-headset の知らせに出ている
+    const late = loop.nowMs() -| st.hires_ms > 60_000;
+    // 再起動の途中(話せない・音の機器がまだ無い)は待つ
+    if (in.busy or in.switching or (in.profiles.len == 0 and !callOnly(in)) or (in.kind == .nothing and in.link != .up))
+        return if (late) hiresEnd(st, "時間がかかりすぎたので、やめました。つなぎ直してから、もう一度試してください") else {};
+    const next = hiresNext(in) orelse return hiresEnd(st, if (ldacProfile(in) == null) "LDAC が現れません。いちど切断して、つなぎ直してください" else "");
+    if (st.hires_last) |l| if (std.meta.eql(l, next))
+        return if (late) hiresEnd(st, "先へ進めませんでした。つなぎ直してから、もう一度試してください") else {};
+    st.hires_last = next;
+    st.hires_ms = loop.nowMs();
+    send(st, next);
+}
+
+fn hiresEnd(st: *State, why: []const u8) void {
+    st.hires = false;
+    st.hires_last = null;
+    st.hires_err = why;
+}
+
+test "ハイレゾにする手順は、LDAC の入 → PC の設定 → 切り替え の順に進む" {
+    const T = std.testing;
+    const aac = [_]Profile{.{ .index = 1, .codec = "AAC" }};
+    const both = [_]Profile{ .{ .index = 1, .codec = "LDAC" }, .{ .index = 2, .codec = "AAC" } };
+    var in = Info{ .kind = .nothing, .ldac = 0, .blocked = true, .profiles = &aac, .active = 1, .codec = "AAC", .rate = 48000 };
+    try T.expectEqual(Act{ .cmd = .ldac, .v = 1 }, hiresNext(&in).?);
+    in.ldac = 1;
+    try T.expectEqual(Act{ .cmd = .conf, .v = 96000 }, hiresNext(&in).?);
+    in.blocked = false;
+    in.conf_rate = 96000;
+    in.profiles = &both;
+    in.active = 2;
+    try T.expectEqual(Act{ .cmd = .codec, .v = 1 }, hiresNext(&in).?);
+    in.active = 1;
+    in.codec = "LDAC";
+    in.rate = 96000;
+    try T.expect(hiresNext(&in) == null and isHires(&in));
+    // LDAC が無い機種と AirPods では、何もしない
+    in = .{ .kind = .other, .profiles = &aac };
+    try T.expect(hiresNext(&in) == null);
+    in = .{ .kind = .airpods, .blocked = true, .profiles = &aac };
+    try T.expect(hiresNext(&in) == null);
+    // 通話用のままになっているときは、先に音楽用へつなぎ直す
+    in = .{ .kind = .nothing, .ldac = 1, .call = true, .codec = "cvsd", .rate = 8000 };
+    try T.expectEqual(Act{ .cmd = .relink }, hiresNext(&in).?);
+}
+
+// ---------------------------------------------------------------------------
 // 並べ方(描くときも、押した場所を調べるときも、高さを測るときも同じものを通す)
 // ---------------------------------------------------------------------------
 
+/// 縦に並べる 1 列。座標は列の左上から
 const Ui = struct {
     cv: ?*gfx.Canvas,
     f: *Frame,
     st: *State,
     w: f32,
-    y: f32,
+    y: f32 = 4,
     dt: f32 = 0,
-    /// 調べる場所(cv が null のとき)
-    at: [2]f32 = .{ -1, -1 },
-    /// 見えている範囲(はみ出したところは押せない)
-    top: f32 = 0,
-    bottom: f32 = 1e9,
+    /// マウス(押したものを調べるときも同じ)
+    mouse: [2]f32 = .{ -1, -1 },
     hit: ?Act = null,
     moving: bool = false,
 
-    fn inside(self: *const Ui, p: [2]f32, x: f32, y: f32, w: f32, h: f32) bool {
-        return p[1] >= self.top and p[1] < self.bottom and p[0] >= x and p[0] < x + w and p[1] >= y and p[1] < y + h;
+    fn inside(self: *const Ui, x: f32, y: f32, w: f32, h: f32) bool {
+        const p = self.mouse;
+        return p[0] >= x and p[0] < x + w and p[1] >= y and p[1] < y + h;
     }
 
     fn txt(self: *Ui, x: f32, y: f32, size_: f32, col: Color, s: []const u8, o: gfx.TextOpts) void {
@@ -216,41 +424,46 @@ const Ui = struct {
     }
 
     fn section(self: *Ui, s: []const u8, note: []const u8) void {
-        self.y += 14;
-        self.txt(M + 4, self.y + 14, 13, theme.text(self.f.app), s, .{ .bold = true });
-        if (note.len > 0) self.txt(self.w - M - 4, self.y + 14, 11.5, self.sub(), note, .{ .alignment = .right, .max_w = self.w - 170 });
+        self.y += 12;
+        self.txt(M + 2, self.y + 14, 13, theme.text(self.f.app), s, .{ .bold = true });
+        if (note.len > 0) self.txt(self.w - M - 2, self.y + 14, 11, self.sub(), note, .{ .alignment = .right, .max_w = self.w - 130 });
         self.y += 24;
     }
 
+    fn label(self: *Ui, s: []const u8) void {
+        self.txt(M + 2, self.y + 13, 11, self.sub(), s, .{ .max_w = self.w - M * 2 });
+        self.y += 20;
+    }
+
     fn wrapped(self: *Ui, s: []const u8, lines: usize) void {
-        if (self.cv) |cv| cv.textWrap(M + 4, self.y + 13, 12, self.sub(), s, self.w - M * 2 - 8, lines, 17);
-        self.y += @as(f32, @floatFromInt(lines)) * 17 + 6;
+        if (self.cv) |cv| cv.textWrap(M + 2, self.y + 13, 11.5, self.sub(), s, self.w - M * 2 - 4, lines, 16);
+        self.y += @as(f32, @floatFromInt(lines)) * 16 + 6;
     }
 
     /// 選ぶボタン 1 つ。on は今の値、live = false は押せない(薄く)
-    fn button(self: *Ui, x: f32, y: f32, w: f32, h: f32, icon: []const u8, label: []const u8, on: bool, live: bool, act: Act) void {
-        if (live and self.inside(self.at, x, y, w, h)) self.hit = act;
+    fn button(self: *Ui, x: f32, y: f32, w: f32, h: f32, o: Opt, live: bool) void {
+        const over = live and self.inside(x, y, w, h);
+        if (over) self.hit = o.act;
         const cv = self.cv orelse return;
-        const s = springFor(self.st, act.cmd, act.v);
-        s.set(if (on) 1 else 0);
+        const s = springFor(self.st, o.act.cmd, o.act.v);
+        s.set(if (o.on) 1 else 0);
         if (s.step(self.dt)) self.moving = true;
         const app = self.f.app;
         const acc = theme.accent(app);
-        const arm = armed(self.st, act);
-        const hv: f32 = if (live and self.inside(self.st.mouse, x, y, w, h)) 1 else 0;
+        const arm = armed(self.st, o.act);
         const k = std.math.clamp(s.x, 0, 1);
         cv.save();
         defer cv.restore();
         if (!live) cv.opacity(0.45);
         const r: f32 = if (h > 40) 14 else h / 2;
-        cv.rect(x, y, w, h, r, white.alpha(0.06 + 0.06 * hv));
+        cv.rect(x, y, w, h, r, white.alpha(if (over) 0.12 else 0.06));
         if (arm) cv.rect(x, y, w, h, r, theme.danger(app).alpha(0.75)) else if (k > 0.01) cv.rectGrad(x, y, w, h, r, acc.lighten(0.3).alpha(k), acc.alpha(k));
         const col = if (arm) white else Color.mix(theme.text(app), Color.hex(0x08101e), k);
-        const l = if (arm) "もう一度押す" else label;
-        if (icon.len > 0) {
-            _ = cv.text(x + w / 2, y + 26, 19, col, icon, .{ .alignment = .center });
-            _ = cv.text(x + w / 2, y + h - 11, 11.5, col, l, .{ .bold = on, .alignment = .center, .max_w = w - 8 });
-        } else _ = cv.text(x + w / 2, y + h / 2 + 4.5, 12.5, col, l, .{ .bold = on, .alignment = .center, .max_w = w - 8 });
+        const l = if (!arm) o.label else if (w > 200) "もう一度押すと、音が 10 秒ほど切れます" else "もう一度";
+        if (o.icon.len > 0) {
+            _ = cv.text(x + w / 2, y + 26, 19, col, o.icon, .{ .alignment = .center });
+            _ = cv.text(x + w / 2, y + h - 11, 11, col, l, .{ .bold = o.on, .alignment = .center, .max_w = w - 6 });
+        } else _ = cv.text(x + w / 2, y + h / 2 + 4.5, 12, col, l, .{ .bold = o.on, .alignment = .center, .max_w = w - 8 });
     }
 
     const Opt = struct { icon: []const u8 = "", label: []const u8, on: bool = false, act: Act };
@@ -263,128 +476,80 @@ const Ui = struct {
         for (opts, 0..) |o, i| {
             const x = M + @as(f32, @floatFromInt(i % per)) * (bw + gap);
             const y = self.y + @as(f32, @floatFromInt(i / per)) * (h + gap);
-            self.button(x, y, bw, h, o.icon, o.label, o.on, live, o.act);
+            self.button(x, y, bw, h, o, live);
         }
         self.y += @as(f32, @floatFromInt((opts.len + per - 1) / per)) * (h + gap);
     }
 
-    /// 入・切のスイッチの行
-    fn toggle(self: *Ui, label: []const u8, note: []const u8, v: ?u8, live: bool, cmd: Cmd) void {
+    /// 入・切のスイッチの行(機器が答えない項目は出さない)
+    fn toggle(self: *Ui, name: []const u8, note: []const u8, v: ?u8, live: bool, cmd: Cmd) void {
         const on = (v orelse return) == 1;
         const act = Act{ .cmd = cmd, .v = if (on) 0 else 1 };
-        const h: f32 = 46;
+        const h: f32 = 44;
         const y = self.y;
+        const w = self.w - M * 2;
         self.y += h + 6;
-        if (live and self.inside(self.at, M, y, self.w - M * 2, h)) self.hit = act;
+        const over = live and self.inside(M, y, w, h);
+        if (over) self.hit = act;
         const cv = self.cv orelse return;
         const s = springFor(self.st, cmd, 0);
         s.set(if (on) 1 else 0);
         if (s.step(self.dt)) self.moving = true;
         const app = self.f.app;
         const arm = armed(self.st, act);
-        const hv: f32 = if (live and self.inside(self.st.mouse, M, y, self.w - M * 2, h)) 1 else 0;
         cv.save();
         defer cv.restore();
         if (!live) cv.opacity(0.45);
-        cv.rect(M, y, self.w - M * 2, h, 14, if (arm) theme.danger(app).alpha(0.35) else white.alpha(0.05 + 0.05 * hv));
-        _ = cv.text(M + 14, y + 20, 13, theme.text(app), label, .{ .bold = true, .max_w = self.w - 120 });
-        _ = cv.text(M + 14, y + 37, 11, if (arm) white else self.sub(), if (arm) "もう一度押すと再起動します(10 秒ほど切れます)" else note, .{ .max_w = self.w - 116 });
-        const sx = self.w - M - 60;
-        const k = std.math.clamp(s.x, 0, 1);
-        cv.rect(sx, y + 11, 46, 24, 12, Color.mix(white.alpha(0.15), theme.accent(app), k));
-        cv.rect(sx + 3 + s.x * 22, y + 14, 18, 18, 9, white);
+        cv.rect(M, y, w, h, 14, if (arm) theme.danger(app).alpha(0.35) else white.alpha(if (over) 0.10 else 0.05));
+        _ = cv.text(M + 12, y + 19, 12.5, theme.text(app), name, .{ .bold = true, .max_w = w - 76 });
+        _ = cv.text(M + 12, y + 35, 10.5, if (arm) white else self.sub(), if (arm) "もう一度押すと 10 秒ほど切れます" else note, .{ .max_w = w - 76 });
+        const sx = self.w - M - 56;
+        cv.rect(sx, y + 10, 44, 24, 12, Color.mix(white.alpha(0.15), theme.accent(app), std.math.clamp(s.x, 0, 1)));
+        cv.rect(sx + 3 + s.x * 20, y + 13, 18, 18, 9, white);
     }
 };
 
 const EMPTY = Info{};
 
-fn build(u: *Ui) void {
-    const st = u.st;
-    const in: *const Info = if (st.parsed) |*p| &p.value else &EMPTY;
-    header(u, in);
-    if (st.dead) {
-        u.y += 8;
-        return u.wrapped("ame-headset が動いていません。ame-shell を入れ直すと使えるようになります。", 2);
-    }
-    if (st.parsed == null) {
-        u.y += 8;
-        return u.wrapped("ヘッドホンに問い合わせています…", 1);
-    }
-    const up = in.link == .up;
-    noise(u, in, up);
-    sound(u, in, up);
-    if (in.eq) |eq| {
-        u.section("イコライザ", "ヘッドホンの中の設定");
-        // 値の順ではなく、よく使う順(番号は src/lib/nothing.zig)
-        const L = struct { u8, []const u8 };
-        var o: [8]Ui.Opt = undefined;
-        for ([_]L{ .{ 0, "バランス" }, .{ 3, "低音" }, .{ 2, "高音" }, .{ 1, "声" }, .{ 4, "Dirac" }, .{ 5, "カスタム" }, .{ 6, "声(新)" }, .{ 7, "楽器(新)" } }, 0..) |l, i|
-            o[i] = .{ .label = l[1], .on = eq == l[0], .act = .{ .cmd = .eq, .v = l[0] } };
-        u.grid(&o, 4, 32, up);
-    }
-    if (in.spatial) |sp| {
-        u.section("空間オーディオ", "");
-        u.grid(&.{
-            .{ .label = "切", .on = sp == 0, .act = .{ .cmd = .spatial, .v = 0 } },
-            .{ .label = "固定", .on = sp == 1, .act = .{ .cmd = .spatial, .v = 1 } },
-            .{ .label = "頭の動きに合わせる", .on = sp == 2, .act = .{ .cmd = .spatial, .v = 2 } },
-        }, 3, 32, up);
-    }
-    if (in.dual != null or in.latency != null or in.conversation != null or in.adaptive_volume != null or in.one_bud != null) {
-        u.section("そのほか", "");
-        u.toggle("2 台同時につなぐ", "PC とスマホの両方につないだままにする", in.dual, up, .dual);
-        u.toggle("低遅延", "ゲームや動画で、音の遅れを減らす", in.latency, up, .latency);
-        u.toggle("会話を検知", "話し始めると音を下げ、外の声を通す", in.conversation, up, .conversation);
-        u.toggle("音量を自動で調整", "まわりの音に合わせる", in.adaptive_volume, up, .adaptive_volume);
-        u.toggle("片耳でもノイズキャンセリング", "片方だけ付けているときも使う", in.one_bud, up, .one_bud);
-    }
-    if (in.kind == .other) {
-        u.y += 8;
-        u.wrapped("この機種のノイズ制御などの操作には対応していません(対応: Nothing / CMF、AirPods)。音質は変えられます。", 2);
-    }
-    u.y += 10;
+fn info(st: *const State) *const Info {
+    return if (st.parsed) |*p| &p.value else &EMPTY;
 }
 
-fn header(u: *Ui, in: *const Info) void {
-    const st = u.st;
-    const app = u.f.app;
-    u.button(M, u.y + 14, 76, 28, "", "\u{F0141} 戻る", false, true, .{ .cmd = .back });
-    const y = u.y + 54;
-    var n: usize = 0;
-    for (in.battery) |b| n += @intFromBool(b.level != null);
-    var x = u.w - M - 24;
-    if (u.cv) |cv| {
-        // 電池(右から: ケース・右・左、または本体)
-        const names = [_][]const u8{ "", "左", "右", "ケース" };
-        var i: usize = in.battery.len;
-        while (i > 0) {
-            i -= 1;
-            const lv = in.battery[i].level orelse continue;
-            const col = if (lv <= 20 and !in.battery[i].charging) Color.hex(0xff9f0a) else Color.hex(0x34c759);
-            cv.arc(x, y + 22, 19, 4, 1, white.alpha(0.12), .{ .a = 0 });
-            cv.arc(x, y + 22, 19, 4, @as(f32, @floatFromInt(lv)) / 100 * st.fill.x, col, .{ .a = 0 });
-            var b: [8]u8 = undefined;
-            u.txt(x, y + 26.5, 12, theme.text(app), std.fmt.bufPrint(&b, "{d}", .{lv}) catch "", .{ .bold = true, .alignment = .center });
-            var lb: [24]u8 = undefined;
-            const mark: []const u8 = if (in.battery[i].charging) "\u{F140B}" else "";
-            u.txt(x, y + 58, 10.5, u.sub(), std.fmt.bufPrint(&lb, "{s}{s}", .{ mark, names[i] }) catch "", .{ .alignment = .center });
-            x -= 50;
-        }
-        cv.rect(M, y, 46, 46, 23, theme.accent(app).alpha(0.18));
-        u.txt(M + 23, y + 32, 25, theme.accent(app).lighten(0.3), "\u{F02CB}", .{ .alignment = .center });
+/// 通話用のつながりだけが残っている(音楽用を選べない)
+fn callOnly(in: *const Info) bool {
+    return in.call and in.profiles.len == 0;
+}
+
+// ---- 左の列: 機器の中の設定 ----
+
+fn left(u: *Ui, in: *const Info) void {
+    const up = in.link == .up;
+    noise(u, in, up);
+    if (in.eq) |eq| {
+        u.section("イコライザ", "");
+        const L = struct { u8, []const u8 };
+        const cmf = [_]L{ .{ 3, "ポップ" }, .{ 1, "ロック" }, .{ 2, "電子音楽" }, .{ 4, "声を強調" }, .{ 5, "クラシック" }, .{ 6, "カスタム" } };
+        const nothing = [_]L{ .{ 0, "バランス" }, .{ 3, "低音" }, .{ 2, "高音" }, .{ 1, "声" }, .{ 5, "カスタム" } };
+        var o: [6]Ui.Opt = undefined;
+        const list: []const L = if (in.eq_cmf) &cmf else &nothing;
+        for (list, 0..) |l, i| o[i] = .{ .label = l[1], .on = eq == l[0], .act = .{ .cmd = .eq, .v = l[0] } };
+        u.grid(o[0..list.len], 3, 32, up);
     }
-    const max_w = u.w - M * 2 - 58 - @as(f32, @floatFromInt(n)) * 50;
-    u.txt(M + 58, y + 20, 15.5, theme.text(app), st.name_buf[0..st.name_len], .{ .bold = true, .max_w = max_w });
-    var sb: [96]u8 = undefined;
-    const link = switch (in.link) {
-        .up => "操作できます",
-        .connecting => "話しかけています…",
-        .down => "話せません。試し直しています…",
-        .none => "接続中",
+    if (in.spatial) |sp| if (in.spatial_modes.len > 0) {
+        u.section("空間オーディオ", "");
+        const names = [_][]const u8{ "切", "固定", "頭に追従", "コンサート", "シネマ" };
+        var o: [names.len]Ui.Opt = undefined;
+        var n: usize = 0;
+        for (in.spatial_modes) |m| if (m < names.len and n < o.len) {
+            o[n] = .{ .label = names[m], .on = sp == m, .act = .{ .cmd = .spatial, .v = m } };
+            n += 1;
+        };
+        u.grid(o[0..n], n, 32, up);
     };
-    const s = if (in.firmware.len > 0) std.fmt.bufPrint(&sb, "{s} ・ ファーム {s}", .{ link, in.firmware }) catch link else link;
-    u.txt(M + 58, y + 39, 11.5, if (in.link == .up) theme.accent(app).lighten(0.2) else u.sub(), s, .{ .max_w = max_w });
-    u.y = y + 60;
+    if (in.kind == .other) {
+        u.section("この機種について", "");
+        u.wrapped("ノイズ制御などの操作には対応していません(対応: Nothing / CMF、AirPods)。右の音質は変えられます。", 4);
+    }
 }
 
 fn noise(u: *Ui, in: *const Info, up: bool) void {
@@ -393,19 +558,16 @@ fn noise(u: *Ui, in: *const Info, up: bool) void {
     const thru = "\u{F07C5}";
     const off = "\u{F0425}";
     u.section("ノイズ制御", "");
-    if (in.kind == .airpods) {
-        u.grid(&.{
-            .{ .icon = off, .label = "切", .on = a == 1, .act = .{ .cmd = .anc, .v = 1 } },
-            .{ .icon = thru, .label = "外音取り込み", .on = a == 3, .act = .{ .cmd = .anc, .v = 3 } },
-            .{ .icon = "\u{F0068}", .label = "適応型", .on = a == 4, .act = .{ .cmd = .anc, .v = 4 } },
-            .{ .icon = nc, .label = "ノイズ除去", .on = a == 2, .act = .{ .cmd = .anc, .v = 2 } },
-        }, 4, 56, up);
-        return;
-    }
+    if (in.kind == .airpods) return u.grid(&.{
+        .{ .icon = off, .label = "切", .on = a == 1, .act = .{ .cmd = .anc, .v = 1 } },
+        .{ .icon = thru, .label = "外音", .on = a == 3, .act = .{ .cmd = .anc, .v = 3 } },
+        .{ .icon = "\u{F0068}", .label = "適応型", .on = a == 4, .act = .{ .cmd = .anc, .v = 4 } },
+        .{ .icon = nc, .label = "ノイズ除去", .on = a == 2, .act = .{ .cmd = .anc, .v = 2 } },
+    }, 4, 56, up);
     const on = a >= 1 and a <= 4;
     u.grid(&.{
-        .{ .icon = nc, .label = "ノイズキャンセル", .on = on, .act = .{ .cmd = .anc, .v = u.st.nc_level } },
-        .{ .icon = thru, .label = "外音取り込み", .on = a == 7, .act = .{ .cmd = .anc, .v = 7 } },
+        .{ .icon = nc, .label = "ノイズ除去", .on = on, .act = .{ .cmd = .anc, .v = u.st.nc_level } },
+        .{ .icon = thru, .label = "外音", .on = a == 7, .act = .{ .cmd = .anc, .v = 7 } },
         .{ .icon = off, .label = "切", .on = a == 5, .act = .{ .cmd = .anc, .v = 5 } },
     }, 3, 56, up);
     // 切のときも出しておく(押すたびに下の並びが動かないように。押せばその強さで入る)
@@ -417,120 +579,299 @@ fn noise(u: *Ui, in: *const Info, up: bool) void {
     }, 4, 32, up);
 }
 
-const KBPS = [_][]const u8{ "自動", "990 kbps", "660 kbps", "330 kbps" };
+// ---- 右の列: 音の送り方と、そのほか ----
 
-fn sound(u: *Ui, in: *const Info, up: bool) void {
-    var nb: [96]u8 = undefined;
-    // 選んだ値ではなく、いま本当に使っている値を出す
-    const actual = if (in.call) "いまは通話用の音質です" else if (in.codec.len == 0) "音の機器がまだ現れていません" else std.fmt.bufPrint(&nb, "いま {s} ・ {d:.1} kHz{s}{s}", .{
-        in.codec,
-        @as(f32, @floatFromInt(in.rate)) / 1000,
-        if (in.quality) |q| (if (q >= 0 and q <= 2) " ・ " else if (q == -1) " ・ 音質 " else "") else "",
-        if (in.quality) |q| (if (q >= -1 and q <= 2) KBPS[@intCast(q + 1)] else "") else "",
-    }) catch "";
-    u.section("音質", actual);
-    var has_ldac = false;
+const KBPS = [_][]const u8{ "自動", "990", "660", "330" };
+
+fn right(u: *Ui, in: *const Info) void {
+    const up = in.link == .up;
+    const live = !in.switching;
     if (in.profiles.len > 0) {
+        u.section("コーデック", "PC から送る形式");
         var o: [12]Ui.Opt = undefined;
         const n = @min(in.profiles.len, o.len);
-        for (in.profiles[0..n], 0..) |p, i| {
-            if (std.mem.eql(u8, p.codec, "LDAC")) has_ldac = true;
-            o[i] = .{ .label = p.codec, .on = in.active == p.index and !in.call, .act = .{ .cmd = .codec, .v = p.index } };
-        }
-        u.grid(o[0..n], @max(2, @min(n, 4)), 32, !in.switching);
+        for (in.profiles[0..n], 0..) |p, i| o[i] = .{ .label = p.codec, .on = in.active == p.index and !in.call, .act = .{ .cmd = .codec, .v = p.index } };
+        u.grid(o[0..n], @max(2, @min(n, 4)), 32, live);
     }
     if (in.quality) |q| {
-        u.txt(M + 4, u.y + 14, 11.5, u.sub(), "LDAC の音質(高いほど途切れやすい)", .{});
-        u.y += 22;
+        u.label("LDAC の速さ kbps(高いほど良い音・途切れやすい)");
         var o: [4]Ui.Opt = undefined;
         for (&o, KBPS, 0..) |*x, l, i| {
             const v = @as(i64, @intCast(i)) - 1;
             x.* = .{ .label = l, .on = q == v, .act = .{ .cmd = .quality, .v = v } };
         }
-        u.grid(&o, 4, 32, !in.switching);
+        u.grid(&o, 4, 32, live);
     }
-    if (in.kind != .airpods and has_ldac) {
-        u.txt(M + 4, u.y + 14, 11.5, u.sub(), "送る周波数(変えると、音が数秒止まります)", .{});
-        u.y += 22;
+    if (in.kind != .airpods and ldacProfile(in) != null) {
+        u.label("送る周波数 kHz(変えると 10 秒ほど切れます)");
         // conf_rate = 0 は PipeWire の既定(48 kHz)
         const cr = if (in.conf_rate == 0) 48000 else in.conf_rate;
-        u.grid(&.{
-            .{ .label = "44.1 kHz", .on = cr == 44100, .act = .{ .cmd = .conf, .v = 44100 } },
-            .{ .label = "48 kHz", .on = cr == 48000, .act = .{ .cmd = .conf, .v = 48000 } },
-            .{ .label = "88.2 kHz", .on = cr == 88200, .act = .{ .cmd = .conf, .v = 88200 } },
-            .{ .label = "96 kHz", .on = cr == 96000, .act = .{ .cmd = .conf, .v = 96000 } },
-        }, 4, 32, !in.switching);
+        const names = [_][]const u8{ "44.1", "48", "88.2", "96" };
+        var o: [4]Ui.Opt = undefined;
+        for (&o, names, [_]u32{ 44100, 48000, 88200, 96000 }) |*x, l, r| x.* = .{ .label = l, .on = cr == r, .act = .{ .cmd = .conf, .v = r } };
+        u.grid(&o, 4, 32, live);
     }
-    u.toggle("ヘッドホンの LDAC", "切だと、PC から LDAC を選べません(工場出荷時は切)", in.ldac, up and !in.switching, .ldac);
-    if (in.kind != .airpods and !has_ldac and in.profiles.len > 0) {
-        if (in.blocked) {
-            u.wrapped("この PC の WirePlumber の設定が、LDAC を候補から外しています。下のボタンで候補に入れ、96 kHz で送るようにします(元の設定ファイルは変えません)。", 3);
-            u.grid(&.{.{ .label = "LDAC を使えるようにする", .on = true, .act = .{ .cmd = .conf, .v = 96000 } }}, 1, 34, !in.switching);
-        } else u.wrapped(if (in.ldac == 1) "LDAC がまだ現れません。いちど切断して、つなぎ直してください。" else "LDAC はありません(この機種が対応していないか、ヘッドホンの側で切になっています)。", 2);
+    if (in.ldac != null or in.dual != null or in.latency != null or in.conversation != null or in.adaptive_volume != null or in.one_bud != null) {
+        u.section("そのほか", "");
+        u.toggle("ヘッドホンの LDAC", "切だと LDAC を選べません(出荷時は切)", in.ldac, up and live, .ldac);
+        u.toggle("2 台同時につなぐ", "PC とスマホの両方につないだままにする", in.dual, up, .dual);
+        u.toggle("低遅延", "ゲームや動画で、音の遅れを減らす", in.latency, up, .latency);
+        u.toggle("会話を検知", "話し始めると音を下げ、外の声を通す", in.conversation, up, .conversation);
+        u.toggle("音量を自動で調整", "まわりの音に合わせる", in.adaptive_volume, up, .adaptive_volume);
+        u.toggle("片耳でもノイズ除去", "片方だけ付けているときも使う", in.one_bud, up, .one_bud);
     }
-    if (in.conf) u.grid(&.{.{ .label = "PC の音の設定を元に戻す", .act = .{ .cmd = .unconf } }}, 1, 30, !in.switching);
+    if (in.conf) u.grid(&.{.{ .label = "PC の音の設定を元に戻す", .act = .{ .cmd = .unconf } }}, 1, 30, live);
+}
+
+// ---- 中央: 名前・モデル・電池・今の音 ----
+
+const MODEL_H: f32 = 236;
+const CENTER_H: f32 = 54 + MODEL_H + 66 + 48 + 40 + 24;
+
+fn center(u: *Ui, in: *const Info, h: f32) void {
+    const st = u.st;
+    const app = u.f.app;
+    const cx = u.w / 2;
+    const cur = &(st.cur orelse return);
+    const acc = theme.accent(app);
+    u.txt(cx, 26, 17, theme.text(app), cur.name(), .{ .bold = true, .alignment = .center, .max_w = u.w - 20 });
+    const link = if (st.dead) "ame-headset が動いていません" else if (st.parsed == null) "問い合わせています…" else switch (in.link) {
+        .up => "操作できます",
+        .connecting => "話しかけています…",
+        .down => if (working(st)) "つなぎ直しています…" else "話せません。試し直しています…",
+        .none => "接続中",
+    };
+    var sb: [96]u8 = undefined;
+    u.txt(cx, 44, 11, if (in.link == .up) acc.lighten(0.2) else u.sub(), if (in.firmware.len > 0) std.fmt.bufPrint(&sb, "{s} ・ ファーム {s}", .{ link, in.firmware }) catch link else link, .{ .alignment = .center });
+    // 余った高さはモデルに使う
+    u.y = 54 + h - (CENTER_H - MODEL_H);
+
+    // 電池
+    var n: f32 = 0;
+    for (in.battery) |b| n += if (b.level != null) 1 else 0;
+    if (u.cv) |cv| {
+        const names = [_][]const u8{ "本体", "左", "右", "ケース" };
+        var x = cx - (n - 1) * 32;
+        for (in.battery, names) |b, name| {
+            const lv = b.level orelse continue;
+            const col = if (lv <= 20 and !b.charging) Color.hex(0xff9f0a) else Color.hex(0x34c759);
+            cv.arc(x, u.y + 20, 18, 4, 1, white.alpha(0.12), .{ .a = 0 });
+            cv.arc(x, u.y + 20, 18, 4, @as(f32, @floatFromInt(lv)) / 100 * st.fill.x, col, .{ .a = 0 });
+            var b1: [8]u8 = undefined;
+            u.txt(x, u.y + 24.5, 12, theme.text(app), std.fmt.bufPrint(&b1, "{d}", .{lv}) catch "", .{ .bold = true, .alignment = .center });
+            var b2: [24]u8 = undefined;
+            u.txt(x, u.y + 55, 10.5, u.sub(), std.fmt.bufPrint(&b2, "{s}{s}", .{ if (b.charging) "\u{F140B}" else "", name }) catch "", .{ .alignment = .center });
+            x += 64;
+        }
+    }
+    u.y += 66;
+
+    // 選んだ値ではなく、いま本当に使っている値を出す
+    var nb: [96]u8 = undefined;
+    const q = in.quality orelse -9;
+    const actual = if (in.call) "通話用の音質(モノラル)" else if (in.codec.len == 0) "" else std.fmt.bufPrint(&nb, "{s} ・ {d} kHz{s}{s}", .{
+        in.codec,
+        @as(f32, @floatFromInt(in.rate)) / 1000,
+        if (q >= 0 and q <= 2) " ・ " else "",
+        switch (q) {
+            0 => "990 kbps",
+            1 => "660 kbps",
+            2 => "330 kbps",
+            else => "",
+        },
+    }) catch "";
+    const good = isHires(in);
+    u.txt(cx, u.y + 16, 15, if (in.call) theme.danger(app).lighten(0.18) else theme.text(app), actual, .{ .bold = true, .alignment = .center, .max_w = u.w - 16 });
+    const note = if (in.call or in.codec.len == 0) "" else if (good) "\u{F0E1E} ハイレゾで鳴らせます" else if (in.kind == .airpods) "AirPods が受け取れるのは AAC(48 kHz)までです" else if (in.kind == .nothing and in.ldac == null) "" else if (hiresNext(in) == null) "この機種はハイレゾに対応していません" else "ハイレゾではありません";
+    u.txt(cx, u.y + 35, 11, if (good) acc.lighten(0.25) else u.sub(), note, .{ .alignment = .center, .max_w = u.w - 16 });
+    u.y += 48;
+
+    // いちばんしてほしいこと 1 つ
+    if (st.parsed != null and !working(st)) {
+        const next: ?Ui.Opt = if (callOnly(in))
+            .{ .label = "音楽用につなぎ直す", .on = true, .act = .{ .cmd = .relink } }
+        else if (!good and hiresNext(in) != null)
+            .{ .label = "ハイレゾにする(LDAC 96 kHz)", .on = true, .act = .{ .cmd = .hires } }
+        else
+            null;
+        if (next) |o| u.button(cx - @min(150, u.w / 2 - 8), u.y, @min(300, u.w - 16), 34, o, true);
+    }
+    u.y += 40;
+
+    const msg = if (in.msg.len > 0) in.msg else if (st.hires_err.len > 0) st.hires_err else if (st.hires) "ハイレゾにしています…" else if (in.busy) "変えています…" else "";
+    const bad = in.err or (in.msg.len == 0 and st.hires_err.len > 0);
+    u.txt(cx, u.y + 13, 11.5, if (bad) theme.danger(app).lighten(0.18) else acc.lighten(0.2), msg, .{ .alignment = .center, .max_w = u.w - 8 });
+}
+
+// ---- つながっていないとき ----
+
+fn nothingYet(u: *Ui, h: f32) void {
+    const st = u.st;
+    const app = u.f.app;
+    u.y = 24;
+    u.txt(M, u.y + 18, 17, theme.text(app), if (st.loaded) "ヘッドホンがつながっていません" else "Bluetooth を調べています…", .{ .bold = true, .max_w = u.w - M });
+    u.y += 34;
+    if (!st.loaded) return;
+    if (st.n_devs == 0) u.wrapped("ペアリング済みのイヤホン・ヘッドホンがありません。Bluetooth を開いて、つないでください。", 3) else u.label("ペアリング済み。押すとつなぎます");
+    u.y += 4;
+    for (st.devs[0..st.n_devs], 0..) |*d, i| {
+        const y = u.y;
+        u.y += 50;
+        const act = Act{ .cmd = .connect, .v = @intCast(i) };
+        const w = u.w - M * 2;
+        const over = u.inside(M, y, w, 44);
+        if (over) u.hit = act;
+        const cv = u.cv orelse continue;
+        cv.rect(M, y, w, 44, 14, white.alpha(if (over) 0.12 else 0.06));
+        _ = cv.text(M + 26, y + 28, 18, theme.accent(app).lighten(0.2), "\u{F02CB}", .{ .alignment = .center });
+        _ = cv.text(M + 48, y + 27, 13, theme.text(app), d.name(), .{ .bold = true, .max_w = w - 110 });
+        _ = cv.text(M + w - 14, y + 27, 12, u.sub(), if (st.joining == @as(?usize, i)) "接続中…" else "接続", .{ .alignment = .right });
+    }
+    const nv = &u.f.netv;
+    if (nv.status_err and nv.status_len > 0) u.wrapped(nv.status[0..nv.status_len], 2);
+    u.y = @max(u.y + 6, h - 60);
+    u.grid(&.{.{ .label = "Bluetooth を開く", .act = .{ .cmd = .bluetooth } }}, 1, 34, true);
 }
 
 // ---------------------------------------------------------------------------
-// パネル(netpanel.zig から)
+// タブの中身(dash.zig から。座標はタブの帯の下が 0)
 // ---------------------------------------------------------------------------
 
-pub fn size(f: *Frame, st: *State, w: f32) [2]f32 {
-    var u = Ui{ .cv = null, .f = f, .st = st, .w = w, .y = 0 };
-    build(&u);
-    st.content_h = u.y;
-    return .{ w, @min(u.y + FOOT, f.H - f.T() * 2 - 24) };
+fn columnW(w: f32) f32 {
+    return @min(364, (w - 2 * PAD - 2 * GAP) * 0.32);
 }
 
-pub fn draw(f: *Frame, st: *State, cv: *gfx.Canvas, w: f32, h: f32, dt: f32) bool {
-    var sp = [_]*Spring{ &st.in_s, &st.fill };
+pub fn size(f: *Frame) [2]f32 {
+    const st = &f.dashv.hs;
+    const max_w = f.W - f.BW() - f.T() - 2 * f.R() - 30;
+    if (st.cur == null) return .{ @min(900, max_w), MIN_H + PAD };
+    const w = @min(1180, max_w);
+    const in = info(st);
+    var h: f32 = @max(MIN_H, CENTER_H);
+    for ([_]*const fn (*Ui, *const Info) void{ left, right }) |col| {
+        var u = Ui{ .cv = null, .f = f, .st = st, .w = columnW(w) };
+        col(&u, in);
+        h = @max(h, u.y + 8);
+    }
+    return .{ w, h + PAD };
+}
+
+/// 描く(cv あり)か、(mx, my) に何があるかを調べる
+fn layout(f: *Frame, cv: ?*gfx.Canvas, w: f32, h: f32, dt: f32, mouse: [2]f32) struct { hit: ?Act, moving: bool } {
+    const st = &f.dashv.hs;
+    const in = info(st);
+    const y0: f32 = 4;
+    const ih = h - PAD - y0;
+    if (st.cur == null) {
+        const mw = (w - 2 * PAD) * 0.48;
+        const mh = @min(ih, mw * 0.72); // 横にはみ出さない高さ
+        st.model_rect = .{ PAD, y0 + (ih - mh) / 2, mw, mh };
+        var u = Ui{ .cv = cv, .f = f, .st = st, .w = w - 2 * PAD - mw, .dt = dt, .mouse = .{ mouse[0] - PAD - mw, mouse[1] - y0 } };
+        if (cv) |v| {
+            v.save();
+            v.translate(PAD + mw, y0);
+        }
+        nothingYet(&u, ih);
+        if (cv) |v| v.restore();
+        return .{ .hit = u.hit, .moving = u.moving };
+    }
+    const cw = columnW(w);
+    const mid = w - 2 * PAD - 2 * GAP - 2 * cw;
+    const xs = [_]f32{ PAD, PAD + cw + GAP, w - PAD - cw };
+    st.model_rect = .{ xs[1], y0 + 54, mid, ih - (CENTER_H - MODEL_H) };
+    var hit: ?Act = null;
+    var moving = false;
+    for (xs, 0..) |x, i| {
+        var u = Ui{ .cv = cv, .f = f, .st = st, .w = if (i == 1) mid else cw, .dt = dt, .mouse = .{ mouse[0] - x, mouse[1] - y0 } };
+        if (cv) |v| {
+            v.save();
+            v.translate(x, y0);
+            if (i != 1) {
+                v.rectGrad(0, 0, cw, ih, 16, white.alpha(0.07), white.alpha(0.03));
+                v.rectBorder(0, 0, cw, ih, 16, .{ .a = 0 }, white.alpha(0.07), 1);
+            }
+        }
+        switch (i) {
+            0 => left(&u, in),
+            1 => center(&u, in, ih),
+            else => right(&u, in),
+        }
+        if (i != 1 and st.parsed == null) u.txt(cw / 2, ih / 2, 12, u.sub(), if (st.dead) "ame-shell を入れ直してください" else "読んでいます…", .{ .alignment = .center });
+        if (cv) |v| v.restore();
+        if (u.hit) |a| hit = a;
+        moving = moving or u.moving;
+    }
+    return .{ .hit = hit, .moving = moving };
+}
+
+pub fn draw(f: *Frame, cv: *gfx.Canvas, w: f32, h: f32, dt: f32) bool {
+    const st = &f.dashv.hs;
+    var sp = [_]*Spring{&st.fill};
     var animating = anim.stepAll(&sp, dt);
     // 2 回押しを構えている間は描き直し続け、時間が来たら解く
     if (st.armed != null) {
         if (loop.nowMs() -| st.armed_ms < ARM_MS) animating = true else st.armed = null;
     }
-    st.scroll = std.math.clamp(st.scroll, 0, @max(0, st.content_h - (h - FOOT)));
-    cv.save();
-    cv.translate((1 - st.in_s.x) * 28, 0);
-    cv.opacity(std.math.clamp(st.in_s.x, 0, 1));
-    cv.setClip(0, 0, w, h - FOOT + 4);
-    var u = Ui{ .cv = cv, .f = f, .st = st, .w = w, .y = -st.scroll, .dt = dt, .bottom = h - FOOT + 4 };
-    build(&u);
-    cv.setClip(0, 0, 0, 0);
-    if (st.parsed) |*p| {
-        const app = f.app;
-        const in = &p.value;
-        const s = if (in.msg.len > 0) in.msg else if (in.busy) "変えています…" else "";
-        _ = cv.text(22, h - 18, 12, if (in.err) theme.danger(app).lighten(0.18) else theme.accent(app).lighten(0.2), s, .{ .max_w = w - 44 });
-    }
-    cv.restore();
-    return animating or u.moving;
+    if (layout(f, cv, w, h, dt, st.mouse).moving) animating = true;
+    const in = info(st);
+    const a = in.anc orelse 0;
+    const air = in.kind == .airpods;
+    const r = st.model_rect;
+    const buds = if (st.cur) |*d| air or in.battery[1].level != null or in.battery[2].level != null or std.ascii.indexOfIgnoreCase(d.name(), "buds") != null or std.ascii.indexOfIgnoreCase(d.name(), "airpods") != null else false;
+    if (model3d.draw(&st.model, cv, r[0], r[1], r[2], r[3], dt, .{
+        .buds = buds,
+        .nc = if (air) a == 2 or a == 4 else a >= 1 and a <= 4,
+        .tr = if (air) a == 3 else a == 7,
+        .on = st.cur != null and !st.gone,
+        .still = f.app.cfg.reduce_motion,
+        .acc = theme.accent(f.app),
+    })) animating = true;
+    return animating;
 }
 
-/// 戻るが押されたら .back
-pub fn pointer(f: *Frame, st: *State, ev: surface.PointerEvent, lx: f32, ly: f32) enum { none, redraw, back } {
-    const h = f.net.h.x;
+/// 描き直すなら true
+pub fn pointer(f: *Frame, ev: surface.PointerEvent, lx: f32, ly: f32, w: f32, h: f32) bool {
+    const st = &f.dashv.hs;
     st.mouse = if (ev.kind == .leave) .{ -1, -1 } else .{ lx, ly };
-    if (ev.kind == .scroll) {
-        st.scroll = std.math.clamp(st.scroll + ev.scroll * 3, 0, @max(0, st.content_h - (h - FOOT)));
-        return .redraw;
+    if (ev.kind == .release or ev.kind == .leave) {
+        const held = st.model.grab != null;
+        st.model.release();
+        if (held) return true;
     }
-    var u = Ui{ .cv = null, .f = f, .st = st, .w = f.net.w.x, .y = -st.scroll, .at = st.mouse, .bottom = h - FOOT + 4 };
-    build(&u);
-    const changed = !std.meta.eql(u.hit, st.hover);
-    st.hover = u.hit;
-    if (ev.kind != .press) return if (changed) .redraw else .none;
-    const a = u.hit orelse {
+    if (ev.kind == .motion and st.model.move(st.mouse)) return true;
+    const hit = layout(f, null, w, h, 0, st.mouse).hit;
+    const changed = !std.meta.eql(hit, st.hover);
+    st.hover = hit;
+    if (ev.kind != .press) return changed;
+    const a = hit orelse {
         st.armed = null;
-        return .redraw;
+        const r = st.model_rect;
+        if (lx >= r[0] and lx < r[0] + r[2] and ly >= r[1] and ly < r[1] + r[3]) st.model.press(st.mouse);
+        return true;
     };
-    if (a.cmd == .back) return .back;
     if (a.confirm() and !armed(st, a)) {
         st.armed = a;
         st.armed_ms = loop.nowMs();
-        return .redraw;
+        return true;
     }
     st.armed = null;
-    send(st, a);
-    return .redraw;
+    st.hires_err = "";
+    switch (a.cmd) {
+        .connect => {
+            const i: usize = @intCast(a.v);
+            if (i < st.n_devs and st.joining == null) {
+                st.joining = i;
+                netpanel.connectBt(&f.netv, &st.devs[i].mac, st.devs[i].name());
+            }
+        },
+        .bluetooth => f.toggleNet(1),
+        .hires => {
+            st.hires = true;
+            st.hires_last = null;
+            st.hires_ms = loop.nowMs();
+            hiresStep(st);
+        },
+        else => send(st, a),
+    }
+    return true;
 }
