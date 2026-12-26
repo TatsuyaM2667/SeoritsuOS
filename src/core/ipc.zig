@@ -559,6 +559,25 @@ fn handle(app: *App, line: []const u8, out: []u8) []const u8 {
         }
         if (eq(u8, arg, "on")) ap.enable(app) else if (eq(u8, arg, "off")) ap.disable() else if (eq(u8, arg, "toggle")) ap.toggle(app) else if (!eq(u8, arg, "status") and arg.len != 0) return "error: airpods on|off|toggle|status|popup";
         return ap.status(out);
+    } else if (eq(u8, cmd, "headset")) {
+        // ヘッドホン・イヤホンの設定(ノイズ制御・音質・コーデックなど)を開く。番地を省くと、つながっている最初のもの
+        const f = app.activeFrame() orelse return "error: caelestia レイアウトでのみ使えます";
+        var ob: [2048]u8 = undefined;
+        const s = @import("../platform/netdbus.zig").run(&.{ "bluetoothctl", "devices", "Audio" }, &ob) orelse return "error: BlueZ が応答しません";
+        var lines = std.mem.splitScalar(u8, s, '\n');
+        while (lines.next()) |l| {
+            // "Device AA:BB:CC:DD:EE:FF 名前"
+            if (!std.mem.startsWith(u8, l, "Device ") or l.len < 24) continue;
+            if (arg.len > 0 and !std.ascii.eqlIgnoreCase(arg, l[7..24])) continue;
+            f.showHeadset(l[7..24], std.mem.trim(u8, l[24..], " "));
+            return "ok";
+        }
+        return "error: つながっているヘッドホン・イヤホンがありません";
+    } else if (eq(u8, cmd, "debug-headset")) {
+        // 試験用(AME_DEBUG のときだけ): つながっていない番地でも設定の画面を開く
+        if (std.posix.getenv("AME_DEBUG") == null) return "error: AME_DEBUG が必要です";
+        const f = app.activeFrame() orelse return "error";
+        f.showHeadset(arg, std.mem.trim(u8, rest[@min(rest.len, arg.len)..], " "));
     } else if (eq(u8, cmd, "face")) {
         // 顔認証(ロック画面で顔を見てロックを外す)の登録・削除・状態
         const fa = @import("../face/unlock.zig");

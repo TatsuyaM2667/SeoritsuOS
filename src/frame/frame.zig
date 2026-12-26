@@ -378,6 +378,12 @@ pub const Frame = struct {
         self.afterOpenChange();
     }
 
+    /// Bluetooth のパネルを開き、ヘッドホンの設定を出す
+    pub fn showHeadset(self: *Frame, mac: []const u8, name: []const u8) void {
+        if (!self.net.open or self.netv.tab != 1) self.toggleNet(1);
+        netpanel.openHeadset(self, mac, name);
+    }
+
     pub fn updateKeyboardPub(self: *Frame) void {
         self.updateKeyboard();
     }
@@ -402,6 +408,7 @@ pub const Frame = struct {
 
     fn afterOpenChange(self: *Frame) void {
         if (!self.dash.open and self.app.dashboard.agenda.ed.frame == self) self.app.dashboard.agenda.end();
+        if (!self.net.open) netpanel.closed(self);
         self.updateKeyboard();
         self.updateTick();
         if (self.dash.open) {

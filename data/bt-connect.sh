@@ -52,8 +52,12 @@ if ame-uzume list cards 2>/dev/null | grep -qx "$card"; then
     if command -v wpctl >/dev/null 2>&1 && ! wpctl settings bluetooth.autoswitch-to-headset-profile 2>/dev/null | grep -q 'Saved: false'; then
         wpctl settings --save bluetooth.autoswitch-to-headset-profile false >/dev/null 2>&1
     fi
-    # 通話用(HFP)ではなく音楽用の高音質プロファイルに(AirPods は AAC になる)
-    ame-uzume profile "$card" a2dp-sink >/dev/null 2>&1
+    # 通話用(HFP)ではなく音楽用の高音質プロファイルに(AirPods は AAC になる)。
+    # もう音楽用なら触らない(ヘッドホンの設定で選んだコーデックを、つなぐたびに戻さないため)
+    case "$(ame-headset profile "$mac" 2>/dev/null)" in
+        a2dp-*) ;;
+        *) ame-uzume profile "$card" a2dp-sink >/dev/null 2>&1 ;;
+    esac
     sink=""
     i=0
     while [ $i -lt 20 ]; do

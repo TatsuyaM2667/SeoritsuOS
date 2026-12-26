@@ -1,6 +1,6 @@
 // ネットワーク設定パネル(枠の左辺、バーの横から生えるドロワー)。
 //   Wi-Fi     … オン/オフ、スキャン、一覧(電波の強さ・鍵・保存済み・接続中)、パスワード入力、接続/切断
-//   Bluetooth … 電源、スキャン、一覧(ペア済み・接続中を上に)、ペアリング+接続 / 切断
+//   Bluetooth … 電源、スキャン、一覧(ペア済み・接続中を上に)、ペアリング+接続 / 切断、イヤホンの設定(headset.zig)
 //
 // 裏では NetworkManager / BlueZ への D-Bus の呼び出し(platform/netdbus.zig。nmcli / bluetoothctl と同じ形の結果を返す)を
 // 「1 つずつ順番に」ワーカースレッドで実行し(キュー)、完了は pipe の EOF で知る。
@@ -17,6 +17,7 @@ const surface = @import("../core/surface.zig");
 const sys = @import("../platform/sys.zig");
 const loop = @import("../platform/loop.zig");
 const netdbus = @import("../platform/netdbus.zig");
+const headset = @import("headset.zig");
 const Frame = @import("frame.zig").Frame;
 /// FreeBSD: Wi-Fi は wpa_supplicant(wpa_cli)、Bluetooth は netgraph + hcsecd(機器の追加は root の bluetooth-config)
 const is_bsd = @import("builtin").os.tag == .freebsd;
@@ -45,12 +46,14 @@ const BtDev = struct {
     name_len: usize = 0,
     paired: bool = false,
     connected: bool = false,
+    /// つながっているイヤホン・スピーカー(設定の歯車を出す)
+    audio: bool = false,
     fn name(self: *const BtDev) []const u8 {
         return self.name_buf[0..self.name_len];
     }
 };
 
-const JobKind = enum { wifi_list, wifi_rescan, wifi_saved, wifi_connect, wifi_down, wifi_radio, bt_show, bt_all, bt_paired, bt_connected, bt_scan, bt_action, bt_power, bsd_wifi_status, bsd_wifi_add };
+const JobKind = enum { wifi_list, wifi_rescan, wifi_saved, wifi_connect, wifi_down, wifi_radio, bt_show, bt_all, bt_paired, bt_connected, bt_audio, bt_scan, bt_action, bt_power, bsd_wifi_status, bsd_wifi_add };
 
 const Job = struct {
     kind: JobKind,
@@ -113,7 +116,12 @@ pub const State = struct {
     rm_armed: i32 = -1,
     rm_ms: u64 = 0,
     frame: ?*Frame = null,
+    /// ヘッドホン・イヤホンの設定(開いている間は、このパネルの中身がこれに替わる)
+    hs: headset.State = .{},
 };
+
+/// 設定の歯車(つながっているイヤホンの行の、ごみ箱の左)
+const GEAR_X: f32 = 166;
 
 /// 登録の削除ボタン(ペア済みの行の、接続ボタンの左)
 const RM_X: f32 = 126; // 右端からの距離
@@ -149,6 +157,7 @@ fn push(st: *State, j: Job) void {
 
 /// 動いているジョブと Bluetooth のスキャンを止める(Frame を壊す前に。epoll に解放済みの st を残さない)
 pub fn cancel(st: *State, lp: *loop.Loop) void {
+    headset.stop(&st.hs);
     for ([_]*c_int{ &st.fd, &st.scan_fd }, [_]*c_int{ &st.pid, &st.scan_pid }) |fd, pid| {
         if (fd.* >= 0) {
             lp.remove(fd.*);
@@ -398,13 +407,17 @@ fn finish(st: *State, j: Job, out: []const u8) void {
             }
             restartAppear(st);
         },
-        .bt_paired, .bt_connected => {
+        .bt_paired, .bt_connected, .bt_audio => {
             var lines = std.mem.splitScalar(u8, out, '\n');
             while (lines.next()) |l| {
                 if (!std.mem.startsWith(u8, l, "Device ") or l.len < 24) continue;
                 const mac = l[7..24];
                 for (st.devs[0..st.n_devs]) |*d| if (std.mem.eql(u8, &d.mac, mac)) {
-                    if (j.kind == .bt_paired) d.paired = true else d.connected = true;
+                    switch (j.kind) {
+                        .bt_paired => d.paired = true,
+                        .bt_connected => d.connected = true,
+                        else => d.audio = true,
+                    }
                 };
             }
             if (j.kind == .bt_connected) {
@@ -495,6 +508,7 @@ pub fn refreshBt(st: *State) void {
     push(st, makeJob(.bt_all, &.{ "bluetoothctl", "devices" }, ""));
     push(st, makeJob(.bt_paired, &.{ "bluetoothctl", "devices", "Paired" }, ""));
     push(st, makeJob(.bt_connected, &.{ "bluetoothctl", "devices", "Connected" }, ""));
+    push(st, makeJob(.bt_audio, &.{ "bluetoothctl", "devices", "Audio" }, ""));
 }
 
 pub fn onOpen(f: *Frame) void {
@@ -502,6 +516,7 @@ pub fn onOpen(f: *Frame) void {
     st.frame = f;
     st.status_len = 0;
     st.editing = null;
+    headset.stop(&st.hs);
     if (is_bsd) {
         // 覚えている一覧をすぐ出し、裏でスキャン(数秒後に読み直す)
         if (st.tab == 0) refreshWifiBsd(st, true) else refreshBtBsd(st);
@@ -812,7 +827,19 @@ fn sortNets(st: *State) void {
 // 描画
 // ---------------------------------------------------------------------------
 
+/// パネルが閉じた(ヘッドホンの設定の道具を止める)
+pub fn closed(f: *Frame) void {
+    headset.stop(&f.netv.hs);
+}
+
+/// ヘッドホンの設定を開く(ame-ctl headset から。Bluetooth のタブを開いたあとに呼ぶ)
+pub fn openHeadset(f: *Frame, mac: []const u8, name: []const u8) void {
+    headset.start(f, &f.netv.hs, mac, name);
+    f.schedule();
+}
+
 pub fn size(f: *Frame) [2]f32 {
+    if (f.netv.hs.open) return headset.size(f, &f.netv.hs, W);
     const st = &f.netv;
     const n: usize = if (st.tab == 0) st.n_nets else st.n_devs;
     const rows: f32 = @floatFromInt(@min(@max(n, 1), 8));
@@ -828,6 +855,7 @@ fn signalIcon(sig: u8) []const u8 {
 pub fn draw(f: *Frame, cv: *gfx.Canvas, w: f32, h: f32, dt: f32) bool {
     const st = &f.netv;
     st.frame = f;
+    if (st.hs.open) return headset.draw(f, &st.hs, cv, w, h, dt);
     const app = f.app;
     const acc = theme.accent(app);
     const txt = theme.text(app);
@@ -922,7 +950,8 @@ pub fn draw(f: *Frame, cv: *gfx.Canvas, w: f32, h: f32, dt: f32) bool {
             const col = if (d.connected) acc.lighten(0.3) else txt;
             _ = cv.text(36, y + 32, 18, col, if (d.connected) "\u{F00B1}" else "\u{F00AF}", .{ .alignment = .center });
             const can_rm = d.paired and !is_bsd;
-            _ = cv.text(58, y + 23, 14, col, d.name(), .{ .bold = d.connected, .max_w = w - (if (can_rm) @as(f32, 196) else 190) });
+            const gear = d.audio and d.connected;
+            _ = cv.text(58, y + 23, 14, col, d.name(), .{ .bold = d.connected, .max_w = w - (if (gear) @as(f32, 236) else if (can_rm) @as(f32, 196) else 190) });
             const armed = can_rm and rmArmed(st, i);
             _ = cv.text(58, y + 41, 11.5, if (armed) theme.danger(app).lighten(0.2) else if (d.connected) acc else sub, if (armed) "もう一度押すと登録を削除" else if (d.connected) "接続中" else if (d.paired) "ペア済み" else "未ペア", .{});
             const btn = if (d.connected) "切断" else if (d.paired) "接続" else "ペア";
@@ -933,6 +962,10 @@ pub fn draw(f: *Frame, cv: *gfx.Canvas, w: f32, h: f32, dt: f32) bool {
                 const dg = theme.danger(app);
                 cv.rect(w - RM_X, y + 12, RM_W, 26, 13, if (armed) dg.alpha(0.85) else dg.alpha(0.10 + 0.12 * hv));
                 _ = cv.text(w - RM_X + RM_W / 2, y + 30, 14, if (armed) Color.hex(0xffffff) else txt, "\u{F0A7A}", .{ .alignment = .center });
+            }
+            if (gear) {
+                cv.rect(w - GEAR_X, y + 12, RM_W, 26, 13, acc.alpha(0.18 + 0.2 * hv));
+                _ = cv.text(w - GEAR_X + RM_W / 2, y + 30, 14, txt, "\u{F0493}", .{ .alignment = .center });
             }
         }
         cv.restore();
@@ -968,6 +1001,15 @@ fn rowAt(st: *State, ly: f32) ?usize {
 pub fn pointer(f: *Frame, ev: surface.PointerEvent, lx: f32, ly: f32) bool {
     const st = &f.netv;
     st.frame = f;
+    if (st.hs.open) switch (headset.pointer(f, &st.hs, ev, lx, ly)) {
+        .none => return false,
+        .redraw => return true,
+        .back => {
+            headset.stop(&st.hs);
+            refreshBt(st);
+            return true;
+        },
+    };
     const w = W;
     var hov: i32 = -1;
     if (ev.kind != .leave) {
@@ -1069,6 +1111,10 @@ pub fn pointer(f: *Frame, ev: surface.PointerEvent, lx: f32, ly: f32) bool {
             return true;
         }
         st.rm_armed = -1;
+        if (d.audio and d.connected and lx >= w - GEAR_X - 4 and lx < w - GEAR_X + RM_W + 2) {
+            openHeadset(f, mac, d.name());
+            return true;
+        }
         if (d.connected) {
             setStatus(st, "切断しています…", false);
             push(st, makeJob(.bt_action, &.{ "bluetoothctl", "disconnect", mac }, std.fmt.bufPrint(&msg, "{s} を切断しました", .{d.name()}) catch "切断しました"));

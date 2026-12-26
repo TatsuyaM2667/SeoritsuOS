@@ -8,6 +8,8 @@ pub const appid = @import("appid.zig");
 pub const config = @import("config.zig");
 pub const weather = @import("weather.zig");
 pub const aap = @import("aap.zig");
+pub const nothing = @import("nothing.zig");
+pub const btaudio = @import("btaudio.zig");
 pub const secretstore = @import("secretstore.zig");
 pub const paths = @import("paths.zig");
 pub const pixels = @import("pixels.zig");
@@ -50,6 +52,8 @@ test {
     _ = config;
     _ = weather;
     _ = aap;
+    _ = nothing;
+    _ = btaudio;
     _ = secretstore;
     _ = paths;
     _ = pixels;

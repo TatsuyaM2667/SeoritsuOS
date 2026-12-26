@@ -18,7 +18,40 @@ pub const HEAD_TRACKING_STOP = [_]u8{
     0x04, 0x00, 0x04, 0x00, 0x17, 0x00, 0x00, 0x00, 0x10, 0x00, 0x11, 0x00, 0x08, 0x7E, 0x10, 0x02,
     0x42, 0x0B, 0x08, 0x4E, 0x10, 0x02, 0x1A, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00,
 };
+/// 会話の検知などの追加の機能を使えるようにする(HANDSHAKE の返事のあとに送る)
+pub const SET_FEATURES = [_]u8{ 0x04, 0x00, 0x04, 0x00, 0x4D, 0x00, 0xD7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
 pub const AAP_PSM: u16 = 0x1001;
+
+// ---- 設定(04 00 04 00 09 00 <番号> <値> 00 00 00。変わると同じ形で知らせが来る)----
+pub const Control = enum(u8) {
+    /// 1 切 / 2 ノイズキャンセリング / 3 外音取り込み / 4 適応型
+    listening_mode = 0x0D,
+    /// ここから下は 1 入 / 2 切
+    one_bud_anc = 0x1B,
+    adaptive_volume = 0x26,
+    conversation = 0x28,
+    /// 「切」を選べるようにする
+    allow_off = 0x34,
+    _,
+};
+const CONTROL_HEAD = [_]u8{ 0x04, 0x00, 0x04, 0x00, 0x09, 0x00 };
+
+pub fn control(id: Control, value: u8) [11]u8 {
+    return CONTROL_HEAD ++ [_]u8{ @intFromEnum(id), value, 0, 0, 0 };
+}
+
+pub fn parseControl(p: []const u8) ?struct { id: Control, value: u8 } {
+    if (p.len < 8 or !std.mem.eql(u8, p[0..6], &CONTROL_HEAD)) return null;
+    return .{ .id = @enumFromInt(p[6]), .value = p[7] };
+}
+
+test "設定のパケット" {
+    const p = control(.listening_mode, 3);
+    try std.testing.expectEqualSlices(u8, &.{ 4, 0, 4, 0, 9, 0, 0x0D, 3, 0, 0, 0 }, &p);
+    const r = parseControl(&p).?;
+    try std.testing.expect(r.id == .listening_mode and r.value == 3);
+    try std.testing.expect(parseControl(p[0..7]) == null);
+}
 
 pub const Gesture = enum(u8) { right, left, up, down };
 
