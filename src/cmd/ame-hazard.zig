@@ -112,13 +112,12 @@ fn where(loc: []const u8) ?[2]f32 {
 }
 
 fn fetch(a: std.mem.Allocator, url: []const u8, max: usize) ![]u8 {
-    const r = try std.process.Child.run(.{ .allocator = a, .argv = &.{ "ame-yatagarasu", "-s", "-L", "-f", "--compressed", "--max-time", "60", "-A", UA, url }, .max_output_bytes = max });
-    defer a.free(r.stderr);
-    if (r.term != .Exited or r.term.Exited != 0) {
-        a.free(r.stdout);
-        return error.FetchFailed;
-    }
-    return r.stdout;
+    // c_allocator はそのまま渡さない: Child.run は中でアロケータの ptr を比べるが、c_allocator の ptr は未定義
+    var ar = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer ar.deinit();
+    const r = try std.process.Child.run(.{ .allocator = ar.allocator(), .argv = &.{ "ame-yatagarasu", "-s", "-L", "-f", "--compressed", "--max-time", "60", "-A", UA, url }, .max_output_bytes = max });
+    if (r.term != .Exited or r.term.Exited != 0) return error.FetchFailed;
+    return a.dupe(u8, r.stdout);
 }
 
 /// 取り直して、中身が変わったら true

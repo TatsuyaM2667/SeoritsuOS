@@ -47,9 +47,12 @@ fn wait(sec: i32) void {
 
 /// HTTP の失敗(404 など)でも本文を返す。つながらないときだけ error
 fn fetch(a: std.mem.Allocator, url: []const u8, max: usize) ![]u8 {
-    const r = try std.process.Child.run(.{ .allocator = a, .argv = &.{ "ame-yatagarasu", "-s", "-L", "--compressed", "--max-time", "60", "-A", UA, url }, .max_output_bytes = max });
+    // c_allocator はそのまま渡さない: Child.run は中でアロケータの ptr を比べるが、c_allocator の ptr は未定義
+    var ar = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer ar.deinit();
+    const r = try std.process.Child.run(.{ .allocator = ar.allocator(), .argv = &.{ "ame-yatagarasu", "-s", "-L", "--compressed", "--max-time", "60", "-A", UA, url }, .max_output_bytes = max });
     if (r.term != .Exited or r.term.Exited != 0) return error.FetchFailed;
-    return r.stdout;
+    return a.dupe(u8, r.stdout);
 }
 
 pub fn main() !void {

@@ -679,9 +679,10 @@ fn download(url: []const u8, ext: []const u8, buf: []u8) []const u8 {
     std.fs.cwd().access(p, .{}) catch {
         var tb: [620]u8 = undefined;
         const tmp = std.fmt.bufPrint(&tb, "{s}.part", .{p}) catch return "";
-        const r = std.process.Child.run(.{ .allocator = std.heap.page_allocator, .argv = &.{ "ame-yatagarasu", "-s", "-L", "-f", "--max-time", "20", "--max-filesize", "4000000", "-A", UA, "-o", tmp, url } }) catch return "";
-        std.heap.page_allocator.free(r.stdout);
-        std.heap.page_allocator.free(r.stderr);
+        // page_allocator はそのまま渡さない: Child.run は中でアロケータの ptr を比べるが、page_allocator の ptr は未定義
+        var ar = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer ar.deinit();
+        const r = std.process.Child.run(.{ .allocator = ar.allocator(), .argv = &.{ "ame-yatagarasu", "-s", "-L", "-f", "--max-time", "20", "--max-filesize", "4000000", "-A", UA, "-o", tmp, url } }) catch return "";
         if (r.term != .Exited or r.term.Exited != 0) {
             std.fs.cwd().deleteFile(tmp) catch {};
             return "";
@@ -701,12 +702,12 @@ fn ytClip(vid: []const u8, buf: []u8) []const u8 {
         const tmp = std.fmt.bufPrint(&tb, "{s}.dl.mp4", .{p[0 .. p.len - 4]}) catch return "";
         var ub: [96]u8 = undefined;
         const url = std.fmt.bufPrint(&ub, "https://www.youtube.com/watch?v={s}", .{vid}) catch return "";
-        const r = std.process.Child.run(.{ .allocator = std.heap.page_allocator, .argv = &.{ ytdlp, "-q", "--no-warnings", "--no-playlist", "--no-part", "--socket-timeout", "15", "--match-filter", "!is_live & aspect_ratio>1", "-f", "bv*[height<=360][ext=mp4]/b[height<=360]/wv*", "--download-sections", "*0-45", "-o", tmp, url } }) catch |e| {
+        var ar = std.heap.ArenaAllocator.init(std.heap.page_allocator); // download と同じ理由
+        defer ar.deinit();
+        const r = std.process.Child.run(.{ .allocator = ar.allocator(), .argv = &.{ ytdlp, "-q", "--no-warnings", "--no-playlist", "--no-part", "--socket-timeout", "15", "--match-filter", "!is_live & aspect_ratio>1", "-f", "bv*[height<=360][ext=mp4]/b[height<=360]/wv*", "--download-sections", "*0-45", "-o", tmp, url } }) catch |e| {
             if (e == error.FileNotFound) have_ytdlp = false;
             return "";
         };
-        std.heap.page_allocator.free(r.stdout);
-        std.heap.page_allocator.free(r.stderr);
         if (r.term != .Exited or r.term.Exited != 0) {
             std.fs.cwd().deleteFile(tmp) catch {};
             return "";
