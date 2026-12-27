@@ -83,7 +83,7 @@ src/
   wm/        River 0.4 以降で使う内蔵のウィンドウマネージャ
   hand/ face/  手の操作(認識は ame-handtrack を動かす)・顔の認証(カメラ)
   platform/  OS ごとの違い(Linux / FreeBSD)・イベントループ
-  lib/       画面にも OS にも依存しない部品(lrc・ai・mcp・agentfmt・appid・config・weather・aap・nothing・btaudio・secretstore)
+  lib/       画面にも OS にも依存しない部品(lrc・ai・mcp・agentfmt・appid・config・weather・aap・nothing・btaudio・secretstore・http)
   cmd/       Zig の小さな道具(ame-lyrics・ame-ai・ame-agent・ame-config・ame-weather・ame-airpods・ame-headset・ame-handtrack・ame-keyring・
              amaterasu・ame-tajikara・ame-yatagarasu・ame-rec・ame-pvkit・ame-iwato・ame-clip(ame-copy / ame-paste)。sysbus.zig は D-Bus の共通の包み)
 anim/        Odin: ばね・あいまい検索・主色抽出・FFT・画像の縮小(C ABI。wasm32 にも同じものをビルド)

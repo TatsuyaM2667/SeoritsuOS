@@ -8,8 +8,8 @@
 #   GitHub のリポジトリが無ければ gh で作る(公開)。要るもの: git, gh(ログイン済み), zig 0.13, odin
 set -eu
 
-OWNER=TatsuyaM2667
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+. "$ROOT/scripts/components.sh"
 # Zig は 0.13(ame-shell と同じ)。ame-shell の install.sh が入れる場所にあればそれを使う
 ZIG013=$HOME/.cache/ame-shell/toolchain/zig-linux-x86_64-0.13.0/zig
 if [ -z "${ZIG:-}" ]; then
@@ -17,24 +17,6 @@ if [ -z "${ZIG:-}" ]; then
 fi
 DRY=0
 if [ "${1:-}" = "--dry-run" ]; then DRY=1; shift; fi
-
-# 名前|使う部品(src/lib のファイル名、空白区切り)|外部コマンド|ほかに要るもの(dbus = libdbus / ame-hand = 手の認識)|説明
-COMPONENTS='ame-lyrics|lrc|curl||曲の同期歌詞(LRC)を探す小さなコマンド(LRCLIB・NetEase・Kugou、キャッシュつき)
-ame-ai|ai mcp paths|ame-yatagarasu||いろいろな会社の AI と標準入出力で話す小さなコマンド(MCP のツール呼び出しつき)
-ame-agent|agentfmt|||コーディング CLI(Claude Code・Gemini・Codex・OpenCode・Kimi)の出力を共通の JSON の行に直すフィルタ
-ame-config|config|||ame-shell の設定ファイル(config.ame)の文法と値を確かめる小さなコマンド
-ame-weather|weather|ame-yatagarasu||今の天気を wttr.in から取ってくる小さなコマンド(文字 / JSON)
-ame-airpods|aap|bluetoothctl||AirPods の頭の動き・電池を Bluetooth(AAP)で読む小さなコマンド(Linux)
-ame-handtrack||ame-yatagarasu|ame-hand|カメラに映った手の形と位置・関節 21 点を JSON の行で流し続ける小さなコマンド(Linux)
-ame-keyring|secretstore||dbus|鍵束(org.freedesktop.secrets)。アプリが API キー・パスワードをしまう Secret Service(gnome-keyring の代わり)
-amaterasu|paths||dbus|画面の明るさを読む・変える・覚えて戻す小さなコマンド(brightnessctl の代わり。root なしで logind 経由)
-ame-tajikara|paths||dbus|電源プロファイル(省電力・バランス・高性能)を読む・変える小さなコマンド(powerprofilesctl の代わり)
-ame-uzume||libpulse||音量を読む・変える・消音・見張る・出力先を選ぶ小さなコマンド(Odin。wpctl・pactl の代わり)
-ame-hamon|fft|libpulse-simple||今鳴っている音のスペクトラムを 1 行ずつ流す小さなコマンド(Odin。cava の代わり)
-ame-yatagarasu|||ssl|URL の中身を取ってくる小さなコマンド(curl の代わり。curl と同じオプションを読む。暗号は OpenSSL)
-ame-clip|ext-data-control-v1||wayland|Wayland のクリップボードに入れる・出す小さなコマンド ame-copy / ame-paste(wl-copy・wl-paste の代わり)
-ame-rec|ext-foreign-toplevel-list-v1 ext-image-capture-source-v1 ext-image-copy-capture-v1|ffmpeg|wayland|画面を動画に録る小さなコマンド(wf-recorder の代わり)
-ame-iwato|ext-session-lock-v1|libpam|wayland-xkb|画面をロックする小さなコマンド(swaylock の代わり。名前は天岩戸から)'
 
 REV=$(git -C "$ROOT" rev-parse --short HEAD)
 if [ -n "$(git -C "$ROOT" status --porcelain -- src/cmd src/lib odin anim)" ]; then
@@ -79,7 +61,8 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const lib = b.createModule(.{ .root_source_file = b.path("src/lib/lib.zig") });$x_dep
+    // ほかの Zig のプロジェクトからは b.dependency("$1", …).module("$1") で読める
+    const lib = b.addModule("$1", .{ .root_source_file = b.path("src/lib/lib.zig") });$x_dep
 
     const exe = b.addExecutable(.{ .name = "$1", .root_source_file = b.path("src/main.zig"), .target = target, .optimize = optimize });
     exe.root_module.addImport("ame_lib", lib);
@@ -190,46 +173,101 @@ gen_lib() { # $@ = 部品
 	echo "}"
 }
 
-gen_readme() { # $1 名前 $2 説明 $3 外部コマンド $4 ほかに要るもの
-	echo "# $1"
-	echo
-	echo "$2。"
-	echo
-	echo "[SeoritsuOS](https://github.com/$OWNER/SeoritsuOS)(Wayland のデスクトップシェル。旧名 ame-shell)の一部を、単独で使えるように切り出したものです。"
-	echo "ame-shell は画面の要らない仕事を、1 つのことをして標準入出力でやりとりする小さなコマンドに分けています。これはその 1 つです。"
-	echo
-	echo "## 使い方"
-	echo
-	echo '```text'
-	# 道具のファイルの先頭の説明(// の行)をそのまま
-	sed -n '/^\/\//!q; s|^// \{0,1\}||p' "$5"
-	echo '```'
-	echo
-	echo "## ビルド"
-	echo
-	echo '```sh'
+gen_readme() { # $1 名前 $2 説明 $3 実行に要るもの $4 作るときに要るもの $5 元のファイル $6 使う部品(wayland はプロトコル)
 	case "$4" in
-	odin) echo "sh build.sh   # ./$1(Odin dev-2026-11a 以降。libpulse などは実行時に読むので、ヘッダも -dev パッケージも要らない)" ;;
-	wayland) echo "zig build -Doptimize=ReleaseSafe   # zig-out/bin(Zig 0.13、libc・wayland-client・wayland-scanner)" ;;
-	wayland-xkb) echo "zig build -Doptimize=ReleaseSafe   # zig-out/bin/$1(Zig 0.13、libc・wayland-client・xkbcommon・wayland-scanner)" ;;
-	dbus) echo "zig build -Doptimize=ReleaseSafe   # zig-out/bin/$1(Zig 0.13、libc と libdbus)" ;;
-	ssl) echo "zig build -Doptimize=ReleaseSafe   # zig-out/bin/$1(Zig 0.13、libc と OpenSSL の libssl)" ;;
-	ame-hand) echo "zig build -Doptimize=ReleaseSafe   # zig-out/bin/$1(Zig 0.13、libc。手の認識の ame-hand は初回に取ってくる)" ;;
-	*) echo "zig build -Doptimize=ReleaseSafe   # zig-out/bin/$1(Zig 0.13、libc だけ)" ;;
+	odin) build="sh build.sh"; tests="odin test ."; bin="./$1" ;;
+	*) build="zig build -Doptimize=ReleaseSafe"; tests="zig build test"; bin="zig-out/bin/$1" ;;
 	esac
-	if [ "$4" = odin ]; then echo "odin test ."; else echo "zig build test"; fi
-	echo '```'
-	if [ -n "$3" ]; then
-		echo
-		echo "実行に要るもの: \`$3\`"
+	[ "$1" = ame-clip ] && bin="zig-out/bin/ame-copy・ame-paste"
+	case "$4" in
+	odin) tool="Odin dev-2026-11a 以降(libpulse などは実行時に読むので、開発用のパッケージは要らない)"; pkgs="" ;;
+	*) tool="Zig 0.13" ;;
+	esac
+	case "$4" in
+	dbus) pkgs="Debian・Ubuntu: libdbus-1-dev pkgconf / Fedora: dbus-devel / Alpine: dbus-dev pkgconf / FreeBSD: dbus pkgconf" ;;
+	ssl) pkgs="Debian・Ubuntu: libssl-dev pkgconf / Fedora: openssl-devel / Alpine: openssl-dev pkgconf / FreeBSD: 要らない(ベースにある)" ;;
+	wayland) pkgs="Debian・Ubuntu: libwayland-dev pkgconf / Fedora: wayland-devel / Alpine: wayland-dev pkgconf / FreeBSD: wayland pkgconf" ;;
+	wayland-xkb) pkgs="Debian・Ubuntu: libwayland-dev libxkbcommon-dev pkgconf / Fedora: wayland-devel libxkbcommon-devel / Alpine: wayland-dev libxkbcommon-dev pkgconf / FreeBSD: wayland libxkbcommon pkgconf" ;;
+	ame-hand) pkgs="要らない(手の認識の ame-hand は、初回に zig が取ってくる)" ;;
+	*) pkgs="" ;;
+	esac
+	cat <<EOF
+# $1
+
+$(en_desc "$1").
+
+$2。
+
+- 動くところ: $(runs_on "$1" "$6")
+- 1 つのことだけをして、標準入出力でやりとりします(Unix の考え方)。どのデスクトップ・スクリプト・バーからも使えます。[SeoritsuOS](https://github.com/$OWNER/SeoritsuOS)(旧名 ame-shell)から切り出したもので、SeoritsuOS は要りません。
+
+## 使い方
+
+\`\`\`text
+$(sed -n '/^\/\//!q; s|^// \{0,1\}||p' "$5")
+\`\`\`
+
+## 入れ方
+
+Arch Linux(AUR):
+
+\`\`\`sh
+yay -S $1-git
+\`\`\`
+
+ほかの OS(ソースから):
+
+\`\`\`sh
+git clone https://github.com/$OWNER/$1.git && cd $1
+$build   # $bin
+$tests
+EOF
+	if [ "$4" = odin ]; then
+		echo "install -Dm755 $1 ~/.local/bin/$1   # FreeBSD では install -m755"
+	else
+		echo "zig build -Doptimize=ReleaseSafe --prefix ~/.local   # ~/.local/bin に入れる"
 	fi
-	echo
-	echo "## このリポジトリについて"
-	echo
-	echo "正本は SeoritsuOS の \`${5#"$ROOT"/}\` です。このリポジトリは \`scripts/split-repos.sh\` が生成して同期しています。"
-	echo "直したいところがあれば ame-shell の方へお願いします。"
-	echo
-	echo "ライセンス: GPL-3.0(ame-shell と同じ)"
+	cat <<EOF
+\`\`\`
+
+- 作るのに要るもの: $tool
+EOF
+	[ -z "$pkgs" ] || echo "- 開発用のパッケージ: $pkgs"
+	case "$3" in
+	"") ;;
+	curl) echo "- 実行に要るもの: \`curl\`(または [ame-yatagarasu](https://github.com/$OWNER/ame-yatagarasu)。両方あれば ame-yatagarasu を使う)" ;;
+	bluetoothctl) echo "- 実行に要るもの: \`bluetoothctl\`(BlueZ)" ;;
+	*) echo "- 実行に要るもの: \`$3\`" ;;
+	esac
+	if [ "$4" != odin ]; then
+		cat <<EOF
+
+## 部品として組み込む
+
+コマンドとして呼ぶほかに、Zig 0.13 のプロジェクトの依存に入れて、一緒に作れます。
+
+\`\`\`sh
+zig fetch --save git+https://github.com/$OWNER/$1
+\`\`\`
+
+\`\`\`zig
+const dep = b.dependency("$1", .{ .target = target, .optimize = optimize });
+b.installArtifact(dep.artifact("$([ "$1" = ame-clip ] && echo ame-copy || echo "$1")")); // コマンドを自分のものと一緒に入れる
+EOF
+		case "$4" in
+		wayland*) ;;
+		*) [ -z "$6" ] || echo "exe.root_module.addImport(\"$1\", dep.module(\"$1\")); // 中の部品($(echo "$6" | sed 's/ /・/g'))を @import(\"$1\") で使う" ;;
+		esac
+		echo '```'
+	fi
+	cat <<EOF
+
+## このリポジトリについて
+
+正本は SeoritsuOS の \`${5#"$ROOT"/}\` です。このリポジトリは \`scripts/split-repos.sh\` が生成して同期しています。直したいところがあれば SeoritsuOS の方へお願いします。
+
+ライセンス: GPL-3.0(SeoritsuOS と同じ)
+EOF
 }
 
 echo "$COMPONENTS" | while IFS='|' read -r name mods needs extra desc; do
@@ -261,7 +299,7 @@ echo "$COMPONENTS" | while IFS='|' read -r name mods needs extra desc; do
 		fi
 		printf '#!/bin/sh\n# %s をビルドする(POSIX sh。Odin dev-2026-11a 以降)\nset -eu\ncd "$(dirname "$0")"\nexec odin build . -out:%s -o:speed "$@"\n' "$name" "$name" > "$dir/build.sh"
 		chmod +x "$dir/build.sh"
-		gen_readme "$name" "$desc" "$needs" odin "$ROOT/odin/$name/main.odin" > "$dir/README.md"
+		gen_readme "$name" "$desc" "$needs" odin "$ROOT/odin/$name/main.odin" "$mods" > "$dir/README.md"
 		printf '%s\n' "$name" > "$dir/.gitignore"
 		check="sh build.sh && odin test . -define:ODIN_TEST_LOG_LEVEL=warning"
 		clean="$name"
@@ -277,7 +315,7 @@ echo "$COMPONENTS" | while IFS='|' read -r name mods needs extra desc; do
 		gen_build_wayland "$name" "$extra" "$plist" > "$dir/build.zig"
 		gen_zon "$name" "" > "$dir/build.zig.zon"
 		sed 's/"build.zig", "build.zig.zon", "src",/"build.zig", "build.zig.zon", "src", "protocol",/' "$dir/build.zig.zon" > "$dir/zon.tmp" && mv "$dir/zon.tmp" "$dir/build.zig.zon"
-		gen_readme "$name" "$desc" "$needs" "$extra" "$src" > "$dir/README.md"
+		gen_readme "$name" "$desc" "$needs" "$extra" "$src" "$mods" > "$dir/README.md"
 		printf '.zig-cache/\nzig-out/\n' > "$dir/.gitignore"
 		check='"$ZIG" build && "$ZIG" build test'
 		clean=".zig-cache zig-out"
@@ -291,7 +329,7 @@ echo "$COMPONENTS" | while IFS='|' read -r name mods needs extra desc; do
 		gen_lib $mods > "$dir/src/lib/lib.zig"
 		gen_build "$name" "$extra" > "$dir/build.zig"
 		gen_zon "$name" "$extra" > "$dir/build.zig.zon"
-		gen_readme "$name" "$desc" "$needs" "$extra" "$ROOT/src/cmd/$name.zig" > "$dir/README.md"
+		gen_readme "$name" "$desc" "$needs" "$extra" "$ROOT/src/cmd/$name.zig" "$mods" > "$dir/README.md"
 		printf '.zig-cache/\nzig-out/\n' > "$dir/.gitignore"
 		check='"$ZIG" build && "$ZIG" build test'
 		clean=".zig-cache zig-out"

@@ -14,7 +14,7 @@
 //   {"type":"error","message":…}                      失敗(終了コード 1)
 //   {"type":"done"}
 // --mcp で選んだ stdio の MCP サーバを起動し、ツールをモデルに渡す。モデルが呼んだら実行して結果を返し、
-// 続きを答えさせる(12 往復まで)。API キーはコマンドラインに出さず ame-yatagarasu の標準入力(-K -。curl と同じ書き方)で渡す。
+// 続きを答えさせる(12 往復まで)。API キーはコマンドラインに出さず ame-yatagarasu(無ければ curl)の標準入力(-K -)で渡す。
 // 止めるときはプロセスグループごと(ame-yatagarasu・MCP サーバも)止める。
 const std = @import("std");
 const lib = @import("ame_lib");
@@ -255,11 +255,11 @@ fn request(a: std.mem.Allocator, p: usize, base: []const u8, mdl: []const u8, sy
     ai.buildCurlConfig(&cfg, p, url, k, path) catch return .{ .text = "", .calls = &.{}, .failed = "設定を作れませんでした" };
     @memset(&kb, 0);
 
-    var ch = std.process.Child.init(&.{ "ame-yatagarasu", "-sS", "-N", "--connect-timeout", "15", "--max-time", "900", "-w", "\n" ++ HTTP_MARK ++ "%{http_code}\n", "-K", "-" }, a);
+    var ch = std.process.Child.init(&.{ lib.http.cmd(), "-sS", "-N", "--connect-timeout", "15", "--max-time", "900", "-w", "\n" ++ HTTP_MARK ++ "%{http_code}\n", "-K", "-" }, a);
     ch.stdin_behavior = .Pipe;
     ch.stdout_behavior = .Pipe;
     ch.stderr_behavior = .Pipe;
-    ch.spawn() catch return .{ .text = "", .calls = &.{}, .failed = "ame-yatagarasu を起動できませんでした" };
+    ch.spawn() catch return .{ .text = "", .calls = &.{}, .failed = "ame-yatagarasu も curl も起動できませんでした" };
     ch.stdin.?.writeAll(cfg.items) catch {};
     @memset(cfg.items, 0);
     ch.stdin.?.close();
@@ -435,7 +435,7 @@ pub fn main() !void {
         var kb: [512]u8 = undefined;
         var cfg = std.ArrayList(u8).init(a);
         try ai.buildCurlConfig(&cfg, p, try std.fmt.allocPrint(a, "{s}/models", .{base}), ai.key(p, &kb), null);
-        var ch = std.process.Child.init(&.{ "ame-yatagarasu", "-sS", "--connect-timeout", "10", "--max-time", "30", "-K", "-" }, a);
+        var ch = std.process.Child.init(&.{ lib.http.cmd(), "-sS", "--connect-timeout", "10", "--max-time", "30", "-K", "-" }, a);
         ch.stdin_behavior = .Pipe;
         ch.stdout_behavior = .Pipe;
         try ch.spawn();

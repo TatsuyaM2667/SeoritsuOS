@@ -42,6 +42,7 @@ pub const sdf = @import("sdf.zig");
 pub const ical = @import("ical.zig");
 pub const mail = @import("mail.zig");
 pub const imap = @import("imap.zig");
+pub const http = @import("http.zig");
 
 test {
     _ = lrc;
@@ -85,4 +86,5 @@ test {
     _ = ical;
     _ = mail;
     _ = imap;
+    _ = http;
 }
