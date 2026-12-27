@@ -371,7 +371,7 @@ fn reason(e: anyerror) []const u8 {
     return switch (e) {
         error.Denied => "許可が切れています(ame-cal login でつなぎ直してください)",
         error.Offline => "つながりません",
-        error.NoYatagarasu => "ame-yatagarasu がありません",
+        error.NoYatagarasu => "ame-yatagarasu も curl もありません",
         error.Untrusted => "知らないサーバーへ案内されたので、やめました",
         error.NoFile => "ファイルが読めません",
         error.ReadOnly => "このカレンダーには書き込めません(Google は、前の版でつないだなら ame-cal login google でつなぎ直してください)",

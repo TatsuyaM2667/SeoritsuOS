@@ -88,7 +88,10 @@ EOF
 # copy_siblings <道具の .zig> <写し先>: 道具が import する src/cmd の共通のファイル(sysbus.zig・pam.zig など)を写す
 copy_siblings() {
 	for m in $(grep -o '@import("[a-z0-9_]*\.zig")' "$1" | sed 's/.*("\(.*\)")/\1/'); do
-		[ -f "$ROOT/src/cmd/$m" ] && cp "$ROOT/src/cmd/$m" "$2/$m"
+		if [ -f "$ROOT/src/cmd/$m" ] && [ ! -f "$2/$m" ]; then
+			cp "$ROOT/src/cmd/$m" "$2/$m"
+			copy_siblings "$ROOT/src/cmd/$m" "$2" # 共通のファイルが、さらに使うもの
+		fi
 	done
 	return 0
 }
@@ -237,7 +240,8 @@ EOF
 	"") ;;
 	curl) echo "- 実行に要るもの: \`curl\`(または [ame-yatagarasu](https://github.com/$OWNER/ame-yatagarasu)。両方あれば ame-yatagarasu を使う)" ;;
 	bluetoothctl) echo "- 実行に要るもの: \`bluetoothctl\`(BlueZ)" ;;
-	*) echo "- 実行に要るもの: \`$3\`" ;;
+	ame-yatagarasu) echo "- 実行に要るもの: [ame-yatagarasu](https://github.com/$OWNER/ame-yatagarasu)(WebSocket を使うので、curl では代われない)" ;;
+	*) echo "- 実行に要るもの: \`$(echo "$3" | sed 's/ /`・`/g')\`" ;;
 	esac
 	if [ "$4" != odin ]; then
 		cat <<EOF

@@ -1,4 +1,4 @@
-// https の通信(ame-yatagarasu に任せる)と、Google の許可(OAuth 2.0)。ame-cal と ame-fumi が使う。
+// https の通信(ame-yatagarasu か curl に任せる)と、Google の許可(OAuth 2.0)。ame-cal と ame-fumi が使う。
 // 秘密はコマンドラインに出さず、標準入力で渡す。
 const std = @import("std");
 
@@ -28,7 +28,7 @@ pub fn http(a: std.mem.Allocator, method: []const u8, url: []const u8, headers: 
     try quoted(w, "request", method);
     for (headers) |h| try quoted(w, "header", h);
     if (body.len > 0) try quoted(w, "data-binary", body);
-    var ch = std.process.Child.init(&.{ "ame-yatagarasu", "-s", "--compressed", "--max-time", "40", "--max-filesize", "33554432", "-w", "\n%{http_code}", "-K", "-" }, a);
+    var ch = std.process.Child.init(&.{ @import("ame_lib").http.cmd(), "-s", "--compressed", "--max-time", "40", "--max-filesize", "33554432", "-w", "\n%{http_code}", "-K", "-" }, a);
     ch.stdin_behavior = .Pipe;
     ch.stdout_behavior = .Pipe;
     ch.stderr_behavior = .Ignore;

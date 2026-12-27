@@ -51,13 +51,14 @@ quote_all() { for x in "$@"; do printf " '%s'" "$x"; done | sed 's/^ //'; }
 gen_pkgbuild() { # $1 名前 $2 実行に要るもの $3 作るときに要るもの $4 版 $5 部品の種類(odin / zig)
 	depends=glibc
 	makedepends=git
-	case "$2" in
-	curl) depends="$depends curl" ;;
-	bluetoothctl) depends="$depends bluez-utils" ;;
-	ffmpeg) depends="$depends ffmpeg" ;;
-	libpam) depends="$depends pam" ;;
-	libpulse*) depends="$depends libpulse" ;;
-	esac
+	for x in $2; do
+		case "$x" in
+		bluetoothctl) depends="$depends bluez-utils" ;;
+		libpam) depends="$depends pam" ;;
+		libpulse*) depends="$depends libpulse" ;;
+		*) depends="$depends $x" ;; # パッケージの名前と同じもの(ame-yatagarasu は AUR の ame-yatagarasu-git が受け持つ)
+		esac
+	done
 	case "$3" in
 	dbus) depends="$depends dbus" ;;
 	ssl) depends="$depends openssl" ;;

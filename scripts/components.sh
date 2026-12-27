@@ -19,7 +19,13 @@ ame-hamon|fft|libpulse-simple||今鳴っている音のスペクトラムを 1 �
 ame-yatagarasu|||ssl|URL の中身を取ってくる小さなコマンド(curl の代わり。curl と同じオプションを読む。暗号は OpenSSL)
 ame-clip|ext-data-control-v1||wayland|Wayland のクリップボードに入れる・出す小さなコマンド ame-copy / ame-paste(wl-copy・wl-paste の代わり)
 ame-rec|ext-foreign-toplevel-list-v1 ext-image-capture-source-v1 ext-image-copy-capture-v1|ffmpeg|wayland|画面を動画に録る小さなコマンド(wf-recorder の代わり)
-ame-iwato|ext-session-lock-v1|libpam|wayland-xkb|画面をロックする小さなコマンド(swaylock の代わり。名前は天岩戸から)'
+ame-iwato|ext-session-lock-v1|libpam|wayland-xkb|画面をロックする小さなコマンド(swaylock の代わり。名前は天岩戸から)
+ame-headset|nothing btaudio aap|pipewire wireplumber bluetoothctl||ヘッドホン・イヤホンの設定(ノイズ制御・イコライザ・LDAC などのコーデック・電池)を読む・変える小さなコマンド(Nothing / CMF・AirPods。Linux)
+ame-smooth||pipewire rtkit|dbus|動いている PipeWire を、音が途切れにくいように整える小さなコマンド(優先処理・処理の長さの下限。再起動しない。Linux)
+ame-portal|portal|||今の回線が、ブラウザでのログインを求めているか(フリー Wi-Fi など)を確かめる小さなコマンド
+ame-cal|ical http|curl|dbus|カレンダー(CalDAV。Google・iCloud・Nextcloud・ics)の予定を取ってくる・書き込む小さなコマンド
+ame-hazard|hazard weather|ame-yatagarasu||世界の自然災害(緊急地震速報・地震・津波・噴火など)を JSON の行で流し続ける小さなコマンド
+ame-track|track http|curl||航空機と船の今の位置を JSON の行で流し続ける小さなコマンド'
 
 # 英語の説明(AUR の pkgdesc と README の 1 行目)
 en_desc() {
@@ -40,14 +46,20 @@ en_desc() {
 	ame-clip) echo "Wayland clipboard commands: ame-copy and ame-paste" ;;
 	ame-rec) echo "Wayland screen recorder to video or GIF (ext-image-copy-capture-v1)" ;;
 	ame-iwato) echo "Small Wayland screen locker (ext-session-lock-v1)" ;;
+	ame-headset) echo "Read and change headphone settings: ANC, EQ, LDAC and codecs, battery (Nothing/CMF, AirPods)" ;;
+	ame-smooth) echo "Reduce audio dropouts by tuning a running PipeWire (realtime priority, minimum quantum)" ;;
+	ame-portal) echo "Detect captive portals (public Wi-Fi login pages) and print or open the login URL" ;;
+	ame-cal) echo "CalDAV calendar client for the command line (Google, iCloud, Nextcloud, ics)" ;;
+	ame-hazard) echo "Stream natural disasters as JSON lines (Japanese early warnings, USGS, GDACS, EONET)" ;;
+	ame-track) echo "Stream live aircraft and ship positions as JSON lines" ;;
 	esac
 }
 
 # 動く OS(README に書く)
 runs_on() {
 	case "$1" in
-	ame-lyrics | ame-ai | ame-agent | ame-config | ame-weather | ame-yatagarasu) echo "Linux(glibc / musl)・FreeBSD・macOS" ;;
-	ame-keyring) echo "D-Bus のある Linux(glibc / musl)・FreeBSD" ;;
+	ame-lyrics | ame-ai | ame-agent | ame-config | ame-weather | ame-yatagarasu | ame-portal | ame-hazard | ame-track) echo "Linux(glibc / musl)・FreeBSD・macOS" ;;
+	ame-keyring | ame-cal) echo "D-Bus のある Linux(glibc / musl)・FreeBSD" ;;
 	ame-uzume | ame-hamon) echo "PulseAudio か PipeWire(pipewire-pulse)のある Linux・FreeBSD" ;;
 	ame-clip | ame-rec | ame-iwato) echo "Linux・FreeBSD の Wayland。要るプロトコル: $2" ;;
 	*) echo "Linux(glibc / musl)" ;;
