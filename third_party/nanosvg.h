@@ -210,6 +210,14 @@ void nsvgDelete(NSVGimage* image);
 #define NSVG_ALIGN_SLICE 2
 
 #define NSVG_NOTUSED(v) do { (void)(1 ? (void)0 : ( (void)(v) ) ); } while(0)
+
+// ame-shell: 数を int にする。NaN と、int に入らない大きさは、そのまま変えると未定義の動きになる
+// (CVE-2026-88366・88367・88368。本家は 239e102e の時点で未修正)
+static int nsvg__toInt(float f)
+{
+	if (!(f > -1.0e9f)) return f != f ? 0 : -1000000000;
+	return f < 1.0e9f ? (int)f : 1000000000;
+}
 #define NSVG_RGB(r, g, b) (((unsigned int)r) | ((unsigned int)g << 8) | ((unsigned int)b << 16))
 
 #ifdef _MSC_VER
@@ -1304,9 +1312,9 @@ static unsigned int nsvg__parseColorRGB(const char* str)
 			else break;
 		}
 		if (i == 3) {
-			rgbi[0] = roundf(rgbf[0] * 2.55f);
-			rgbi[1] = roundf(rgbf[1] * 2.55f);
-			rgbi[2] = roundf(rgbf[2] * 2.55f);
+			rgbi[0] = (unsigned int)nsvg__toInt(roundf(rgbf[0] * 2.55f));
+			rgbi[1] = (unsigned int)nsvg__toInt(roundf(rgbf[1] * 2.55f));
+			rgbi[2] = (unsigned int)nsvg__toInt(roundf(rgbf[2] * 2.55f));
 		} else {
 			rgbi[0] = rgbi[1] = rgbi[2] = 128;
 		}
@@ -2308,7 +2316,8 @@ static void nsvg__pathArcTo(NSVGparser* p, float* cpx, float* cpy, float* args, 
 
 	// Split arc into max 90 degree segments.
 	// The loop assumes an iteration per end point (including start and end), this +1.
-	ndivs = (int)(fabsf(da) / (NSVG_PI*0.5f) + 1.0f);
+	ndivs = nsvg__toInt(fabsf(da) / (NSVG_PI*0.5f) + 1.0f);
+	if (ndivs < 1 || ndivs > 8) return; // ame-shell: 弧は 1 周まで(NaN はここで止まる)
 	hda = (da / (float)ndivs) / 2.0f;
 	// Fix for ticket #179: division by 0: avoid cotangens around 0 (infinite)
 	if ((hda < 1e-3f) && (hda > -1e-3f))

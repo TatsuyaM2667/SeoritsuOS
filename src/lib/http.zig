@@ -6,6 +6,20 @@ pub fn cmd() []const u8 {
     return pick(std.posix.getenv("PATH") orelse "");
 }
 
+/// 外から来た URL(配信・記事・曲の情報など)を、通信のコマンドに渡してよいか。
+/// http / https だけ。空白・制御文字や、- で始まってオプションと読まれるものを通さない
+pub fn ok(url: []const u8) bool {
+    if (!std.ascii.startsWithIgnoreCase(url, "https://") and !std.ascii.startsWithIgnoreCase(url, "http://")) return false;
+    for (url) |ch| if (ch <= ' ' or ch == 0x7f) return false;
+    return true;
+}
+
+test ok {
+    const T = std.testing;
+    try T.expect(ok("https://a.example/x?q=1") and ok("HTTP://a/"));
+    for ([_][]const u8{ "", "-K/tmp/x", "file:///etc/passwd", "ftp://a/", "https://a/ -o x", "https://a/\nX: y", "//a/x" }) |u| try T.expect(!ok(u));
+}
+
 fn pick(path: []const u8) []const u8 {
     var it = std.mem.tokenizeScalar(u8, path, ':');
     while (it.next()) |dir| {

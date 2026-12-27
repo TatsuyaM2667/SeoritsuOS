@@ -123,10 +123,10 @@ fn danceMeta(dir: []const u8) ?*DanceMeta {
         var w: c_int = 0;
         var h: c_int = 0;
         var n: c_int = 0;
-        if (c.stbi_load_from_memory(pic.ptr, @intCast(pic.len), &w, &h, &n, 4)) |px| {
+        if (c.stbi_info_from_memory(pic.ptr, @intCast(pic.len), &w, &h, &n) != 0 and gfx.sane(w, h)) if (c.stbi_load_from_memory(pic.ptr, @intCast(pic.len), &w, &h, &n, 4)) |px| {
             while (w > 128 or h > 128) lib.pixels.halveInPlace(px, &w, &h); // 行のアイコンは 38px
             m.* = .{ .title = m.title, .artist = m.artist, .px = px, .w = w, .h = h };
-        }
+        };
     }
     return if (m.title != null or m.px != null) m else null;
 }

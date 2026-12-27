@@ -6,10 +6,16 @@
 //
 // サンドボックス: ウィジェットに与える import は "ame.action" だけ。WASI は有効にしないので
 // ファイル・ネットワーク・時計にも触れられない(時刻はホストがストアに書き込む)。
-// メモリは 1MiB 固定(ビルド時に max_memory で制限)。
+// ほかの人が作ったものも動かすので、中身は信じない: 読み込むときに wasm3 が検証し、メモリの量と 1 回の実行量に上限を付け、
+// ウィジェットが返す番地は、使うたびにメモリの中かを確かめる。
 const std = @import("std");
 const c = @import("../c.zig");
 const abi = @import("widget_abi.zig");
+
+/// ウィジェット 1 つのメモリの上限(同梱のものは 1MiB で作っている)
+const MEMORY_MAX = 4 << 20;
+/// 1 回の呼び出しで実行できる量(同梱のものは多くて数万。無限ループなら、ここで止まる)
+const GAS = 20_000_000;
 
 pub const ActionFn = *const fn (ctx: *anyopaque, action: abi.Action, value: f32) void;
 
@@ -22,6 +28,7 @@ pub const Widget = struct {
     bytes: []u8 = &.{},
     env: c.IM3Environment = null,
     rt: c.IM3Runtime = null,
+    mod: c.IM3Module = null,
     f_frame: c.IM3Function = null,
     f_height: c.IM3Function = null,
     f_pointer: c.IM3Function = null,
@@ -66,25 +73,26 @@ pub const Widget = struct {
         // スタック 64KiB。userdata に自分を入れて import 関数から引けるようにする。
         self.rt = c.m3_NewRuntime(self.env, 64 * 1024, self) orelse return error.Wasm;
         errdefer c.m3_FreeRuntime(self.rt);
+        try check(c.m3_SetResourceLimit(self.rt, c.c_m3Limit_MemoryBytes, MEMORY_MAX), "memory limit");
+        try check(c.m3_SetResourceLimit(self.rt, c.c_m3Limit_GasUnits, GAS), "gas limit");
         var module: c.IM3Module = null;
         try check(c.m3_ParseModule(self.env, &module, self.bytes.ptr, @intCast(self.bytes.len)), "parse");
-        try check(c.m3_LoadModule(self.rt, module), "load");
+        try check(c.m3_LoadModule(self.rt, module), "load"); // 失敗しても、module は rt のもの
+        self.mod = module;
         // import が無いウィジェットもあるので「見つからない」は無視する
         const r = c.m3_LinkRawFunction(module, "ame", "action", "v(if)", hostAction);
         if (r != null and r != c.m3Err_functionLookupFailed) try check(r, "link action");
 
-        try check(c.m3_FindFunction(&self.f_frame, self.rt, "ame_frame"), "ame_frame");
-        try check(c.m3_FindFunction(&self.f_height, self.rt, "ame_height"), "ame_height");
-        try check(c.m3_FindFunction(&self.f_pointer, self.rt, "ame_pointer"), "ame_pointer");
-        try check(c.m3_FindFunction(&self.f_state, self.rt, "ame_state"), "ame_state");
-        try check(c.m3_FindFunction(&self.f_state_size, self.rt, "ame_state_size"), "ame_state_size");
-        var f: c.IM3Function = null;
-        try check(c.m3_FindFunction(&f, self.rt, "ame_store"), "ame_store");
-        self.store_off = try call0(f);
-        try check(c.m3_FindFunction(&f, self.rt, "ame_cmds"), "ame_cmds");
-        self.cmds_off = try call0(f);
-        const mem = self.memory();
-        if (self.store_off + @sizeOf(abi.Store) > mem.len or self.cmds_off >= mem.len) return error.WasmBadLayout;
+        const F32 = c.c_m3Type_f32;
+        const I32 = c.c_m3Type_i32;
+        self.f_frame = try self.find("ame_frame", &.{ F32, F32, F32 }, I32);
+        self.f_height = try self.find("ame_height", &.{F32}, F32);
+        self.f_pointer = try self.find("ame_pointer", &.{ I32, F32, F32 }, I32);
+        self.f_state = try self.find("ame_state", &.{}, I32);
+        self.f_state_size = try self.find("ame_state_size", &.{}, I32);
+        self.store_off = try self.call0(try self.find("ame_store", &.{}, I32));
+        self.cmds_off = try self.call0(try self.find("ame_cmds", &.{}, I32));
+        if (self.slice(self.store_off, @sizeOf(abi.Store)) == null or self.slice(self.cmds_off, 1) == null) return error.WasmBadLayout;
         self.failed = false;
     }
 
@@ -93,6 +101,7 @@ pub const Widget = struct {
         if (self.env != null) c.m3_FreeEnvironment(self.env);
         if (self.bytes.len > 0) self.alloc.free(self.bytes);
         self.rt = null;
+        self.mod = null;
         self.env = null;
         self.bytes = &.{};
     }
@@ -127,24 +136,46 @@ pub const Widget = struct {
     }
 
     fn stateSlice(self: *Widget) ?[]u8 {
-        const off = call0(self.f_state) catch return null;
-        const size = call0(self.f_state_size) catch return null;
-        const mem = self.memory();
-        if (@as(usize, off) + size > mem.len) return null;
-        return mem[off .. off + size];
+        const off = self.call0(self.f_state) catch return null;
+        const size = self.call0(self.f_state_size) catch return null;
+        return self.slice(off, size);
     }
 
-    pub fn memory(self: *Widget) []u8 {
-        var size: u32 = 0;
-        const p = c.m3_GetMemory(self.rt, &size, 0) orelse return &.{};
-        return p[0..size];
+    /// メモリの [off, off + len)。はみ出すなら null(off はウィジェットが決めた値なので、足し算があふれない形で比べる)
+    fn slice(self: *Widget, off: u32, len: usize) ?[]u8 {
+        var size: usize = 0;
+        const p = c.m3_GetMemory(self.mod orelse return null, &size, 0) orelse return null;
+        if (off > size or len > size - off) return null;
+        return p[off..][0..len];
+    }
+
+    /// 関数を探し、引数と戻り値の型まで確かめる。型が違うものを呼ぶと、wasm3 がこちらの変数の外まで読み書きする
+    fn find(self: *Widget, name: [*:0]const u8, args: []const c.M3ValueType, ret: c.M3ValueType) !c.IM3Function {
+        var f: c.IM3Function = null;
+        if (c.m3_FindFunction(&f, self.rt, name) != null) return error.WasmNoFunction;
+        if (c.m3_GetArgCount(f) != args.len or c.m3_GetRetCount(f) != 1 or c.m3_GetRetType(f, 0) != ret) return error.WasmBadType;
+        for (args, 0..) |t, i| if (c.m3_GetArgType(f, @intCast(i)) != t) return error.WasmBadType;
+        return f;
+    }
+
+    /// 呼ぶ(実行できる量は、毎回いっぱいに戻す)
+    fn call(self: *Widget, f: c.IM3Function, args: []const ?*const anyopaque) c.M3Result {
+        _ = c.m3_SetResourceLimit(self.rt, c.c_m3Limit_GasUnits, GAS);
+        return c.m3_Call(f, @intCast(args.len), if (args.len > 0) @ptrCast(@constCast(args.ptr)) else null);
+    }
+
+    fn call0(self: *Widget, f: c.IM3Function) !u32 {
+        if (self.call(f, &.{}) != null) return error.Wasm;
+        var ret: u32 = 0;
+        const rets = [_]?*const anyopaque{&ret};
+        if (c.m3_GetResults(f, 1, @ptrCast(@constCast(&rets))) != null) return error.Wasm;
+        return ret;
     }
 
     /// ホストのデータをウィジェットのメモリへ直接書く(コピー1回、シリアライズ無し)
     pub fn writeStore(self: *Widget, s: *const abi.Store) void {
         if (self.failed) return;
-        const mem = self.memory();
-        const dst = mem[self.store_off .. self.store_off + @sizeOf(abi.Store)];
+        const dst = self.slice(self.store_off, @sizeOf(abi.Store)) orelse return;
         @memcpy(dst, std.mem.asBytes(s));
     }
 
@@ -152,11 +183,11 @@ pub const Widget = struct {
         if (self.failed) return 40;
         var arg = w;
         const args = [_]?*const anyopaque{&arg};
-        if (c.m3_Call(self.f_height, 1, @ptrCast(@constCast(&args))) != null) return 40;
+        if (self.call(self.f_height, &args) != null) return 40;
         var out: f32 = 40;
         const rets = [_]?*const anyopaque{&out};
         _ = c.m3_GetResults(self.f_height, 1, @ptrCast(@constCast(&rets)));
-        return out;
+        return if (std.math.isFinite(out)) std.math.clamp(out, 0, 4000) else 40;
     }
 
     pub const FrameResult = struct { cmds: []align(1) const abi.Cmd, animating: bool };
@@ -167,7 +198,7 @@ pub const Widget = struct {
         var a1 = w;
         var a2 = h;
         const args = [_]?*const anyopaque{ &a0, &a1, &a2 };
-        if (c.m3_Call(self.f_frame, 3, @ptrCast(@constCast(&args)))) |err| {
+        if (self.call(self.f_frame, &args)) |err| {
             std.log.err("wasm: {s}.frame がトラップ: {s}(このウィジェットを停止)", .{ self.nameStr(), std.mem.sliceTo(err, 0) });
             self.failed = true;
             return .{ .cmds = &.{}, .animating = false };
@@ -176,11 +207,9 @@ pub const Widget = struct {
         const rets = [_]?*const anyopaque{&ret};
         _ = c.m3_GetResults(self.f_frame, 1, @ptrCast(@constCast(&rets)));
         const n = ret >> 1;
-        const mem = self.memory();
-        const bytes = @as(usize, n) * @sizeOf(abi.Cmd);
-        if (@as(usize, self.cmds_off) + bytes > mem.len) return .{ .cmds = &.{}, .animating = false };
         // ウィジェットのメモリ上のコマンド配列をそのまま参照する(ゼロコピー)
-        const ptr: [*]align(1) const abi.Cmd = @ptrCast(mem.ptr + self.cmds_off);
+        const mem = self.slice(self.cmds_off, @as(usize, n) * @sizeOf(abi.Cmd)) orelse return .{ .cmds = &.{}, .animating = false };
+        const ptr: [*]align(1) const abi.Cmd = @ptrCast(mem.ptr);
         return .{ .cmds = ptr[0..n], .animating = (ret & 1) != 0 };
     }
 
@@ -188,19 +217,13 @@ pub const Widget = struct {
     /// 無い・メモリの外を指すときは null
     pub fn exportSlice(self: *Widget, name: [*:0]const u8, size: usize) ?[]u8 {
         if (self.failed) return null;
-        var f: c.IM3Function = null;
-        if (c.m3_FindFunction(&f, self.rt, name) != null) return null;
-        const off = call0(f) catch return null;
-        const mem = self.memory();
-        if (@as(usize, off) + size > mem.len) return null;
-        return mem[off .. off + size];
+        const f = self.find(name, &.{}, c.c_m3Type_i32) catch return null;
+        return self.slice(self.call0(f) catch return null, size);
     }
 
     /// コマンドが指す文字列を、ウィジェットのメモリから境界チェック付きで取り出す
     pub fn str(self: *Widget, ptr: u32, len: u32) []const u8 {
-        const mem = self.memory();
-        if (@as(usize, ptr) + len > mem.len) return "";
-        return mem[ptr .. ptr + len];
+        return self.slice(ptr, len) orelse "";
     }
 
     pub fn pointer(self: *Widget, kind: abi.PointerKind, x: f32, y: f32) bool {
@@ -209,7 +232,7 @@ pub const Widget = struct {
         var a1 = x;
         var a2 = y;
         const args = [_]?*const anyopaque{ &k, &a1, &a2 };
-        if (c.m3_Call(self.f_pointer, 3, @ptrCast(@constCast(&args))) != null) return false;
+        if (self.call(self.f_pointer, &args) != null) return false;
         var ret: u32 = 0;
         const rets = [_]?*const anyopaque{&ret};
         _ = c.m3_GetResults(self.f_pointer, 1, @ptrCast(@constCast(&rets)));
@@ -217,19 +240,11 @@ pub const Widget = struct {
     }
 };
 
-fn call0(f: c.IM3Function) !u32 {
-    if (c.m3_Call(f, 0, null) != null) return error.Wasm;
-    var ret: u32 = 0;
-    const rets = [_]?*const anyopaque{&ret};
-    if (c.m3_GetResults(f, 1, @ptrCast(@constCast(&rets))) != null) return error.Wasm;
-    return ret;
-}
-
 /// import "ame.action"(i32, f32) -> void
 fn hostAction(rt: c.IM3Runtime, _: c.IM3ImportContext, sp: [*c]u64, _: ?*anyopaque) callconv(.C) ?*const anyopaque {
     const w: *Widget = @ptrCast(@alignCast(c.m3_GetUserData(rt) orelse return null));
     const id: u32 = @truncate(sp[0]);
     const v: f32 = @bitCast(@as(u32, @truncate(sp[1])));
-    w.host_action(w.host_ctx, @enumFromInt(id), v);
+    if (std.math.isFinite(v)) w.host_action(w.host_ctx, @enumFromInt(id), v);
     return null;
 }

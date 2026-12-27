@@ -218,7 +218,8 @@ fn article(a: std.mem.Allocator, pend: *std.ArrayList(Pend), s: *const Source, c
     if (std.mem.indexOf(u8, img_url, "/s1600/")) |k| img_url = std.fmt.bufPrint(&thn, "{s}/s640/{s}", .{ img_url[0..k], img_url[k + 7 ..] }) catch img_url;
     if (img_url.len == 0 and s.og and (ogs.* < 6 or sev >= 2 or intel.isLive(title))) {
         ogs.* += 1;
-        if (fetch(a, link, 4 << 20)) |html| {
+        // og:image は頭のほうにある。長いページは 1MB で切る
+        if (get(a, link, 1 << 20, true)) |html| {
             if (intel.ogImage(html)) |u| img_url = intel.clean(u, &ib);
         } else |_| {}
     }
@@ -422,7 +423,7 @@ fn run(a: std.mem.Allocator, s: *Source) !void {
             var ub: [128]u8 = undefined;
             const url = try std.fmt.bufPrint(&ub, "https://www.youtube.com/channel/{s}/live", .{ch[1]});
             // 中継していなければ yt-dlp は失敗する(飛ばす)
-            const r = std.process.Child.run(.{ .allocator = a, .argv = &.{ ytdlp, "-q", "--no-warnings", "--no-playlist", "--socket-timeout", "15", "--match-filter", "is_live", "-f", "b[height<=360]/bv*[height<=360]/w", "--print", "title", "--print", "webpage_url", "--print", "urls", url }, .max_output_bytes = 64 << 10 }) catch |e| {
+            const r = @import("ame_lib").run.run(.{ .allocator = a, .argv = &.{ ytdlp, "-q", "--no-warnings", "--no-playlist", "--socket-timeout", "15", "--match-filter", "is_live", "-f", "b[height<=360]/bv*[height<=360]/w", "--print", "title", "--print", "webpage_url", "--print", "urls", url }, .max_output_bytes = 64 << 10 }) catch |e| {
                 if (e == error.FileNotFound) have_ytdlp = false;
                 continue;
             };
@@ -614,7 +615,7 @@ fn attacks(a: std.mem.Allocator) !void {
     for (srcs) |x| try ips.append(x.ip);
     for (c2s) |x| if (ips.items.len < 100) try ips.append(x.ip_address);
     const body = try std.json.stringifyAlloc(a, ips.items[0..@min(ips.items.len, 100)], .{});
-    const r = try std.process.Child.run(.{ .allocator = a, .argv = &.{ "ame-yatagarasu", "-s", "-f", "--max-time", "30", "-A", UA, "-X", "POST", "-d", body, "http://ip-api.com/batch?fields=status,countryCode,lat,lon,query" }, .max_output_bytes = 1 << 20 });
+    const r = try @import("ame_lib").run.run(.{ .allocator = a, .argv = &.{ "ame-yatagarasu", "-s", "-f", "--max-time", "30", "-A", UA, "-X", "POST", "-d", body, "http://ip-api.com/batch?fields=status,countryCode,lat,lon,query" }, .max_output_bytes = 1 << 20 });
     if (r.term != .Exited or r.term.Exited != 0) return error.FetchFailed;
     const Geo = struct { status: []const u8 = "", countryCode: []const u8 = "", lat: f32 = 0, lon: f32 = 0, query: []const u8 = "" };
     const geos = try std.json.parseFromSliceLeaky([]const Geo, a, r.stdout, .{ .ignore_unknown_fields = true });
@@ -662,12 +663,17 @@ fn line(a: std.mem.Allocator, v: anytype) !void {
 }
 
 fn fetch(a: std.mem.Allocator, url: []const u8, max: usize) ![]u8 {
-    // page_allocator で呼ばれることがあるので、そのまま渡さない(download と同じ理由)
-    var ar = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer ar.deinit();
-    const r = try std.process.Child.run(.{ .allocator = ar.allocator(), .argv = &.{ "ame-yatagarasu", "-s", "-L", "-f", "--compressed", "--max-time", "40", "-A", UA, url }, .max_output_bytes = max });
+    return get(a, url, max, false);
+}
+
+/// cut = 長すぎたら、失敗にせず max までを返す
+fn get(a: std.mem.Allocator, url: []const u8, max: usize, cut_long: bool) ![]u8 {
+    if (!@import("ame_lib").http.ok(url)) return error.BadUrl;
+    const r = try @import("ame_lib").run.run(.{ .allocator = a, .argv = &.{ "ame-yatagarasu", "-s", "-L", "-f", "--compressed", "--max-time", "40", "-A", UA, url }, .max_output_bytes = max, .cut = cut_long });
+    a.free(r.stderr);
+    errdefer a.free(r.stdout);
     if (r.term != .Exited or r.term.Exited != 0) return error.FetchFailed;
-    return a.dupe(u8, r.stdout);
+    return r.stdout;
 }
 
 /// キャッシュの名前(URL のハッシュ + 拡張子)
@@ -677,15 +683,15 @@ fn cachePath(key: []const u8, ext: []const u8, buf: []u8) []const u8 {
 
 /// 画像をキャッシュへ落とす(もうあればそれ)。取れなければ ""。途中のファイルを読まれないよう、落としてから名前を変える
 fn download(url: []const u8, ext: []const u8, buf: []u8) []const u8 {
+    if (!@import("ame_lib").http.ok(url)) return "";
     const p = cachePath(url, ext, buf);
     if (p.len == 0) return "";
     std.fs.cwd().access(p, .{}) catch {
         var tb: [620]u8 = undefined;
         const tmp = std.fmt.bufPrint(&tb, "{s}.part", .{p}) catch return "";
-        // page_allocator はそのまま渡さない: Child.run は中でアロケータの ptr を比べるが、page_allocator の ptr は未定義
         var ar = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer ar.deinit();
-        const r = std.process.Child.run(.{ .allocator = ar.allocator(), .argv = &.{ "ame-yatagarasu", "-s", "-L", "-f", "--max-time", "20", "--max-filesize", "4000000", "-A", UA, "-o", tmp, url } }) catch return "";
+        const r = @import("ame_lib").run.run(.{ .allocator = ar.allocator(), .argv = &.{ "ame-yatagarasu", "-s", "-L", "-f", "--max-time", "20", "--max-filesize", "4000000", "-A", UA, "-o", tmp, url } }) catch return "";
         if (r.term != .Exited or r.term.Exited != 0) {
             std.fs.cwd().deleteFile(tmp) catch {};
             return "";
@@ -705,9 +711,9 @@ fn ytClip(vid: []const u8, buf: []u8) []const u8 {
         const tmp = std.fmt.bufPrint(&tb, "{s}.dl.mp4", .{p[0 .. p.len - 4]}) catch return "";
         var ub: [96]u8 = undefined;
         const url = std.fmt.bufPrint(&ub, "https://www.youtube.com/watch?v={s}", .{vid}) catch return "";
-        var ar = std.heap.ArenaAllocator.init(std.heap.page_allocator); // download と同じ理由
+        var ar = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer ar.deinit();
-        const r = std.process.Child.run(.{ .allocator = ar.allocator(), .argv = &.{ ytdlp, "-q", "--no-warnings", "--no-playlist", "--no-part", "--socket-timeout", "15", "--match-filter", "!is_live & aspect_ratio>1", "-f", "bv*[height<=360][ext=mp4]/b[height<=360]/wv*", "--download-sections", "*0-45", "-o", tmp, url } }) catch |e| {
+        const r = @import("ame_lib").run.run(.{ .allocator = ar.allocator(), .argv = &.{ ytdlp, "-q", "--no-warnings", "--no-playlist", "--no-part", "--socket-timeout", "15", "--match-filter", "!is_live & aspect_ratio>1", "-f", "bv*[height<=360][ext=mp4]/b[height<=360]/wv*", "--download-sections", "*0-45", "-o", tmp, url } }) catch |e| {
             if (e == error.FileNotFound) have_ytdlp = false;
             return "";
         };

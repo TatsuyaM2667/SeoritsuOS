@@ -45,7 +45,7 @@ fn now() i64 {
 fn run(argv: []const []const u8) ?[]u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const r = std.process.Child.run(.{ .allocator = arena.allocator(), .argv = argv, .max_output_bytes = 4 << 20 }) catch return null;
+    const r = @import("ame_lib").run.run(.{ .allocator = arena.allocator(), .argv = argv, .max_output_bytes = 4 << 20 }) catch return null;
     if (r.term != .Exited or r.term.Exited != 0) return null;
     return gpa.dupe(u8, r.stdout) catch null;
 }

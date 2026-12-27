@@ -124,7 +124,7 @@ fn emit(a: std.mem.Allocator, k: []const u8, src: []const u8, t: i64, cs: []cons
 }
 
 fn fetch(a: std.mem.Allocator, url: []const u8, max: usize) ![]u8 {
-    const r = try std.process.Child.run(.{ .allocator = a, .argv = &.{ @import("ame_lib").http.cmd(), "-s", "-L", "-f", "--compressed", "--max-time", "40", "-A", UA, "-H", "Digitraffic-User: ame-shell", url }, .max_output_bytes = max });
+    const r = try @import("ame_lib").run.run(.{ .allocator = a, .argv = &.{ @import("ame_lib").http.cmd(), "-s", "-L", "-f", "--compressed", "--max-time", "40", "-A", UA, "-H", "Digitraffic-User: ame-shell", url }, .max_output_bytes = max });
     if (r.term != .Exited or r.term.Exited != 0) return error.FetchFailed;
     return r.stdout;
 }

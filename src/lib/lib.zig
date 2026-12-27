@@ -44,6 +44,7 @@ pub const mail = @import("mail.zig");
 pub const imap = @import("imap.zig");
 pub const http = @import("http.zig");
 pub const portal = @import("portal.zig");
+pub const run = @import("run.zig");
 
 test {
     _ = lrc;
@@ -89,4 +90,5 @@ test {
     _ = imap;
     _ = http;
     _ = portal;
+    _ = run;
 }

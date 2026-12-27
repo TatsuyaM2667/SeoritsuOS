@@ -41,7 +41,9 @@ Chimera Linux x86_64 / musl / dinit / AMD Ryzen 7 7735HS (16 スレッド) / Rad
 ## WASM ランタイム: wasm3
 - 理由: 純 C・依存なしで musl でもそのまま `zig build` に入る。ウィジェットは軽く、インタプリタで十分(1 フレームの描画命令生成は µs 単位)。
 - 却下: WAMR(JIT/AOT は速いがビルド構成が大きく CMake 前提)、wasmtime(Rust・巨大)。
-- サンドボックス: import は `ame.action` のみ、WASI 無効、メモリ 1MiB 固定、コマンド種別は非網羅 enum で未知値を無視、文字列は境界チェック。トラップしたウィジェットは停止(シェルは落ちない)。
+- サンドボックス: import は `ame.action` のみ、WASI 無効、メモリは 4MiB まで、1 回の呼び出しで実行できる命令は 2000 万まで(終わらないウィジェットで画面を止めない)、関数は型を確かめてから呼ぶ、コマンド種別は非網羅 enum で未知値を無視、オフセットと文字列は境界チェック。トラップしたウィジェットは停止(シェルは落ちない)。
+- 版: 0.5.0 には脆弱性が 14 件あり、直した版のリリースが古いので、本家の main の決まったコミットを使う(`third_party/wasm3/VERSION`)。使わない拡張は `build.zig` の `wasm3_flags` で切る。
+- nanosvg は本家に未修正の脆弱性(CVE-2026-88366〜88368)があるので、`third_party/nanosvg.h`・`nanosvgrast.h` に自前の直し(「ame-shell:」の注)を入れてある。本家を取り込むときに消さない。
 
 ## アイコン: PNG のみ、ワーカースレッドで 64x64 に縮小
 - 計測: `/usr/share/pixmaps/zellij.png` のデコードだけで 92ms。描画スレッドでやるとフレームが止まる。

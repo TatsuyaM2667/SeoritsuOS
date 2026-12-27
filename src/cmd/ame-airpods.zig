@@ -56,7 +56,7 @@ fn sleepQuit(ms: u32) bool {
 const Found = struct { addr: [17]u8, name: [64]u8 = undefined, name_len: usize = 0 };
 
 fn run(a: std.mem.Allocator, argv: []const []const u8) ?[]const u8 {
-    const r = std.process.Child.run(.{ .allocator = a, .argv = argv, .max_output_bytes = 64 << 10 }) catch return null;
+    const r = @import("ame_lib").run.run(.{ .allocator = a, .argv = argv, .max_output_bytes = 64 << 10 }) catch return null;
     if (r.term != .Exited or r.term.Exited != 0) return null;
     return r.stdout;
 }

@@ -60,7 +60,7 @@ fn buffer(v: []const u8) u8 {
 fn original() u32 {
     var ar = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer ar.deinit();
-    const r = std.process.Child.run(.{ .allocator = ar.allocator(), .argv = &.{ "pw-cli", "info", "0" }, .max_output_bytes = 1 << 20 }) catch return 32;
+    const r = @import("ame_lib").run.run(.{ .allocator = ar.allocator(), .argv = &.{ "pw-cli", "info", "0" }, .max_output_bytes = 1 << 20 }) catch return 32;
     const key = "default.clock.min-quantum = \"";
     const i = (std.mem.indexOf(u8, r.stdout, key) orelse return 32) + key.len;
     const e = std.mem.indexOfScalarPos(u8, r.stdout, i, '"') orelse return 32;

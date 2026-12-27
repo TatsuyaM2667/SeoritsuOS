@@ -121,7 +121,7 @@ fn emit(v: anytype) !void {
 }
 
 fn fetch(a: std.mem.Allocator, url: []const u8, max: usize) ![]u8 {
-    const r = try std.process.Child.run(.{ .allocator = a, .argv = &.{ "ame-yatagarasu", "-s", "-L", "-f", "--compressed", "--max-time", "60", "-A", UA, url }, .max_output_bytes = max });
+    const r = try @import("ame_lib").run.run(.{ .allocator = a, .argv = &.{ "ame-yatagarasu", "-s", "-L", "-f", "--compressed", "--max-time", "60", "-A", UA, url }, .max_output_bytes = max });
     if (r.term != .Exited or r.term.Exited != 0) return error.FetchFailed;
     return r.stdout;
 }

@@ -131,7 +131,7 @@ fn emit(v: anytype) void {
 }
 
 fn fetch(a: std.mem.Allocator, url: []const u8, max: usize) ![]u8 {
-    const r = try std.process.Child.run(.{ .allocator = a, .argv = &.{ "ame-yatagarasu", "-s", "-L", "-f", "--compressed", "--max-time", "60", "-A", UA, url }, .max_output_bytes = max });
+    const r = try @import("ame_lib").run.run(.{ .allocator = a, .argv = &.{ "ame-yatagarasu", "-s", "-L", "-f", "--compressed", "--max-time", "60", "-A", UA, url }, .max_output_bytes = max });
     if (r.term != .Exited or r.term.Exited != 0) return error.FetchFailed;
     return r.stdout;
 }
@@ -303,7 +303,7 @@ fn network(a: std.mem.Allocator, lat: f64, lon: f64) bool {
         }) catch return false;
         // 公開の Overpass は混むと断るので、順に試す(問い合わせは POST の本文で)
         const j = for ([_][]const u8{ "https://overpass.private.coffee/api/interpreter", "https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter" }) |srv| {
-            const r = std.process.Child.run(.{ .allocator = a, .argv = &.{ "ame-yatagarasu", "-s", "-L", "-f", "--compressed", "--max-time", "60", "-A", UA, "-d", q, srv }, .max_output_bytes = 96 << 20 }) catch continue;
+            const r = @import("ame_lib").run.run(.{ .allocator = a, .argv = &.{ "ame-yatagarasu", "-s", "-L", "-f", "--compressed", "--max-time", "60", "-A", UA, "-d", q, srv }, .max_output_bytes = 96 << 20 }) catch continue;
             if (r.term == .Exited and r.term.Exited == 0 and r.stdout.len > 0 and r.stdout[0] == 0x7b) break r.stdout;
         } else return false;
         const v = std.json.parseFromSliceLeaky(std.json.Value, a, j, .{}) catch return false;
@@ -712,7 +712,7 @@ fn camsLoop() void {
 fn findCams(a: std.mem.Allocator) ![]Cam {
     const q = try std.fmt.allocPrint(a, "{s} ライブカメラ", .{city_name});
     const url = try std.fmt.allocPrint(a, "https://www.youtube.com/results?search_query={%}&sp=EgJAAQ%253D%253D", .{std.Uri.Component{ .raw = q }});
-    const r = try std.process.Child.run(.{ .allocator = a, .argv = &.{ ytdlp, "-q", "--no-warnings", "--flat-playlist", "--playlist-end", "8", "--print", "%(id)s\t%(live_status)s\t%(title)s", url }, .max_output_bytes = 256 << 10 });
+    const r = try @import("ame_lib").run.run(.{ .allocator = a, .argv = &.{ ytdlp, "-q", "--no-warnings", "--flat-playlist", "--playlist-end", "8", "--print", "%(id)s\t%(live_status)s\t%(title)s", url }, .max_output_bytes = 256 << 10 });
     if (r.term != .Exited or r.term.Exited != 0) return error.Search;
     var out = std.ArrayList(Cam).init(a);
     var lines = std.mem.splitScalar(u8, r.stdout, 0x0a);
@@ -723,7 +723,7 @@ fn findCams(a: std.mem.Allocator) ![]Cam {
         const title = f.rest();
         if (id.len != 11 or !std.mem.eql(u8, st, "is_live")) continue;
         const page = try std.fmt.allocPrint(a, "https://www.youtube.com/watch?v={s}", .{id});
-        const g = std.process.Child.run(.{ .allocator = a, .argv = &.{ ytdlp, "-q", "--no-warnings", "--socket-timeout", "15", "-f", "b[height<=360]/bv*[height<=360]/w", "--print", "urls", page }, .max_output_bytes = 64 << 10 }) catch continue;
+        const g = @import("ame_lib").run.run(.{ .allocator = a, .argv = &.{ ytdlp, "-q", "--no-warnings", "--socket-timeout", "15", "-f", "b[height<=360]/bv*[height<=360]/w", "--print", "urls", page }, .max_output_bytes = 64 << 10 }) catch continue;
         const s = std.mem.trim(u8, g.stdout, "\n ");
         if (g.term != .Exited or g.term.Exited != 0 or !std.mem.startsWith(u8, s, "https://")) continue;
         try out.append(.{ .id = id, .title = title, .url = page, .stream = s[0 .. std.mem.indexOfScalar(u8, s, 0x0a) orelse s.len] });

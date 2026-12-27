@@ -388,7 +388,10 @@ pub const App = struct {
                 var err_if: ?*const c.struct_wl_interface = null;
                 var id: u32 = 0;
                 const perr = c.wl_display_get_protocol_error(self.display, @ptrCast(&err_if), &id);
-                log.err("Wayland 接続が切れました(errno={d} protocol_error={d} {s}#{d})", .{ c.wl_display_get_error(self.display), perr, if (err_if) |i| std.mem.sliceTo(i.name, 0) else "-", id });
+                const en = c.wl_display_get_error(self.display);
+                if (en == @intFromEnum(std.posix.E.PIPE) or en == @intFromEnum(std.posix.E.CONNRESET)) {
+                    log.info("River が接続を閉じたので終わります(ログアウト・電源オフなど)", .{});
+                } else log.err("Wayland 接続が切れました(errno={d} protocol_error={d} {s}#{d})", .{ en, perr, if (err_if) |i| std.mem.sliceTo(i.name, 0) else "-", id });
                 self.disconnected = true;
                 break;
             }

@@ -272,8 +272,7 @@ pub fn decode(path: [:0]const u8, ow: usize, oh: usize, cover: bool) ?[*]u8 {
     if (std.mem.endsWith(u8, path, ".svg")) return decodeSvg(path, ow, oh);
     var w: c_int = 0;
     var h: c_int = 0;
-    var n: c_int = 0;
-    const src = c.stbi_load(path.ptr, &w, &h, &n, 4) orelse return null;
+    const src = @import("gfx.zig").loadPixels(path, &w, &h) orelse return null;
     defer c.stbi_image_free(src);
     return scaleRgba(src, @intCast(w), @intCast(h), ow, oh, cover);
 }

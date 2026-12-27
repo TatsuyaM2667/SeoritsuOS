@@ -115,7 +115,7 @@ fn fetch(a: std.mem.Allocator, url: []const u8, max: usize) ![]u8 {
     // c_allocator はそのまま渡さない: Child.run は中でアロケータの ptr を比べるが、c_allocator の ptr は未定義
     var ar = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer ar.deinit();
-    const r = try std.process.Child.run(.{ .allocator = ar.allocator(), .argv = &.{ "ame-yatagarasu", "-s", "-L", "-f", "--compressed", "--max-time", "60", "-A", UA, url }, .max_output_bytes = max });
+    const r = try @import("ame_lib").run.run(.{ .allocator = ar.allocator(), .argv = &.{ "ame-yatagarasu", "-s", "-L", "-f", "--compressed", "--max-time", "60", "-A", UA, url }, .max_output_bytes = max });
     if (r.term != .Exited or r.term.Exited != 0) return error.FetchFailed;
     return a.dupe(u8, r.stdout);
 }

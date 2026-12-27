@@ -36,7 +36,7 @@ pub fn store(bytes: []const u8, out: []u8) Error![]const u8 {
     const decodable = c.stbi_info_from_memory(bytes.ptr, @intCast(bytes.len), &w, &h, &comp) != 0;
     const small = bytes.len <= MAX_BYTES and (!decodable or @max(w, h) <= MAX_SIDE);
     if (small) return write(bytes, extOf(mime), out);
-    if (!decodable) return error.TooLarge; // GIF・WebP の大きいもの
+    if (!decodable or !@import("../gfx/gfx.zig").sane(w, h)) return error.TooLarge; // GIF・WebP の大きいもの・広げられないほど大きいもの
     // 縮めて PNG に
     const px = c.stbi_load_from_memory(bytes.ptr, @intCast(bytes.len), &w, &h, &comp, 4) orelse return error.Decode;
     defer c.stbi_image_free(px);

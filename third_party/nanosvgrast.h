@@ -559,7 +559,7 @@ static void nsvg__roundJoin(NSVGrasterizer* r, NSVGpoint* left, NSVGpoint* right
 	if (da < NSVG_PI) da += NSVG_PI*2;
 	if (da > NSVG_PI) da -= NSVG_PI*2;
 
-	n = (int)ceilf((nsvg__absf(da) / NSVG_PI) * (float)ncap);
+	n = nsvg__toInt(ceilf((nsvg__absf(da) / NSVG_PI) * (float)ncap));
 	if (n < 2) n = 2;
 	if (n > ncap) n = ncap;
 
@@ -602,8 +602,9 @@ static void nsvg__straightJoin(NSVGrasterizer* r, NSVGpoint* left, NSVGpoint* ri
 static int nsvg__curveDivs(float r, float arc, float tol)
 {
 	float da = acosf(r / (r + tol)) * 2.0f;
-	int divs = (int)ceilf(arc / da);
+	int divs = nsvg__toInt(ceilf(arc / da));
 	if (divs < 2) divs = 2;
+	if (divs > 1000) divs = 1000; // ame-shell: 極端に太い線で終わらなくなるのを防ぐ
 	return divs;
 }
 
@@ -875,10 +876,10 @@ static NSVGactiveEdge* nsvg__addActive(NSVGrasterizer* r, NSVGedge* e, float sta
 //	STBTT_assert(e->y0 <= start_point);
 	// round dx down to avoid going too far
 	if (dxdy < 0)
-		z->dx = (int)(-nsvg__roundf(NSVG__FIX * -dxdy));
+		z->dx = nsvg__toInt(-nsvg__roundf(NSVG__FIX * -dxdy));
 	else
-		z->dx = (int)nsvg__roundf(NSVG__FIX * dxdy);
-	z->x = (int)nsvg__roundf(NSVG__FIX * (e->x0 + dxdy * (startPoint - e->y0)));
+		z->dx = nsvg__toInt(nsvg__roundf(NSVG__FIX * dxdy));
+	z->x = nsvg__toInt(nsvg__roundf(NSVG__FIX * (e->x0 + dxdy * (startPoint - e->y0))));
 //	z->x -= off_x * FIX;
 	z->ey = e->y1;
 	z->next = 0;
@@ -1147,7 +1148,7 @@ static void nsvg__rasterizeSortedEdges(NSVGrasterizer *r, float tx, float ty, fl
 //					NSVG__assert(z->valid);
 					nsvg__freeActive(r, z);
 				} else {
-					z->x += z->dx; // advance to position for current scanline
+					z->x = (int)((unsigned)z->x + (unsigned)z->dx); // ame-shell: 絵の外の遠い線であふれてもよい形で // advance to position for current scanline
 					step = &((*step)->next); // advance through list
 				}
 			}

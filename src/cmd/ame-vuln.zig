@@ -36,8 +36,8 @@ const Comp = struct {
 const comps = [_]Comp{
     .{ .name = "Zig", .cpe = "ziglang:zig", .kw = "ziglang", .ver = .zig },
     .{ .name = "Odin", .cpe = "", .kw = "odin-lang", .ver = .unknown },
-    .{ .name = "wasm3", .cpe = "wasm3_project:wasm3", .kw = "wasm3", .ver = .{ .fixed = "0.5.0" } },
-    .{ .name = "stb_image", .cpe = "nothings:stb_image|nothings:stb_image.h", .kw = "stb_image", .ver = .{ .fixed = "2.30" } },
+    .{ .name = "wasm3", .cpe = "wasm3_project:wasm3", .kw = "wasm3", .ver = .{ .fixed = "0.9.2" } },
+    .{ .name = "stb_image", .cpe = "nothings:stb_image|nothings:stb_image.h", .kw = "stb_image", .ver = .{ .fixed = "2.34" } },
     .{ .name = "nanosvg", .cpe = "nanosvg_project:nanosvg", .kw = "nanosvg", .ver = .unknown },
     .{ .name = "FreeType", .cpe = "freetype:freetype", .kw = "freetype", .ver = .{ .pkg = .{ "freetype", "freetype2", "freetype2" } } },
     .{ .name = "HarfBuzz", .cpe = "harfbuzz_project:harfbuzz", .kw = "harfbuzz", .ver = .{ .pkg = .{ "harfbuzz", "harfbuzz", "harfbuzz" } } },
@@ -115,7 +115,7 @@ fn installed(a: std.mem.Allocator) std.StringHashMap([]const u8) {
     var m = std.StringHashMap([]const u8).init(a);
     if (builtin.os.tag == .freebsd) {
         mgr = 2;
-        const r = std.process.Child.run(.{ .allocator = a, .argv = &.{ "pkg", "query", "%n %v" }, .max_output_bytes = 8 << 20 }) catch return m;
+        const r = @import("ame_lib").run.run(.{ .allocator = a, .argv = &.{ "pkg", "query", "%n %v" }, .max_output_bytes = 8 << 20 }) catch return m;
         var it = std.mem.tokenizeScalar(u8, r.stdout, '\n');
         while (it.next()) |l| {
             const sp = std.mem.indexOfScalar(u8, l, ' ') orelse continue;
@@ -127,7 +127,7 @@ fn installed(a: std.mem.Allocator) std.StringHashMap([]const u8) {
     }
     // apk: 「freetype-2.15.0-r0 x86_64 {freetype} …」。無ければ pacman(Arch)
     mgr = 0;
-    const r = std.process.Child.run(.{ .allocator = a, .argv = &.{ "apk", "list", "--installed" }, .max_output_bytes = 16 << 20 }) catch return pacman(a, &m);
+    const r = @import("ame_lib").run.run(.{ .allocator = a, .argv = &.{ "apk", "list", "--installed" }, .max_output_bytes = 16 << 20 }) catch return pacman(a, &m);
     if (r.term != .Exited or r.term.Exited != 0) return pacman(a, &m);
     var it = std.mem.tokenizeScalar(u8, r.stdout, '\n');
     while (it.next()) |l| {
@@ -150,7 +150,7 @@ fn versionOf(a: std.mem.Allocator, cp: Comp, pk: *std.StringHashMap([]const u8))
             const home = std.posix.getenv("HOME") orelse "";
             const local = std.fmt.bufPrint(&yb, "{s}/.local/bin/yt-dlp", .{home}) catch "yt-dlp";
             const exe = if (std.fs.cwd().access(local, .{})) |_| local else |_| "yt-dlp";
-            const r = std.process.Child.run(.{ .allocator = a, .argv = &.{ exe, "--version" } }) catch break :blk null;
+            const r = @import("ame_lib").run.run(.{ .allocator = a, .argv = &.{ exe, "--version" } }) catch break :blk null;
             break :blk std.mem.trim(u8, r.stdout, " \n");
         },
     };
@@ -166,7 +166,7 @@ fn nvd(a: std.mem.Allocator, query: []const u8) ?std.json.Value {
         if (wait > 0) pause(@intCast(wait));
         last_req = std.time.timestamp();
         const url = std.fmt.allocPrint(a, "{s}?{s}", .{ NVD, query }) catch return null;
-        const r = std.process.Child.run(.{ .allocator = a, .argv = &.{ "ame-yatagarasu", "-s", "-f", "--compressed", "--max-time", "120", "-A", UA, url }, .max_output_bytes = 128 << 20 }) catch return null;
+        const r = @import("ame_lib").run.run(.{ .allocator = a, .argv = &.{ "ame-yatagarasu", "-s", "-f", "--compressed", "--max-time", "120", "-A", UA, url }, .max_output_bytes = 128 << 20 }) catch return null;
         if (r.term == .Exited and r.term.Exited == 0) return std.json.parseFromSliceLeaky(std.json.Value, a, r.stdout, .{}) catch null;
         pause(30);
     }
@@ -270,7 +270,7 @@ fn emit(v: anytype) void {
 /// pacman -Q: 「freetype2 2.13.3-1」(1: のような epoch・-1 の改訂・glibc の +r3+g… は外す)
 fn pacman(a: std.mem.Allocator, m: *std.StringHashMap([]const u8)) std.StringHashMap([]const u8) {
     mgr = 1;
-    const r = std.process.Child.run(.{ .allocator = a, .argv = &.{ "pacman", "-Q" }, .max_output_bytes = 16 << 20 }) catch return m.*;
+    const r = @import("ame_lib").run.run(.{ .allocator = a, .argv = &.{ "pacman", "-Q" }, .max_output_bytes = 16 << 20 }) catch return m.*;
     var it = std.mem.tokenizeScalar(u8, r.stdout, '\n');
     while (it.next()) |l| {
         const sp = std.mem.indexOfScalar(u8, l, ' ') orelse continue;

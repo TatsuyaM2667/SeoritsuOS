@@ -1230,6 +1230,18 @@ pub const Backdrop = struct {
 };
 
 /// RGBA8 画像を GL テクスチャにする(ミップマップ付きで縮小表示もきれいに)。
+/// 外から来た絵(曲のジャケット・通知・ニュースなど)を読む。大きすぎるもの(6400 万画素 = 256MB より上。8K の絵は 3300 万)は読まない。
+/// 小さなファイルでも、広げると何 GB にもなる絵を作れるので、広げる前に大きさだけを見る
+pub fn loadPixels(path: [:0]const u8, w: *c_int, h: *c_int) ?[*]u8 {
+    var n: c_int = 0;
+    if (c.stbi_info(path.ptr, w, h, &n) == 0 or !sane(w.*, h.*)) return null;
+    return c.stbi_load(path.ptr, w, h, &n, 4);
+}
+
+pub fn sane(w: c_int, h: c_int) bool {
+    return w > 0 and h > 0 and @as(i64, w) * h <= 64_000_000;
+}
+
 pub fn uploadImage(rgba: [*]const u8, w: c_int, h: c_int) c.GLuint {
     var t: c.GLuint = 0;
     c.glGenTextures(1, &t);

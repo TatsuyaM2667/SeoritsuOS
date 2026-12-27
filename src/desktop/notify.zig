@@ -130,6 +130,11 @@ fn filePath(s: []const u8) ?[]const u8 {
     return null;
 }
 
+/// filePath と同じで、file:// なら %20 なども戻す
+fn realPath(s: []const u8, buf: []u8) ?[]const u8 {
+    return @import("ame_lib").paths.uriToPath(s, buf) orelse filePath(s);
+}
+
 fn isFile(s: []const u8) bool {
     return filePath(s) != null;
 }
@@ -509,7 +514,8 @@ pub const Notifs = struct {
     fn loadThread(self: *Notifs, id: u32, spec: []u8, content: bool) void {
         defer std.heap.c_allocator.free(spec);
         var px: ?[*]u8 = null;
-        if (filePath(spec)) |p| {
+        var rb: [1024]u8 = undefined;
+        if (realPath(spec, &rb)) |p| {
             var zb: [1024]u8 = undefined;
             if (std.fmt.bufPrintZ(&zb, "{s}", .{p})) |z| px = icons.decode(z, ICON_PX, ICON_PX, true) else |_| {}
         } else px = icons.load(spec, ICON_PX);

@@ -93,8 +93,8 @@ fi
 # 30 秒以内に 3 回落ちたら River ごと終了して ログイン画面に戻す(操作できない黒い画面に閉じ込めないため)。
 # ログは TTY でも読めるよう ASCII を併記する。
 
-# River(このスクリプトの祖先プロセス)を終了させて、セッションを終える
-stop_river() {
+# River(このスクリプトの祖先プロセス)の番号。もう終わっていれば何も出さずに 1
+find_river() {
     pid=$$
     i=0
     while [ "$i" -lt 6 ]; do
@@ -103,13 +103,22 @@ stop_river() {
         comm=$(ps -o comm= -p "$pid" 2>/dev/null)
         case "$comm" in
             river|*/river)
-                log "stopping River (pid $pid) to return to the login screen / River を終了してログイン画面に戻ります"
-                kill -TERM "$pid"
+                echo "$pid"
                 return 0
                 ;;
         esac
         i=$((i + 1))
     done
+    return 1
+}
+
+# River を終了させて、セッションを終える
+stop_river() {
+    if r=$(find_river); then
+        log "stopping River (pid $r) to return to the login screen / River を終了してログイン画面に戻ります"
+        kill -TERM "$r"
+        return 0
+    fi
     log "River process not found; exiting init only / River のプロセスが見つかりません"
     return 1
 }
@@ -132,6 +141,11 @@ while :; do
         log "ame-shell exited normally / 正常に終了しました"
         # WM がいなくなった River は操作できないので、セッションも終える
         stop_river
+        exit 0
+    fi
+    # ログアウト・電源オフでは River が先に終わり、ame-shell は接続が切れて終わる(落ちたのではない)
+    if [ "$rc" -le 128 ] && ! find_river > /dev/null; then
+        log "River has exited; session is over / River が終わったので、ここも終わります"
         exit 0
     fi
     if [ "$rc" -gt 128 ]; then

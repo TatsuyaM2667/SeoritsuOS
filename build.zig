@@ -76,8 +76,17 @@ pub fn build(b: *std.Build) void {
 
     // --- wasm3: WASM ウィジェットの実行ランタイム(C, MIT) ---
     const wasm3_files = [_][]const u8{
-        "m3_bind.c", "m3_code.c",     "m3_compile.c", "m3_core.c",   "m3_emit.c",     "m3_env.c",
-        "m3_exec.c", "m3_function.c", "m3_info.c",    "m3_module.c", "m3_optimize.c", "m3_parse.c",
+        "m3_bind.c", "m3_code.c",   "m3_compile.c", "m3_core.c",     "m3_env.c",           "m3_exec.c",     "m3_function.c",
+        "m3_info.c", "m3_module.c", "m3_parse.c",   "m3_validate.c", "m3_deterministic.c", "m3_snapshot.c", "m3_xxh64.c",
+    };
+    // WASI は無効(ウィジェットにファイル・ネットワークを触らせない)。使わない拡張も切って、狙われる所を減らす
+    const wasm3_flags = [_][]const u8{
+        "-std=gnu11",                "-O2",                       "-fno-sanitize=undefined",      "-Dd_m3HasWASI=0",
+        "-Dd_m3HasUVWASI=0",         "-Dd_m3HasMetaWASI=0",       "-Dd_m3LogOutput=0",            "-Dd_m3HasMemory64=0",
+        "-Dd_m3HasMultiMemory=0",    "-Dd_m3HasAtomics=0",        "-Dd_m3HasExceptionHandling=0", "-Dd_m3HasTypedRefs=0",
+        "-Dd_m3HasStackSwitching=0", "-Dd_m3HasWideArithmetic=0",
+        // SIGSEGV を横取りしない(境界は命令ごとに確かめる)
+        "-Dd_m3GuardedMemory=0",
     };
 
     // --- シェル本体 ---
@@ -126,8 +135,7 @@ pub fn build(b: *std.Build) void {
     for (wasm3_files) |f| {
         exe.addCSourceFile(.{
             .file = b.path(b.fmt("third_party/wasm3/source/{s}", .{f})),
-            // d_m3HasWASI 等は無効(ウィジェットにファイル/ネットワークを触らせない)。
-            .flags = &.{ "-std=gnu11", "-O2", "-Dd_m3HasWASI=0", "-Dd_m3HasUVWASI=0", "-Dd_m3HasMetaWASI=0", "-Dd_m3LogOutput=0", "-fno-sanitize=undefined" },
+            .flags = &wasm3_flags,
         });
     }
     exe.addCSourceFile(.{ .file = b.path("third_party/stb_image_impl.c"), .flags = &.{ "-O2", "-fno-sanitize=undefined" } });

@@ -142,7 +142,8 @@ pub const Media = struct {
         const url = self.art_url[0..self.art_len];
         if (std.mem.startsWith(u8, url, "file://")) {
             var buf: [600]u8 = undefined;
-            const p = std.fmt.bufPrintZ(&buf, "{s}", .{url[7..]}) catch return;
+            var ub: [560]u8 = undefined;
+            const p = std.fmt.bufPrintZ(&buf, "{s}", .{@import("ame_lib").paths.uriToPath(url, &ub) orelse return}) catch return;
             self.loadArtFile(p);
         } else if (std.mem.startsWith(u8, url, "https://") or std.mem.startsWith(u8, url, "http://")) {
             // キャッシュ: $XDG_CACHE_HOME/ame-shell/art-<hash>
@@ -153,10 +154,19 @@ pub const Media = struct {
             else
                 std.fmt.bufPrint(&dir_buf, "{s}/.cache/ame-shell", .{home}) catch return;
             std.fs.cwd().makePath(dir) catch {};
+            if (!pruned) {
+                pruned = true;
+                pruneArt(dir);
+            }
             const h = std.hash.Wyhash.hash(0, url);
             const p = std.fmt.bufPrintZ(&self.curl_path, "{s}/art-{x}", .{ dir, h }) catch return;
             self.curl_path_len = p.len;
             if (c.access(p.ptr, c.R_OK) == 0) {
+                if (std.fs.cwd().openFile(p, .{ .mode = .read_write })) |f| { // まだ使っている印
+                    defer f.close();
+                    const t = std.time.nanoTimestamp();
+                    f.updateTimes(t, t) catch {};
+                } else |_| {}
                 self.loadArtFile(p);
                 return;
             }
@@ -194,8 +204,7 @@ pub const Media = struct {
     fn loadArtFile(self: *Media, path: [:0]const u8) void {
         var w: c_int = 0;
         var h: c_int = 0;
-        var n: c_int = 0;
-        const px = c.stbi_load(path.ptr, &w, &h, &n, 4) orelse return;
+        const px = gfx.loadPixels(path, &w, &h) orelse return;
         defer c.stbi_image_free(px);
         self.dropArt();
         // 共有コンテキストなので、どのサーフェスにも紐づかない状態でアップロードしてよい
@@ -272,6 +281,22 @@ pub fn toggleShuffle(self: *Media) void {
 
 pub fn cycleLoop(self: *Media) void {
     if (self.mpris) |m| m.cycleLoop();
+}
+
+var pruned = false;
+
+/// 1 か月使っていないジャケットと、途中で終わったものを消す(ame-shell の起動ごとに 1 回)。使ったものは loadArt が時刻を新しくする
+fn pruneArt(dir: []const u8) void {
+    var d = std.fs.cwd().openDir(dir, .{ .iterate = true }) catch return;
+    defer d.close();
+    const now = std.time.nanoTimestamp();
+    var it = d.iterate();
+    while (it.next() catch null) |e| {
+        if (e.kind != .file or !std.mem.startsWith(u8, e.name, "art-")) continue;
+        const st = d.statFile(e.name) catch continue;
+        const days: i128 = if (std.mem.endsWith(u8, e.name, ".part")) 1 else 30;
+        if (now - st.mtime > days * std.time.ns_per_day) d.deleteFile(e.name) catch {};
+    }
 }
 
 /// 試験用: 実際のプレイヤー無しで「再生中」の状態を作る(ipc の debug-media から。AME_DEBUG 時のみ)
