@@ -206,6 +206,7 @@ const help =
     \\  session | sidebar | utilities   (caelestia: 各ドロワーの開閉)
     \\  close-all
     \\  network | bluetooth     (Wi-Fi / Bluetooth の設定パネル)
+    \\  wifi-login              (フリー Wi-Fi などのログイン画面を確かめて、要るならブラウザで開く)
     \\  wallpaper-picker        (全画面の壁紙ピッカー)
     \\  workspace <1-9>        (ワークスペース切替)
     \\  window close|fullscreen|float|focus-next|focus-prev|swap-next|swap-prev
@@ -559,6 +560,8 @@ fn handle(app: *App, line: []const u8, out: []u8) []const u8 {
         }
         if (eq(u8, arg, "on")) ap.enable(app) else if (eq(u8, arg, "off")) ap.disable() else if (eq(u8, arg, "toggle")) ap.toggle(app) else if (!eq(u8, arg, "status") and arg.len != 0) return "error: airpods on|off|toggle|status|popup";
         return ap.status(out);
+    } else if (eq(u8, cmd, "wifi-login")) {
+        return @import("../desktop/wifilogin.zig").open(app);
     } else if (eq(u8, cmd, "headset")) {
         // ヘッドホン・イヤホンの設定(ノイズ制御・音質・コーデックなど)を開く。番地を省くと、つながっている最初のもの
         const f = app.activeFrame() orelse return "error: caelestia レイアウトでのみ使えます";

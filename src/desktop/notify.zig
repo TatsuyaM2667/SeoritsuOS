@@ -410,6 +410,11 @@ pub const Notifs = struct {
         _ = self.postFull(app_name, summary, body, replaces, self.app.cfg.notify_timeout_ms, 1, false, .{});
     }
 
+    /// 押すか、dismiss するまで残る(緊急ではないもの)。返り値の ID で消せる
+    pub fn postSticky(self: *Notifs, app_name: []const u8, summary: []const u8, body: []const u8) u32 {
+        return self.postFull(app_name, summary, body, 0, 0, 1, false, .{});
+    }
+
     /// 絵つき(image = ファイルの場所。無ければ絵なし)
     pub fn postImage(self: *Notifs, app_name: []const u8, summary: []const u8, body: []const u8, file: []const u8) void {
         _ = self.postFull(app_name, summary, body, 0, self.app.cfg.notify_timeout_ms, 1, false, .{ .image = file, .content = isFile(file) });
@@ -569,6 +574,10 @@ pub const Notifs = struct {
         if (std.mem.eql(u8, n.appName(), @import("ops.zig").APP_NAME)) return @import("ops.zig").show(self.app);
         // 災害の通知: 作戦空間の災害の地図へ
         if (std.mem.eql(u8, n.appName(), @import("opshazard.zig").APP_NAME)) return @import("opshazard.zig").openFromNotif(self.app);
+        // ヘッドホンが切れた: スピーカーの消音を解く
+        if (std.mem.eql(u8, n.appName(), @import("../media/soundwatch.zig").APP_NAME)) return @import("../media/soundwatch.zig").unmute();
+        // フリー Wi-Fi のログイン: その画面をブラウザで
+        if (std.mem.eql(u8, n.appName(), @import("wifilogin.zig").APP_NAME)) return @import("wifilogin.zig").launch(self.app);
         _ = self.app.focusApp(&.{ n.entryName(), n.appName() });
     }
 

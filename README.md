@@ -128,9 +128,12 @@ River 0.3 のセッションでも、シェル部分(ドロワー・壁紙・ラ
 - **録画**(ユーティリティの録画ボタン): 自前の `ame-rec` で `~/Videos` に保存。**PC で鳴っている音も一緒に**録る。画面は ext-image-copy-capture で変わったときだけ撮り、動画にするのは ffmpeg(GPU の VAAPI、使えなければ CPU)。River 0.5 のセッションで使える
 - **スクリーンショット**: grim / slurp / wl-copy を使わず ame-shell が自分で撮る(ext-image-copy-capture、PNG は自前のエンコーダ、クリップボードは ext-data-control)
 - **明るさ・音量・電源プロファイルを覚える**: 最後に変えた明るさ(`amaterasu`)・音量と消音(`ame-uzume`)・電源プロファイル(`ame-tajikara`)を、ログインのたびに戻す(カーネルは再起動のたびに明るさをファームウェアの値に戻し、音量は出力の機器ごとに別になるため)
+- **フリー Wi-Fi のログイン画面に気づく**: ネットにつながるたびに `ame-portal` が 1 回だけ確かめ、ブラウザでのログインが要る回線なら通知を出す。押すと、その画面をブラウザで開く(HTTPS だけを使うブラウザは自分では気づけない)。ログインできたら「つながりました」と知らせる。自分で確かめるなら `ame-ctl wifi-login`。確かめる先は `cp.cloudflare.com`(だめなら `connectivitycheck.gstatic.com`)で、識別子は送らない。`notifications { wifi-login off }` で止める
 - **スリープのあとに AirPods をつなぎ直す**: スリープの前につながっていたイヤホン・スピーカーを、戻るとすぐつなぎ直して音の出力先にも戻す(`airpods { reconnect-after-sleep off }` で止める)
 - **AirPods をつないだときのカード**: iPhone / iPad のように画面の下からカードが上がり、左右とケースの電池の残りを見せる(`airpods { popup off }` で通知に戻す)
-- **ヘッドホン・イヤホンの設定**(ダッシュボードの「ヘッドホン」タブ・Bluetooth の一覧の歯車・`ame-ctl headset`。Linux のみ): 真ん中にヘッドホンか AirPods の 3D の模型(ドラッグで回る。ノイズ制御や低遅延の状態で見た目が変わる)、左右に設定。「ハイレゾにする」を押すと、ヘッドホンの側の LDAC・PC の側の LDAC・96 kHz までを順に設定する(途中で音が 10 秒ほど切れるので 2 回押し。ダッシュボードを閉じても最後まで続ける)。通話用の音質(モノラル 8〜16 kHz)のままになっているときは「音楽用につなぎ直す」が出る。電池の残りと、いま本当に使っているコーデック・周波数も出る。設定できるもの: コーデックの切り替え(LDAC・aptX・AAC・SBC)、LDAC の音質(自動 / 990 / 660 / 330 kbps)と周波数(96 kHz まで)。Nothing / CMF(CMF Headphone Pro など)はノイズ制御・イコライザ・空間オーディオ(その機種にある種類だけ。CMF Headphone Pro はコンサートとシネマ)・ヘッドホンの側の LDAC・低遅延・2 台同時接続、AirPods はノイズ制御・会話の検知・音量の自動調整・片耳でのノイズキャンセリングも。変えたあとは読み直して、本当に変わったときだけ変わったと出す(機器が答えない項目は出ない)。「LDAC を使えるようにする」と周波数・音質の変更は `~/.config/wireplumber/wireplumber.conf.d/99-zz-ame-headset.conf` と `~/.config/pipewire/pipewire.conf.d/99-ame-headset.conf` に書く(元からある設定は変えない。「PC の音の設定を元に戻す」で消える)
+- **ヘッドホン・イヤホンの設定**(ダッシュボードの「ヘッドホン」タブ・Bluetooth の一覧の歯車・`ame-ctl headset`。Linux のみ): 真ん中にヘッドホンか AirPods の 3D の模型(ドラッグで回る。ノイズ制御や低遅延の状態で見た目が変わる)、左右に設定。「ハイレゾにする」を押すと、ヘッドホンの側の LDAC・PC の側の LDAC・96 kHz までを順に設定する(途中で音が 10 秒ほど切れるので 2 回押し。ダッシュボードを閉じても最後まで続ける)。通話用の音質(モノラル 8〜16 kHz)のままになっているときは「音楽用につなぎ直す」が出る。電池の残りと、いま本当に使っているコーデック・周波数も出る。設定できるもの: コーデックの切り替え(LDAC・aptX・AAC・SBC)、LDAC の音質(自動 / 990 / 660 / 330 kbps)と周波数(96 kHz まで)。Nothing / CMF(CMF Headphone Pro など)はノイズ制御・イコライザ・空間オーディオ(その機種にある種類だけ。CMF Headphone Pro はコンサートとシネマ)・ヘッドホンの側の LDAC・低遅延・2 台同時接続、AirPods はノイズ制御・会話の検知・音量の自動調整・片耳でのノイズキャンセリングも。変えたあとは読み直して、本当に変わったときだけ変わったと出す(機器が答えない項目は出ない)。「LDAC を使えるようにする」と周波数・音質の変更は `~/.config/wireplumber/wireplumber.conf.d/99-zz-ame-headset.conf` と `~/.config/pipewire/pipewire.conf.d/99-ame-headset.conf` に書く(元からある設定は変えない。「PC の音の設定を元に戻す」で消える)。再生中はモデルの後ろで音のスペクトラムが動き、曲の操作・音量・おやすみタイマー(15 / 30 / 60 分で再生を止める)・切断もここからできる
+- **ヘッドホンが切れてもスピーカーから鳴らさない**: Bluetooth で聴いている間、ほかの出力先を先に消音しておく(切れてから消音すると、一瞬は漏れるので)。切れたら知らせ、通知を押すとスピーカーから鳴らす。自分でスピーカーに切り替えたときは、自動で消音を解く。`audio { mute-on-disconnect off }` で止める
+- **音が途切れにくいように自動で整える**: PipeWire の音のスレッドが優先処理になっていなければ、起動したまま頼み直す(ログインの直後に断られ、CPU が混むと途切れることがある)。Bluetooth のときや、いくつものアプリが鳴っているときは、1 回に処理する長さの下限を上げる(短い遅れを頼むアプリに、全体が引きずられないように)。減ったら 30 秒後に戻す。`audio { auto-tune off }` で止める
 - **AirPods の頭の動き**(ユーティリティの「AirPods 操作」・`ame-ctl airpods toggle`・設定 `airpods { enabled on }`。Linux のみ): 頭を左右に振って戻すとワークスペース、上を向いて戻すとランチャー、下を向いて戻すとダッシュボード。AirPods 本来の操作もそのまま使える。AirPods が頭の向きを送るには Bluetooth の DeviceID を Apple(`bluetooth:004C:0000:0000`)にする必要がある
 - **ハンド操作**(ユーティリティの「ハンド操作」ボタン・`ame-ctl hand toggle`・設定 `hand { enabled on }`。既定はオフ): カメラに映った手の動きでカーソルと窓を操作します。クリック・ダブルクリック・右クリック・ドラッグ・スクロールまで手だけでできる。片手・両手のポーズをアプリの起動や操作に割り当てる設定画面つき(ランチャーの「ハンドのポーズ」)。自分で作ったポーズ(手の形そのもの)も登録できる。カーソルを使わず「ポーズでアプリ起動」だけにする「窓の操作」(クリックせず、つまんで窓を動かす・ワークスペース・メニュー)と「アプリ起動だけ」(ポーズでアプリを起動するだけ)の動き方もある(`hand { mode poses }`)
   - 指さすとカーソルが指先に付いて動き、窓のフォーカスも移る / **つまむ**と短くでクリック、つまんだまま動かすと窓をつかんで移動、**持ったまま手を近づける・遠ざけるとズーム** /
@@ -486,6 +489,7 @@ cp /usr/local/share/ame-shell/examples/autostart ~/.config/ame-shell/autostart  
 ame-ctl launcher toggle|open [検索語]|close
 ame-ctl dashboard toggle|open|close|dashboard|media|performance|workspaces|headset
 ame-ctl network | bluetooth | wallpaper-picker | session | sidebar | utilities | close-all
+ame-ctl wifi-login                       (フリー Wi-Fi などのログイン画面を確かめて、要るならブラウザで開く)
 ame-ctl volume up|down|mute|<0-100>      ame-ctl brightness up|down
 ame-ctl wallpaper aurora|rain|<画像・GIF・動画のパス>
 ame-ctl accent '#ff88aa'|reset           ame-ctl notify <テキスト>
@@ -569,12 +573,15 @@ sh scripts/install-apps.sh --uninstall     # この script が入れたものだ
 | `ame-keyring` | 鍵束(`org.freedesktop.secrets`) | gnome-keyring | |
 | `ame-airpods` / `ame-handtrack` | AirPods の頭の動き / カメラに映った手 | | |
 | `ame-headset` | ヘッドホン・イヤホンの設定(ノイズ制御・コーデック・LDAC の音質) | | |
+| `ame-smooth` | 動いている PipeWire を、音が途切れにくいように整える(優先処理・処理の長さの下限。再起動しない。root は要らない) | | |
+| `ame-portal` | 今の回線がブラウザでのログインを求めているか(フリー Wi-Fi など)を 1 回確かめる(`online` / `portal` と URL / `offline`。`--open` で開く) | | |
 | `ame-config` | 設定ファイルを確かめる | | |
 | `ame-ctl` | ame-shell を操作する・出来事を流し続ける | | |
 
 ```sh
 amaterasu set +5                                          # 明るさを 5% 上げる(amaterasu だけで今の値)
 ame-uzume set 40; ame-uzume mute                          # 音量 40%・消音を切り替え(ame-uzume watch で変わるたびに 1 行)
+ame-uzume guard                                           # Bluetooth で聴いている間、ほかの出力先を消音しておく(bt / lost / speaker を 1 行ずつ)
 ame-uzume list sinks; ame-uzume use sink bluez_output.XX   # 出力先の一覧(名前<TAB>説明<TAB>既定なら *)・切り替え(再生中の音も移る)
 ame-tajikara set balanced                                 # 電源プロファイル(power-saver / balanced / performance)
 ame-hamon -b 32 | head -3                                 # 棒 32 本のスペクトラム(cava の raw ascii と同じ形)

@@ -512,6 +512,12 @@ pub fn refreshBt(st: *State) void {
     push(st, makeJob(.bt_audio, &.{ "bluetoothctl", "devices", "PairedAudio" }, ""));
 }
 
+pub fn disconnectBt(st: *State, mac: []const u8, name: []const u8) void {
+    setStatus(st, "切断しています…", false);
+    var msg: [96]u8 = undefined;
+    push(st, makeJob(.bt_action, &.{ "bluetoothctl", "disconnect", mac }, std.fmt.bufPrint(&msg, "{s} を切断しました", .{name}) catch "切断しました"));
+}
+
 /// ペアリング済みの機器につなぐ。イヤホン・スピーカーなら音の出力先にもする(data/bt-connect.sh)
 pub fn connectBt(st: *State, mac: []const u8, name: []const u8) void {
     const f = st.frame orelse return;
@@ -1108,8 +1114,7 @@ pub fn pointer(f: *Frame, ev: surface.PointerEvent, lx: f32, ly: f32) bool {
             return true;
         }
         if (d.connected) {
-            setStatus(st, "切断しています…", false);
-            push(st, makeJob(.bt_action, &.{ "bluetoothctl", "disconnect", mac }, std.fmt.bufPrint(&msg, "{s} を切断しました", .{d.name()}) catch "切断しました"));
+            disconnectBt(st, mac, d.name());
         } else if (d.paired) {
             connectBt(st, mac, d.name());
         } else {

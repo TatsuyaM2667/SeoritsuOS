@@ -162,8 +162,8 @@ pub fn draw(f: *Frame, cv: *gfx.Canvas, dt: f32) bool {
     };
     cv.restore();
     if (r) animating = true;
-    // メディアタブを見ている間だけ、音を拾ってスペクトラムを計算する
-    const want_spec = v.tab == 1 and f.dash.open and app.media.status == .playing;
+    // メディアかヘッドホンのタブを見ている間だけ、音を拾ってスペクトラムを計算する
+    const want_spec = (v.tab == 1 or (v.tab == HEADSET and v.hs.cur != null)) and f.dash.open and app.media.status == .playing;
     if (want_spec and !f.spectrum.running()) f.spectrum.start();
     if (!want_spec and f.spectrum.running()) f.spectrum.stop();
     // 再生中は進捗を滑らかに見せるため描き続ける(ダッシュボードが開いている間だけ)

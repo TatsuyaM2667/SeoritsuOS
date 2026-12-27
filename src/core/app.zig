@@ -347,6 +347,8 @@ pub const App = struct {
         // 予定の前の声かけ(remind.zig)
         @import("../desktop/remind.zig").start(app);
         app.audio = try Audio.create(app);
+        // Bluetooth が切れたときの消音・途切れにくくする調整(soundwatch.zig)
+        @import("../media/soundwatch.zig").start(app);
         // 操作の窓口(ame-ctl)が作れなくてもシェル自体は動かす
         app.ipc_server = ipc.Server.init(app) catch |e| blk: {
             log.warn("ame-ctl のソケットを作れません({s})。ame-ctl は使えません", .{@errorName(e)});
@@ -784,6 +786,7 @@ pub const App = struct {
         self.ssid_len = self.ssid_rlen;
         @memcpy(self.ssid_buf[0..self.ssid_len], self.ssid_rbuf[0..self.ssid_len]);
         if (self.applySsid()) self.redrawBars();
+        if (self.initialized) @import("../desktop/wifilogin.zig").changed(self);
     }
 
     /// 覚えている SSID をバーの表示名に。変わったら true

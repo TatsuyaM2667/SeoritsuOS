@@ -1,6 +1,7 @@
 // ダッシュボードの「ヘッドホン」タブ。中央に 3D のモデル(headphones3d.zig)、左右に設定を並べる。
 //   電池・ノイズ制御・音質(コーデック / LDAC の音質 / 周波数)・イコライザ・空間オーディオ・そのほかの切り替え
 //   「ハイレゾにする」は、LDAC で 96 kHz になるまでの手順を順に進める(hiresNext)
+//   再生中は、モデルの後ろで音のスペクトラムが動く。曲の操作・音量・おやすみタイマー・切断もここから
 //
 // 機器や PipeWire とのやりとりは ame-headset(src/cmd/ame-headset.zig)がする。ここは開いている間だけそれを動かし、
 // 1 行ずつ届く状態を描き、押されたら命令を 1 行書く。機器が答えない項目は出さない。
@@ -17,6 +18,8 @@ const surface = @import("../core/surface.zig");
 const sys = @import("../platform/sys.zig");
 const loop = @import("../platform/loop.zig");
 const netpanel = @import("netpanel.zig");
+const data = @import("data.zig");
+const soundwatch = @import("../media/soundwatch.zig");
 const model3d = @import("headphones3d.zig");
 const Frame = @import("frame.zig").Frame;
 
@@ -63,14 +66,14 @@ const Info = struct {
 };
 
 /// 押したときの命令(名前がそのまま ame-headset への命令。_ は - にして送る)。connect から後ろはここで処理する
-const Cmd = enum { anc, eq, spatial, ldac, latency, dual, conversation, adaptive_volume, one_bud, codec, quality, conf, unconf, relink, connect, bluetooth, hires };
+const Cmd = enum { anc, eq, spatial, ldac, latency, dual, conversation, adaptive_volume, one_bud, codec, quality, conf, unconf, relink, connect, bluetooth, hires, prev, play, next, sleep, disconnect };
 const Act = struct {
     cmd: Cmd,
     v: i64 = 0,
     /// 音や接続がしばらく切れるので、2 回押してもらう
     fn confirm(self: Act) bool {
         return switch (self.cmd) {
-            .ldac, .conf, .unconf, .relink, .hires => true,
+            .ldac, .conf, .unconf, .relink, .hires, .disconnect => true,
             else => false,
         };
     }
@@ -127,6 +130,9 @@ pub const State = struct {
     model: model3d.Model = .{},
     /// モデルの場所(ドラッグの当たり判定)
     model_rect: [4]f32 = .{ 0, 0, 0, 0 },
+    /// 音量のつまみの場所と、つかんでいるか
+    vol_rect: [4]f32 = .{ 0, 0, 0, 0 },
+    vol_drag: bool = false,
     fill: Spring = Spring.init(0, 0.6, 0.9),
     /// ボタンごとの色の移り変わり(番号は springFor)
     on_s: [N_SPRINGS]Spring = [_]Spring{Spring.init(0, 0.24, 0.8)} ** N_SPRINGS,
@@ -459,7 +465,7 @@ const Ui = struct {
         cv.rect(x, y, w, h, r, white.alpha(if (over) 0.12 else 0.06));
         if (arm) cv.rect(x, y, w, h, r, theme.danger(app).alpha(0.75)) else if (k > 0.01) cv.rectGrad(x, y, w, h, r, acc.lighten(0.3).alpha(k), acc.alpha(k));
         const col = if (arm) white else Color.mix(theme.text(app), Color.hex(0x08101e), k);
-        const l = if (!arm) o.label else if (w > 200) "もう一度押すと、音が 10 秒ほど切れます" else "もう一度";
+        const l = if (!arm) o.label else if (o.act.cmd == .disconnect) "もう一度押すと切断します" else if (w > 200) "もう一度押すと、音が 10 秒ほど切れます" else "もう一度";
         if (o.icon.len > 0) {
             _ = cv.text(x + w / 2, y + 26, 19, col, o.icon, .{ .alignment = .center });
             _ = cv.text(x + w / 2, y + h - 11, 11, col, l, .{ .bold = o.on, .alignment = .center, .max_w = w - 6 });
@@ -550,6 +556,17 @@ fn left(u: *Ui, in: *const Info) void {
         u.section("この機種について", "");
         u.wrapped("ノイズ制御などの操作には対応していません(対応: Nothing / CMF、AirPods)。右の音質は変えられます。", 4);
     }
+    var b: [48]u8 = undefined;
+    const rest = soundwatch.sleepLeft();
+    u.section("おやすみタイマー", if (rest > 0) std.fmt.bufPrint(&b, "あと {d} 分で再生を止めます", .{rest}) catch "" else "時間が来たら再生を止める");
+    u.grid(&.{
+        .{ .label = "切", .on = rest == 0, .act = .{ .cmd = .sleep, .v = 0 } },
+        .{ .label = "15 分", .on = rest > 0 and rest <= 15, .act = .{ .cmd = .sleep, .v = 15 } },
+        .{ .label = "30 分", .on = rest > 15 and rest <= 30, .act = .{ .cmd = .sleep, .v = 30 } },
+        .{ .label = "60 分", .on = rest > 30, .act = .{ .cmd = .sleep, .v = 60 } },
+    }, 4, 32, true);
+    u.y += 4;
+    u.grid(&.{.{ .label = "接続を切る", .act = .{ .cmd = .disconnect } }}, 1, 30, true);
 }
 
 fn noise(u: *Ui, in: *const Info, up: bool) void {
@@ -626,7 +643,79 @@ fn right(u: *Ui, in: *const Info) void {
 // ---- 中央: 名前・モデル・電池・今の音 ----
 
 const MODEL_H: f32 = 236;
-const CENTER_H: f32 = 54 + MODEL_H + 66 + 48 + 40 + 24;
+const MUSIC_H: f32 = 84; // 曲と音量
+const CENTER_H: f32 = 54 + MODEL_H + 66 + 48 + 40 + 24 + MUSIC_H;
+
+/// モデルの後ろのスペクトラム。低い音を真ん中に、左右対称に並べる
+fn visual(u: *Ui, y: f32, h: f32) void {
+    const cv = u.cv orelse return;
+    const f = u.f;
+    if (!f.spectrum.running() or f.app.cfg.reduce_motion) return;
+    const v = &f.spectrum.values;
+    const acc = theme.accent(f.app);
+    const cx = u.w / 2;
+    var bass: f32 = 0;
+    for (v[0..6]) |x| bass += x / 6;
+    const r = @min(h, u.w) * 0.36;
+    cv.shadow(cx - r, y + h / 2 - r, r * 2, r * 2, r, 60, acc.alpha(0.06 + 0.34 * bass));
+    const n: f32 = data.BARS;
+    const step = (u.w - 12) / (2 * n);
+    const bw = @max(1.5, step * 0.62);
+    const base = y + h * 0.86;
+    for (v, 0..) |x, i| {
+        const k = (@as(f32, @floatFromInt(i)) + 0.5) / n;
+        const bh = 3 + x * h * 0.82;
+        const a = (1 - k * 0.65) * (0.35 + 0.65 * @min(1, x * 1.6));
+        for ([_]f32{ -1, 1 }) |side| {
+            const bx = cx + side * k * n * step - bw / 2;
+            cv.rectGrad(bx, base - bh, bw, bh, bw / 2, acc.lighten(0.35).alpha(0.85 * a), acc.alpha(0.18 * a));
+            cv.rectGrad(bx, base + 3, bw, bh * 0.25, bw / 2, acc.alpha(0.22 * a), acc.alpha(0));
+        }
+    }
+}
+
+/// いまの曲と、音量
+fn music(u: *Ui) void {
+    const app = u.f.app;
+    const m = app.media;
+    const y = u.y;
+    u.y += MUSIC_H;
+    const x0: f32 = 10;
+    const w = u.w - 2 * x0;
+    const has = m.status != .none;
+    if (u.cv) |cv| {
+        cv.rect(x0, y, w, 46, 14, white.alpha(0.05));
+        if (m.art_tex != 0) cv.image(m.art_tex, x0 + 6, y + 6, 34, 34, 9) else {
+            cv.rect(x0 + 6, y + 6, 34, 34, 9, white.alpha(0.08));
+            _ = cv.text(x0 + 23, y + 29, 16, u.sub(), "\u{F075A}", .{ .alignment = .center });
+        }
+        const tw = w - 48 - 112;
+        if (has) {
+            _ = cv.text(x0 + 48, y + 20, 12, theme.text(app), m.title[0..m.title_len], .{ .bold = true, .max_w = tw });
+            _ = cv.text(x0 + 48, y + 36, 10.5, u.sub(), m.artist[0..m.artist_len], .{ .max_w = tw });
+            if (m.length_s > 0) cv.rect(x0 + 14, y + 44, (w - 28) * std.math.clamp(m.position() / m.length_s, 0, 1), 2, 1, theme.accent(app).alpha(0.8));
+        } else _ = cv.text(x0 + 48, y + 28, 12, u.sub(), "再生中の曲はありません", .{ .max_w = tw });
+    }
+    const bx = x0 + w - 108;
+    u.button(bx, y + 7, 32, 32, .{ .label = "\u{F04AE}", .act = .{ .cmd = .prev } }, has);
+    u.button(bx + 35, y + 7, 32, 32, .{ .label = if (m.status == .playing) "\u{F03E4}" else "\u{F040A}", .on = m.status == .playing, .act = .{ .cmd = .play } }, has);
+    u.button(bx + 70, y + 7, 32, 32, .{ .label = "\u{F04AD}", .act = .{ .cmd = .next } }, has);
+    // 音量(いまの出力先)
+    const vol = app.sys.volume;
+    const vy = y + 54;
+    const sx = x0 + 34;
+    const sw = w - 34 - 46;
+    // 当たり判定はタブの座標で(center の左上 = モデルの左端・上の余白 4)
+    u.st.vol_rect = .{ u.st.model_rect[0] + sx, 4 + vy, sw, 24 };
+    const cv = u.cv orelse return;
+    const lv = if (vol.known) std.math.clamp(vol.level, 0, 1) else 0;
+    _ = cv.text(x0 + 16, vy + 18, 16, u.sub(), if (vol.muted) "\u{F075F}" else "\u{F057E}", .{ .alignment = .center });
+    cv.rect(sx, vy + 9, sw, 6, 3, white.alpha(0.12));
+    cv.rect(sx, vy + 9, @max(6, sw * lv), 6, 3, if (vol.muted) white.alpha(0.25) else theme.accent(app));
+    cv.rect(sx + sw * lv - 7, vy + 5, 14, 14, 7, white);
+    var b: [16]u8 = undefined;
+    _ = cv.text(x0 + w - 4, vy + 16, 11.5, u.sub(), if (vol.muted) "消音" else std.fmt.bufPrint(&b, "{d}%", .{@as(u32, @intFromFloat(@round(lv * 100)))}) catch "", .{ .alignment = .right });
+}
 
 fn center(u: *Ui, in: *const Info, h: f32) void {
     const st = u.st;
@@ -634,6 +723,7 @@ fn center(u: *Ui, in: *const Info, h: f32) void {
     const cx = u.w / 2;
     const cur = &(st.cur orelse return);
     const acc = theme.accent(app);
+    visual(u, 54, h - (CENTER_H - MODEL_H));
     u.txt(cx, 26, 17, theme.text(app), cur.name(), .{ .bold = true, .alignment = .center, .max_w = u.w - 20 });
     const link = if (st.dead) "ame-headset が動いていません" else if (st.parsed == null) "問い合わせています…" else switch (in.link) {
         .up => "操作できます",
@@ -701,6 +791,8 @@ fn center(u: *Ui, in: *const Info, h: f32) void {
     const msg = if (in.msg.len > 0) in.msg else if (st.hires_err.len > 0) st.hires_err else if (st.hires) "ハイレゾにしています…" else if (in.busy) "変えています…" else "";
     const bad = in.err or (in.msg.len == 0 and st.hires_err.len > 0);
     u.txt(cx, u.y + 13, 11.5, if (bad) theme.danger(app).lighten(0.18) else acc.lighten(0.2), msg, .{ .alignment = .center, .max_w = u.w - 8 });
+    u.y += 24;
+    music(u);
 }
 
 // ---- つながっていないとき ----
@@ -747,7 +839,8 @@ pub fn size(f: *Frame) [2]f32 {
     if (st.cur == null) return .{ @min(900, max_w), MIN_H + PAD };
     const w = @min(1180, max_w);
     const in = info(st);
-    var h: f32 = @max(MIN_H, CENTER_H);
+    // 低い画面では、モデルを小さくして収める(96 = タブの帯と上下の縁)
+    var h: f32 = @max(MIN_H, @min(CENTER_H, f.H - 96 - PAD - f.T()));
     for ([_]*const fn (*Ui, *const Info) void{ left, right }) |col| {
         var u = Ui{ .cv = null, .f = f, .st = st, .w = columnW(w) };
         col(&u, in);
@@ -834,11 +927,24 @@ pub fn pointer(f: *Frame, ev: surface.PointerEvent, lx: f32, ly: f32, w: f32, h:
     const st = &f.dashv.hs;
     st.mouse = if (ev.kind == .leave) .{ -1, -1 } else .{ lx, ly };
     if (ev.kind == .release or ev.kind == .leave) {
-        const held = st.model.grab != null;
+        const held = st.model.grab != null or st.vol_drag;
         st.model.release();
+        st.vol_drag = false;
         if (held) return true;
     }
     if (ev.kind == .motion and st.model.move(st.mouse)) return true;
+    const v = st.vol_rect;
+    if (st.cur != null and ev.kind == .press and lx >= v[0] - 8 and lx < v[0] + v[2] + 8 and ly >= v[1] and ly < v[1] + v[3]) st.vol_drag = true;
+    if (st.vol_drag and (ev.kind == .press or ev.kind == .motion)) {
+        const to = std.math.clamp((lx - v[0]) / v[2], 0, 1);
+        // 1% 動いたときだけ(動かすたびに ame-uzume を呼ぶので)
+        if (@abs(to - f.app.sys.volume.level) >= 0.01) {
+            sys.setVolume(to);
+            f.app.sys.volume.level = to;
+            f.app.redrawBars();
+        }
+        return true;
+    }
     const hit = layout(f, null, w, h, 0, st.mouse).hit;
     const changed = !std.meta.eql(hit, st.hover);
     st.hover = hit;
@@ -865,6 +971,11 @@ pub fn pointer(f: *Frame, ev: surface.PointerEvent, lx: f32, ly: f32, w: f32, h:
             }
         },
         .bluetooth => f.toggleNet(1),
+        .prev => f.app.media.prev(),
+        .play => f.app.media.toggle(),
+        .next => f.app.media.next(),
+        .sleep => soundwatch.setSleep(f.app, @intCast(a.v)),
+        .disconnect => if (st.cur) |*d| netpanel.disconnectBt(&f.netv, &d.mac, d.name()),
         .hires => {
             st.hires = true;
             st.hires_last = null;

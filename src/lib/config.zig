@@ -169,6 +169,13 @@ pub const Config = struct {
     notify_battery: bool = true,
     /// USB の機器を挿した・抜いたときに知らせる
     notify_usb: bool = true,
+    /// フリー Wi-Fi などでブラウザでのログインが要るときに知らせる(つながるたびに、外の決まった所へ 1 回確かめる)
+    notify_wifi_login: bool = true,
+    // audio
+    /// Bluetooth のヘッドホンが切れても、スピーカーから鳴らさない(聴いている間、ほかの出力先を消音しておく)
+    audio_mute_lost: bool = true,
+    /// 音が途切れにくいように整える(ame-smooth)
+    audio_tune: bool = true,
     // calendar
     /// 予定の何分前に知らせるか(0 で知らせない)
     remind_min: u16 = 10,
@@ -471,6 +478,12 @@ fn apply(cfg: *Config, sec: []const u8, key: []const u8, val: []const u8, diag: 
         } else if (eq(u8, key, "require_ir")) {
             cfg.face_require_ir = boolean(val) orelse true;
         } else ok = false;
+    } else if (eq(u8, sec, "audio")) {
+        if (eq(u8, key, "mute-on-disconnect")) {
+            cfg.audio_mute_lost = boolean(val) orelse true;
+        } else if (eq(u8, key, "auto-tune")) {
+            cfg.audio_tune = boolean(val) orelse true;
+        } else ok = false;
     } else if (eq(u8, sec, "airpods")) {
         if (eq(u8, key, "enabled")) {
             cfg.airpods_enabled = boolean(val) orelse false;
@@ -541,6 +554,8 @@ fn apply(cfg: *Config, sec: []const u8, key: []const u8, val: []const u8, diag: 
             cfg.notify_battery = boolean(val) orelse true;
         } else if (eq(u8, key, "usb")) {
             cfg.notify_usb = boolean(val) orelse true;
+        } else if (eq(u8, key, "wifi-login")) {
+            cfg.notify_wifi_login = boolean(val) orelse true;
         } else ok = false;
     } else if (eq(u8, sec, "lyrics")) {
         if (eq(u8, key, "music-tui")) {

@@ -28,3 +28,16 @@ test_format_dev :: proc(t: ^testing.T) {
 	_, keep2 := format_dev(&m, "")
 	testing.expect(t, !keep2)
 }
+
+@(test)
+test_guard :: proc(t: ^testing.T) {
+	bt :: "bluez_output.X.1"
+	sp :: "alsa_output.Y"
+	testing.expect_value(t, guard_act("", bt, false), Guard_Act.Protect)
+	testing.expect_value(t, guard_act(sp, bt, true), Guard_Act.Protect)
+	testing.expect_value(t, guard_act(bt, sp, false), Guard_Act.Lost)
+	testing.expect_value(t, guard_act(bt, sp, true), Guard_Act.Chosen)
+	testing.expect_value(t, guard_act("", sp, false), Guard_Act.Nothing)
+	testing.expect_value(t, guard_act(bt, "", false), Guard_Act.Nothing) // 再起動の途中。was は bt のまま
+	testing.expect_value(t, guard_act(bt, "bluez_output.Z.1", false), Guard_Act.Protect)
+}

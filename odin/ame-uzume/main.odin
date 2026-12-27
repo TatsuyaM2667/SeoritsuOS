@@ -6,6 +6,7 @@
 //   ame-uzume mute [on|off]    消音を切り替える(on / off で決め打ち)
 //   ame-uzume restore          最後に set / mute した音量に戻す(ログインのとき)
 //   ame-uzume watch            今の音量を 1 行、その後は変わるたびに 1 行(終わらない)
+//   ame-uzume guard            Bluetooth で聴いている間、ほかの出力先を消音しておく(切れても漏れない。終わらない。guard.odin)
 //   ame-uzume list sinks       出力先の一覧(名前<TAB>説明<TAB>既定なら *)。sources で入力先
 //   ame-uzume use sink 名前    既定の出力先にし、流れている音も移す(source で入力先)
 //   ame-uzume list cards       音のカードの一覧 / ame-uzume profile カード プロファイル  カードのプロファイルを変える
@@ -202,7 +203,7 @@ print_level :: proc(l: Level) {
 }
 
 usage :: proc() -> ! {
-	fmt.eprintln("使い方: ame-uzume [set <0-100 | +N | -N> | mute [on|off] | restore | watch | list sinks|sources|cards | use sink|source 名前 | profile カード プロファイル]")
+	fmt.eprintln("使い方: ame-uzume [set <0-100 | +N | -N> | mute [on|off] | restore | watch | guard | list sinks|sources|cards | use sink|source 名前 | profile カード プロファイル]")
 	os.exit(2)
 }
 
@@ -210,20 +211,21 @@ watched: Level
 changed: bool
 
 on_event :: proc "c" (_: rawptr, ev: u32, _: u32, _: rawptr) {
-	// 種類(下位 4 ビット): 0 = シンク、7 = サーバ(既定の出力が変わった)
+	// 種類(下位 4 ビット): 0 = シンク、2 = 流れている音(guard だけが頼む)、7 = サーバ(既定の出力が変わった)
 	f := ev & 0xF
-	if f == 0 || f == 7 do changed = true
+	if f == 0 || f == 2 || f == 7 do changed = true
 }
 
 main :: proc() {
 	args := os.args[1:]
 	cmd := len(args) > 0 ? args[0] : "get"
 	switch cmd {
-	case "get", "set", "mute", "restore", "watch", "list", "use", "profile":
+	case "get", "set", "mute", "restore", "watch", "guard", "list", "use", "profile":
 	case:
 		usage()
 	}
 	if (cmd == "get" || cmd == "restore" || cmd == "watch") && len(args) > 1 do usage()
+	if cmd == "guard" && (len(args) > 2 || (len(args) == 2 && args[1] != "--watch")) do usage()
 	if cmd == "set" && len(args) != 2 do usage()
 	if cmd == "mute" && len(args) > 2 do usage()
 	// 音のカード(devices.odin): list cards / profile カード プロファイル
@@ -254,6 +256,7 @@ main :: proc() {
 		fmt.eprintln("ame-uzume: 音の口(PulseAudio / pipewire-pulse)につながりません")
 		os.exit(1)
 	}
+	if cmd == "guard" do os.exit(load_devices() && guard(len(args) == 1) ? 0 : 1)
 	cur := read()
 	if !cur.known {
 		fmt.eprintln("ame-uzume: 既定の出力が見つかりません")

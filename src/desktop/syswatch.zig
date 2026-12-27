@@ -310,6 +310,7 @@ pub const SysWatch = struct {
         self.debounce.ack();
         const app = self.app;
         if (self.dirty_power or self.dirty_net) app.refreshSys(false);
+        if (self.dirty_net) @import("wifilogin.zig").changed(app);
         // Wi-Fi のラジオ・Bluetooth の電源は裏で聞き直す(返事が来たら applyRadios)
         if (self.dirty_net or self.dirty_bt) self.refreshRadios();
         // 開いているネットワークのパネルの一覧も新しく(キャッシュを読むだけなのですぐ終わる)

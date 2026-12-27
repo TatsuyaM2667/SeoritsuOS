@@ -30,6 +30,8 @@
 | `ame-city` | 都市の 3D 地図: PLATEAU の CityGML を流し読みして `.pbl` に(`src/lib/plateau.zig`)、Overpass の道・線路・川・駅の会社・名前のある建物、ODPT・JARTIC・adsb.lol・Open-Meteo を数秒〜10 分ごと。Google ニュースの事件・事故(10 分)、Yahoo!路線情報の運行情報(5 分)、YouTube のライブカメラ(yt-dlp、30 分)、会社のロゴ(ファビコン)。読み方は `src/lib/citydata.zig` | → 1 行 1 つの JSON(bldg / net / train / bus / traffic / air / wx / news / delay / cam / logo)。親が閉じると終わる |
 | `ame-nippon` | 日本列島の 3D 地図: 標高タイル(ズーム 7、陸のある所だけ)を半精度の `dem.bin` に、気象庁の予報区の多角形から境の線と地名を `geo.bin`、塗るための格子を `reg.bin`、津波予報区の海岸線を `coast.bin` に。1 分ごとに気象庁ホームページの「今の状態」(warning/data/r8・quake・tsunami・volcano の JSON と eqvol.xml、合わせて約 80KB)を読んでまとめる。取れなかったものは前の値を使い、その時刻を送る。座標・塗り・カメラの飛び方は `src/lib/nippon.zig`、電文の読み方は `src/lib/jma.zig`、描くのは `src/desktop/opsjapan.zig`。国道の交通量は別のスレッドが 10 分ごとに CSV 2 つ(約 320KB。JSON の 1/5)を取り、`src/lib/roads.zig` が読む。火災・事故・事件は 15 分ごとに Google ニュースの RSS 3 つ(約 70KB)を取り、`src/lib/incident.zig` が見出しから種類と市区町村だけを取り出す(見出しの文は画面へ渡さない)。火山の監視カメラは、一覧だけを 30 日ごとに置き、画像は画面が別に起こす `ame-nippon cam <番号>` が展開してからパイプで渡す(保存しない。壊れた画像で落ちても画面は残る)。`AME_NIPPON_DIR` で手元の電文を読ませて試せる | → 1 行 1 つの JSON(load / dem / geo / live / cams / road / inc / err)。親が閉じると終わる |
 | `ame-airpods head` / `battery` / `find` | AirPods の頭の動き・電池・接続中のもの(AAP、Linux) | → 1 行 1 つの JSON(head は止めるまで流し続ける) |
+| `ame-smooth [番号…]` / `buffer <数>\|off` | 音のスレッドを rtkit で優先処理に / `clock.min-quantum` を変える・戻す。いつ動かすかは `src/media/soundwatch.zig`(常駐する `ame-uzume guard` の `bt`・`lost`・`speaker`・`streams <数>` の行を受けて決める。ヘッドホンが切れた知らせと、おやすみタイマーも) | 終了コード 0 できた / 1 できないものがあった |
+| `ame-portal [--open]` | フリー Wi-Fi などのログイン画面(キャプティブポータル)の検出。必ず 204 を返す所へ平文の HTTP で 1 回聞く。見分け方は `src/lib/portal.zig`。いつ動かすか・通知・確かめ直しは `src/desktop/wifilogin.zig`(回線が変わったときと、ログインを待つ間だけ)。`AME_PORTAL_HOST` で確かめる先を変えて試せる | → `online` / `portal<TAB>URL` / `offline`。終了コード 0 / 1 / 2 |
 | `ame-headset watch <番地>` / `profile <番地>` | ヘッドホン・イヤホンの設定。Nothing / CMF(RFCOMM。`src/lib/nothing.zig`)と AirPods(AAP。`src/lib/aap.zig`)に話しかけ、音の側は `pw-dump -m` を読む(`src/lib/btaudio.zig`)。変えたら読み直し、違えば 1 回だけ送り直し、だめならそう伝える(途中で通信が切れたら送り直さない。その機種に無い空間オーディオは送らない)。WirePlumber を再起動するときは、先にヘッドホンを切り、終わってからつなぐ(つないだまま再起動すると通話用だけが残る)。ダッシュボードの「ヘッドホン」タブ(`src/frame/headset.zig`、3D の模型は `headphones3d.zig`)を開いている間と、変えている途中だけ動く。`AME_HEADSET_SOCK` で偽の機器(Unix ソケット)につないで試せる | 1 行 1 つの命令(`anc 7`・`codec 2`・`conf 96000`・`relink` など) → 1 行 1 つの JSON(今の状態の全部)。標準入力が閉じると終わる |
 | `ame-handtrack [-d カメラ]` | カメラに映った手の形と位置・関節 21 点(ame-hand で推論) | → 1 行 1 つの JSON(status / frame。止めるまで流し続ける) |
 | `ame-keyring` / `ame-keyring list` | 鍵束(org.freedesktop.secrets)。Zed などが API キー・パスワードをしまう(gnome-keyring の代わり) | D-Bus の Secret Service / 名前と属性の一覧 |
@@ -83,7 +85,7 @@ src/
   wm/        River 0.4 以降で使う内蔵のウィンドウマネージャ
   hand/ face/  手の操作(認識は ame-handtrack を動かす)・顔の認証(カメラ)
   platform/  OS ごとの違い(Linux / FreeBSD)・イベントループ
-  lib/       画面にも OS にも依存しない部品(lrc・ai・mcp・agentfmt・appid・config・weather・aap・nothing・btaudio・secretstore・http)
+  lib/       画面にも OS にも依存しない部品(lrc・ai・mcp・agentfmt・appid・config・weather・aap・nothing・btaudio・secretstore・portal・http)
   cmd/       Zig の小さな道具(ame-lyrics・ame-ai・ame-agent・ame-config・ame-weather・ame-airpods・ame-headset・ame-handtrack・ame-keyring・
              amaterasu・ame-tajikara・ame-yatagarasu・ame-rec・ame-pvkit・ame-iwato・ame-clip(ame-copy / ame-paste)。sysbus.zig は D-Bus の共通の包み)
 anim/        Odin: ばね・あいまい検索・主色抽出・FFT・画像の縮小(C ABI。wasm32 にも同じものをビルド)

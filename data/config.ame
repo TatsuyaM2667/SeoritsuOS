@@ -63,6 +63,12 @@ notifications {
   timeout 6000            // ms
   battery on              // バッテリーの残りが 20% / 10% / 5% になったら知らせる
   usb on                  // USB の機器を挿した・抜いたら知らせる
+  wifi-login on           // フリー Wi-Fi などでブラウザでのログインが要るときに知らせる
+}
+
+audio {
+  mute-on-disconnect on   // Bluetooth のヘッドホンが切れても、スピーカーから鳴らさない
+  auto-tune on            // 音が途切れにくいように整える(優先処理・まとめて処理する長さ)
 }
 
 lock {
