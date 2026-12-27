@@ -227,6 +227,8 @@ pub const Player = struct {
             // 拡大・縮小を軽い方式に(既定の凝った方式は、4K の動画で GPU のメモリを約 220MB・GPU の時間を 4 割よけいに使う)
             .{ "profile", "fast" },
             .{ "hwdec", "auto-safe" },
+            // 既定の 4 本だと、スレッドごとに復号の作業場所を持つ(4K の HEVC で約 60MB)。壁紙の速さには 1 本で足りる
+            .{ "hwdec-threads", "1" },
             .{ "loop-file", "inf" },
             .{ "audio", "no" },
             .{ "sub-auto", "no" },

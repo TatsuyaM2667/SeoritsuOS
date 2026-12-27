@@ -348,7 +348,7 @@ fn hit(op: lib.Op) void {
 
 /// 1 コマ分の、外から渡すもの。on: 筒を出す。lead: 出たときに正面に来るパネル。
 /// focus・used: 見ているタグと、窓のあるタグ。quiet: 動きを減らす(手を動かさない)
-pub const In = struct { on: bool, lead: lib.Panel, dt: f32, t: f32, focus: u32, used: u32, quiet: bool, building: bool };
+pub const In = struct { on: bool, lead: lib.Panel, dt: f32, t: f32, focus: u32, used: u32, quiet: bool, building: bool, on_ac: bool };
 
 /// 糸の並び(使っているタグだけ、手前から番号の順)と、タグの切り替え
 fn strings(in: In) void {
@@ -393,7 +393,7 @@ pub fn step(in: In) void {
         if (on and !in.quiet and s.opened[i] < 0.6 and open >= 0.6) splash(s.spin.angle(i), 0.5);
         s.opened[i] = open;
     }
-    if (t - s.read_t >= 1 or t < s.read_t) read(t);
+    if (t - s.read_t >= 1 or t < s.read_t) read(t, in.on_ac);
     scan();
     strings(in);
     rails.step(s.core[0..s.ncore], dt, t, in.quiet);
@@ -527,7 +527,7 @@ fn rate(now: u64, was: u64, dt: f32) f32 {
     return @as(f32, @floatFromInt(now -| was)) / dt;
 }
 
-fn read(t: f32) void {
+fn read(t: f32, on_ac: bool) void {
     const dt = t - s.read_t;
     const first = dt > 10 or dt <= 0;
     s.read_t = t;
@@ -577,8 +577,8 @@ fn read(t: f32) void {
     };
     s.net_was = net;
     s.io_wait = sys.pressure("io");
-    // プロセスの一巡を始める(前の一巡が終わっていれば)
-    if (s.cur >= s.npid) {
+    // プロセスの一巡を始める(前の一巡が終わっていれば)。/proc を数百回開くので、電池の間は 3 秒に 1 回
+    if (s.cur >= s.npid and (on_ac or @abs(t - s.scan_t) >= 2.9)) {
         s.npid = sys.pids(&s.pids);
         s.cur = 0;
         s.scan_t = t;

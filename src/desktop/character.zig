@@ -2957,6 +2957,7 @@ fn behave(dt: f32, t: f32, H: f32, xmin: f32, xmax: f32, look: ?[2]f32, can_walk
             .used = if (o) |x| x.view_tags else 0,
             .quiet = if (st.app) |a| a.cfg.reduce_motion else false,
             .building = st.task.active,
+            .on_ac = if (st.app) |a| a.sys.battery.on_ac else true,
         });
     }
     if ((drum.visible() or stage.active(t)) and t - st.kern_t >= 1) kernelTick(t);
