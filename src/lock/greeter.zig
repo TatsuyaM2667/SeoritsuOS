@@ -220,9 +220,7 @@ pub fn cycleSession(d: i32) void {
 }
 
 pub fn power(reboot: bool) void {
-    @import("../platform/sys.zig").spawnDetached(if (builtin.os.tag == .freebsd)
-        (if (reboot) "shutdown -r now" else "shutdown -p now")
-    else if (reboot) "loginctl reboot" else "loginctl poweroff");
+    @import("../platform/sys.zig").power(if (reboot) .reboot else .poweroff);
 }
 
 // ---------------------------------------------------------------------------

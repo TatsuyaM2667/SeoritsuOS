@@ -11,26 +11,33 @@ const is_bsd = builtin.os.tag == .freebsd;
 const bsd = @import("bsd.zig");
 const drumlib = @import("ame_lib").drum;
 
-/// 電源操作。Linux は loginctl(elogind / systemd-logind)、FreeBSD は ConsoleKit2 を D-Bus で
-/// (どちらも一般ユーザーのまま実行できる)。suspend は画面のロックが先に出るよう 1 秒待つ
+/// 電源操作(どれも一般ユーザーのまま。許すかどうかは polkit が決める)。
+///   Linux  : logind に D-Bus で頼む(elogind でも systemd でも同じ)。だめなら loginctl(elogind)・systemctl(systemd)。
+///            systemd の loginctl には poweroff / reboot / suspend が無いので、loginctl だけでは Arch などで動かない
+///   FreeBSD: ConsoleKit2 に D-Bus で頼む。だめなら shutdown・acpiconf(operator グループの人だけ使える)
+/// suspend は画面のロックが先に出るよう 1 秒待つ
 pub const PowerAction = enum { suspend_, reboot, poweroff };
 pub fn power(a: PowerAction) void {
-    if (is_bsd) {
-        const method = switch (a) {
-            .suspend_ => "Suspend",
-            .reboot => "Reboot",
-            .poweroff => "PowerOff",
-        };
-        var buf: [256]u8 = undefined;
-        const cmd = std.fmt.bufPrintZ(&buf, "{s}dbus-send --system --print-reply --dest=org.freedesktop.ConsoleKit /org/freedesktop/ConsoleKit/Manager org.freedesktop.ConsoleKit.Manager.{s} boolean:true", .{ if (a == .suspend_) "sleep 1; " else "", method }) catch return;
-        spawnDetached(cmd.ptr);
+    // 入れ子の試験セッションから、本物の電源を切らない
+    if (std.mem.eql(u8, std.posix.getenv("AME_SESSION_NESTED") orelse "", "1")) {
+        std.log.info("power: {s}(試験のセッションなので実行しません)", .{@tagName(a)});
         return;
     }
-    spawnDetached(switch (a) {
-        .suspend_ => "sleep 1; loginctl suspend",
-        .reboot => "loginctl reboot",
-        .poweroff => "loginctl poweroff",
-    });
+    spawnDetached(powerCmd(a, is_bsd));
+}
+
+fn powerCmd(a: PowerAction, for_bsd: bool) [*:0]const u8 {
+    const logind = "dbus-send --system --print-reply --dest=org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager.";
+    const ck = "dbus-send --system --print-reply --dest=org.freedesktop.ConsoleKit /org/freedesktop/ConsoleKit/Manager org.freedesktop.ConsoleKit.Manager.";
+    return if (for_bsd) switch (a) {
+        .suspend_ => "sleep 1; " ++ ck ++ "Suspend boolean:true || acpiconf -s 3",
+        .reboot => ck ++ "Reboot boolean:true || shutdown -r now",
+        .poweroff => ck ++ "PowerOff boolean:true || shutdown -p now",
+    } else switch (a) {
+        .suspend_ => "sleep 1; " ++ logind ++ "Suspend boolean:true || loginctl suspend || systemctl suspend",
+        .reboot => logind ++ "Reboot boolean:true || loginctl reboot || systemctl reboot",
+        .poweroff => logind ++ "PowerOff boolean:true || loginctl poweroff || systemctl poweroff",
+    };
 }
 
 /// PATH にそのコマンドがあるか(無い環境で、パネルに理由を出すため)

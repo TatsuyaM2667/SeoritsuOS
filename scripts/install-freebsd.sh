@@ -103,13 +103,13 @@ pkg update -q
 REQUIRED="
  git gmake bash pkgconf llvm18 zstd wayland wayland-protocols
  mesa-libs mesa-dri libglvnd libxkbcommon xkeyboard-config freetype2 harfbuzz fontconfig dbus
- libepoll-shim libinotify
+ libepoll-shim libinotify consolekit2 polkit
  river sddm xorg-minimal seatd foot curl
  hicolor-icon-theme adwaita-icon-theme pulseaudio
 "
 # あれば使う: 無ければ飛ばす(その機能だけ使えない)。"a|b" は「a が無ければ b」
 OPTIONAL="
- mpv ffmpeg fastfetch wlr-randr xdg-utils upower polkit greetd sdl3 yt-dlp|py311-yt-dlp
+ mpv ffmpeg fastfetch wlr-randr xdg-utils upower greetd sdl3 yt-dlp|py311-yt-dlp
  zsh zsh-autosuggestions zsh-syntax-highlighting fzf zoxide eza bat
  libva mesa-gallium-va
  xdg-desktop-portal xdg-desktop-portal-wlr xdg-desktop-portal-gtk
@@ -240,6 +240,20 @@ service dbus status >/dev/null 2>&1 || service dbus start || true
 service seatd status >/dev/null 2>&1 || service seatd start || true
 # sddm は今は起動しない(この端末の画面を取ってしまうため)。再起動後に起動する
 pw groupmod video -m "$TARGET_USER" && info "$TARGET_USER を video グループへ(seatd・明るさ)"
+# 電源オフ・再起動・スリープ: ame-shell は ConsoleKit2 に D-Bus で頼む(ConsoleKit と polkit は、頼まれたときに dbus が起こす)。
+# seatd で始めたセッションは ConsoleKit から見ると「席の前の人」ではなく、そのままでは断られるので、この人にだけ許す。
+# (operator グループに入れる方法もあるが、ディスクを直に読めるようになるので使わない)
+mkdir -p /usr/local/etc/polkit-1/rules.d
+cat > /usr/local/etc/polkit-1/rules.d/50-ame-shell-power.rules <<EOF
+// SeoritsuOS(install-freebsd.sh): 電源オフ・再起動・スリープを、この人にだけ許す
+polkit.addRule(function(action, subject) {
+    if (action.id.indexOf("org.freedesktop.consolekit.system.") == 0 && subject.user == "$TARGET_USER") {
+        return polkit.Result.YES;
+    }
+});
+EOF
+chmod 644 /usr/local/etc/polkit-1/rules.d/50-ame-shell-power.rules
+info "$TARGET_USER に電源オフ・再起動・スリープを許可(polkit)"
 # カメラ(ハンド操作): FreeBSD では webcamd が USB カメラを /dev/video0(V4L2)として見せる。
 # cuse(ユーザー空間のキャラクタデバイス)を読み込み、webcamd をサービスとして有効にし、webcamd グループで読めるようにする
 if pkg info -e webcamd || pkg install -y webcamd >/dev/null 2>&1; then
