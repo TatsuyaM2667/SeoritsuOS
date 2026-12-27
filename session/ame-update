@@ -132,38 +132,71 @@ fi
 
 # ---------------------------------------------------------------------------
 UPDATED=0
+# pacman のパッケージ(AUR の ame-shell-git など)で入っているなら、ここでは入れ直さない(pacman の管理とぶつかる)
+if [ "$DO_SELF" = 1 ] && [ -z "${AME_SOURCE:-}" ] && command -v pacman >/dev/null 2>&1; then
+    owner=$(pacman -Qqo "$PREFIX_DIR/bin/ame-shell" 2>/dev/null || true)
+    if [ -n "$owner" ]; then
+        say "2/3 ame-shell"
+        info "パッケージ($owner)で入っています。最新にするには: yay -S --rebuild $owner(または paru -S --rebuild $owner)"
+        DO_SELF=0
+    fi
+fi
 if [ "$DO_SELF" = 1 ]; then
     say "2/3 ame-shell"
     [ -f "$SRC/build.zig" ] || die "ame-shell のソースが見つかりません($SRC)。AME_SOURCE=<git clone した場所> を指定してください"
     info "ソース: $SRC"
     command -v git >/dev/null 2>&1 || die "git がありません"
-    git -C "$SRC" fetch -q || info "git fetch に失敗しました(ネットワークを確認してください)"
-    local_rev=$(git -C "$SRC" rev-parse HEAD)
-    remote_rev=$(git -C "$SRC" rev-parse '@{u}' 2>/dev/null || echo "$local_rev")
+    # root で入れたことがあると、ソースやビルドのキャッシュが root の持ち物になり、git もビルドも断られる
+    if [ "$CHECK" = 0 ] && [ "$(id -u)" -ne 0 ] && [ -n "$(find "$SRC" ! -user "$(id -un)" 2>/dev/null | head -n 1)" ]; then
+        info "ソースに、ほかの人(root など)の持ち物になっているファイルがあるので、自分のものに直します"
+        as_root chown -R "$(id -un)" "$SRC" || die "持ち主を直せませんでした: chown -R $(id -un) $SRC"
+    fi
+    # 取ってこられなかったら「最新」とは言わない(新しい ame-update に引き継いだときは、もう取ってきてある)
+    FETCHED=1
+    if [ -z "${AME_UPDATE_PREFIX:-}" ]; then
+        err=$(git -C "$SRC" fetch -q origin 2>&1) || err=$(git -C "$SRC" fetch -q origin 2>&1) || {
+            FETCHED=0
+            info "GitHub から取ってこられませんでした:"
+            printf '%s\n' "$err" | head -n 5 | sed 's/^/      /'
+            [ "$CHECK" = 1 ] || [ "$FORCE" = 1 ] || die "新しい版があるか確かめられないので、やめます(ネットワークを確かめてください。手元のソースのまま作り直すなら --force)"
+        }
+    fi
+    local_rev=$(git -C "$SRC" rev-parse HEAD) || die "ソースを読めません($SRC)"
+    # 追いかける枝。決まっていない(枝から外れている・別の枝にいるなど)なら、GitHub の既定の枝
+    UP=$(git -C "$SRC" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null) || {
+        UP=$(git -C "$SRC" rev-parse --abbrev-ref origin/HEAD 2>/dev/null) || UP=origin/master
+        info "追いかける枝が決まっていないので、$UP に合わせます"
+    }
+    remote_rev=$(git -C "$SRC" rev-parse "$UP") || die "$UP が見つかりません(git -C $SRC remote -v を確かめてください)"
     # 入っている版(インストール時に記録したコミット。記録の無い古いインストールは空 = 古い版とみなす)
     installed_rev=$(sed -n 2p "$PREFIX_DIR/share/ame-shell/source" 2>/dev/null || true)
     stale=0
     [ "$installed_rev" != "$remote_rev" ] && stale=1
     if [ "$local_rev" != "$remote_rev" ]; then
         info "新しい変更:"
-        git -C "$SRC" log --oneline "HEAD..@{u}" 2>/dev/null | head -n 20 | sed 's/^/      /'
+        git -C "$SRC" log --oneline "HEAD..$UP" 2>/dev/null | head -n 20 | sed 's/^/      /'
     elif [ "$stale" = 1 ]; then
         info "ソースは最新ですが、入っている ame-shell($PREFIX_DIR/bin)は古い版です$( [ "$CHECK" = 1 ] && echo "(ame-update で入れ直せます)" || echo "。ビルドして入れ直します")"
+    elif [ "$FETCHED" = 0 ]; then
+        info "新しい版があるかは分かりません(手元は $(git -C "$SRC" log -1 --format='%h %s' | cut -c1-70))"
     else
         info "ame-shell は最新です($(git -C "$SRC" log -1 --format='%h %s' | cut -c1-70))"
     fi
     if [ "$CHECK" = 0 ] && { [ "$local_rev" != "$remote_rev" ] || [ "$stale" = 1 ] || [ "$FORCE" = 1 ]; }; then
-        if [ "$local_rev" != "$remote_rev" ] && ! git -C "$SRC" merge -q --ff-only '@{u}' 2>/dev/null; then
+        if [ -e "$SRC/.git/index.lock" ]; then
+            die "前の git が途中で止まっています。ほかに git が動いていなければ、消してからやり直してください: rm $SRC/.git/index.lock"
+        fi
+        if [ "$local_rev" != "$remote_rev" ] && ! git -C "$SRC" merge -q --ff-only "$UP" 2>/dev/null; then
             # 早送りできない: 手元の変更とぶつかるか、リモートの履歴が書き直された(コミットのメッセージだけ直したなど)。
             # 手元のコミットの中身(差分)がすべてリモートにもあれば、リモートに合わせる。手元にしか無いものがあれば止める
             if [ -n "$(git -C "$SRC" status --porcelain --untracked-files=no)" ]; then
                 git -C "$SRC" status --short --untracked-files=no | head -n 20 | sed 's/^/      /'
                 die "ソースに手元の変更があるため更新できません。しまってからやり直してください: git -C $SRC stash"
-            elif [ -z "$(git -C "$SRC" cherry '@{u}' HEAD 2>/dev/null | grep '^+')" ]; then
+            elif [ -z "$(git -C "$SRC" cherry "$UP" HEAD 2>/dev/null | grep '^+')" ]; then
                 info "リモートの履歴が書き直されていたので、合わせます(手元にしか無い変更はありません)"
-                git -C "$SRC" reset -q --hard '@{u}' || die "リモートに合わせられませんでした"
+                git -C "$SRC" reset -q --hard "$UP" || die "リモートに合わせられませんでした"
             else
-                die "更新できませんでした(手元にしか無いコミットがあります: git -C $SRC cherry -v '@{u}')"
+                die "更新できませんでした(手元にしか無いコミットがあります: git -C $SRC cherry -v $UP)"
             fi
         fi
         # 取ってきた新しい ame-update で続ける(入っている古いもののままだと、ビルドに失敗したとき、直した手順がずっと使われない)
@@ -196,8 +229,17 @@ if [ "$DO_SELF" = 1 ]; then
                 *)
                     as_root sh "$SRC/session/install-session.sh" --prefix "$PREFIX_DIR" >/dev/null || die "インストールに失敗しました" ;;
             esac
-            info "インストールしました"
+            # 本当に新しくなったかを、入った記録で確かめる
+            [ "$(sed -n 2p "$PREFIX_DIR/share/ame-shell/source" 2>/dev/null)" = "$(git -C "$SRC" rev-parse HEAD)" ] ||
+                die "入れ直しましたが、$PREFIX_DIR の版が変わっていません"
+            info "インストールしました($(git -C "$SRC" log -1 --format='%h %s' | cut -c1-70))"
             UPDATED=1
+        fi
+        # 別の場所の古い ame-shell が先に見つかると、入れ直しても古いものが動き続ける
+        first=$(command -v ame-shell 2>/dev/null || true)
+        if [ -n "$first" ] && [ "$first" != "$PREFIX_DIR/bin/ame-shell" ] && ! cmp -s "$first" "$PREFIX_DIR/bin/ame-shell"; then
+            info "注意: 別の ame-shell が先に見つかります: $first(入れ直したのは $PREFIX_DIR/bin/ame-shell)"
+            info "      古いほうを消すには: sh $SRC/install.sh --uninstall$(case "$first" in "$HOME"/*) echo " --user" ;; esac)"
         fi
     fi
     # 追加の壁紙(非公開リポジトリ。GitHub にログインしていなければ案内だけ)

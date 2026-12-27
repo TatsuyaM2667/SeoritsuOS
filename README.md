@@ -301,11 +301,13 @@ ame-update --no-apps  # ame のアプリ(ame-filemanager・kuraokami・seoritsu)
 ランチャーで `>` → 「アップデート」からも実行できます(端末が開きます)。root が必要な作業は doas → sudo → su の順に使える方で行います。
 ソースに手元の変更があっても、新しい変更とぶつからなければそのまま更新します。ぶつかるときは止まって、変更のあるファイルを表示します。動いている ame-shell は新しい版で起動し直します(窓とワークスペースはそのまま)。
 
-**`Not possible to fast-forward` や「手元のコミットと分岐しています」で止まるとき**: 2026-11-27 にリポジトリの履歴を書き直したため、それより前に入れた `ame-update` は自分では更新できません。1 度だけ次を実行してください(手元の変更は `git stash` に残ります)。次からは `ame-update` だけで更新できます。
+GitHub から取ってこられないとき・ソースの状態がおかしいときは、「最新です」とは言わずに理由を出して止まります。AUR のパッケージで入れたときは `yay -S --rebuild ame-shell-git` で更新します。
+
+**「最新です」と出るのに新しくならない・`Not possible to fast-forward` や「手元のコミットと分岐しています」で止まるとき**: 2026-12-27 より前の `ame-update` は、枝が決まっていないときや通信に失敗したときも「最新です」と言うことがありました。1 度だけ次を実行してください(手元の変更は `git stash` に残ります)。次からは `ame-update` だけで更新できます。
 
 ```sh
 cd "$(head -n 1 /usr/local/share/ame-shell/source)"   # git clone した場所
-git stash; git fetch && git reset --hard '@{u}' && sh session/ame-update
+git stash; git fetch origin && git checkout -B master origin/master && sh session/ame-update
 ```
 
 ### FreeBSD(14 / 15、amd64)
