@@ -909,7 +909,7 @@ pub fn draw(back: bool, vp: [16]f32, eye: [3]f32, pl: Place, acc: Color, view: [
     const P = s.prog;
     const loc = struct {
         fn f(p: c.GLuint, n: [*:0]const u8) c.GLint {
-            return c.glGetUniformLocation(p, n);
+            return gfx.uloc(p, n);
         }
     }.f;
     const e = settled();
@@ -988,7 +988,7 @@ pub fn draw(back: bool, vp: [16]f32, eye: [3]f32, pl: Place, acc: Color, view: [
 fn portal(P: c.GLuint, back: bool, pl: Place) void {
     const loc = struct {
         fn f(p: c.GLuint, n: [*:0]const u8) c.GLint {
-            return c.glGetUniformLocation(p, n);
+            return gfx.uloc(p, n);
         }
     }.f;
     const id = [16]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
@@ -1019,7 +1019,7 @@ fn drawCard(P: c.GLuint, h: f32, pl: Place) void {
     if (age < 0 or age > CARD_T or s.card.len == 0) return;
     const loc = struct {
         fn f(p: c.GLuint, n: [*:0]const u8) c.GLint {
-            return c.glGetUniformLocation(p, n);
+            return gfx.uloc(p, n);
         }
     }.f;
     const k = lib.ease(age / 0.7);
@@ -1052,7 +1052,7 @@ fn drawKeys(P: c.GLuint, h: f32, pl: Place) void {
     if (on < 0.01) return;
     const loc = struct {
         fn f(p: c.GLuint, n: [*:0]const u8) c.GLint {
-            return c.glGetUniformLocation(p, n);
+            return gfx.uloc(p, n);
         }
     }.f;
     c.glUniform1f(loc(P, "u_th"), lib.KEYS_TH);
@@ -1076,7 +1076,7 @@ fn drawStrings(vp: [16]f32, pl: Place, acc: Color, view: [2]f32) void {
     const P = s.str_prog;
     const loc = struct {
         fn f(p: c.GLuint, n: [*:0]const u8) c.GLint {
-            return c.glGetUniformLocation(p, n);
+            return gfx.uloc(p, n);
         }
     }.f;
     var a: [lib.STRINGS * 4]f32 = undefined;

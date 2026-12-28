@@ -9,6 +9,7 @@ pub const std_options: std.Options = .{ .log_level = .info };
 // Linux では malloc 一式を自前に差し替える(libc の mimalloc が解放したメモリを返さないため。platform/malloc.zig)
 comptime {
     if (@import("builtin").os.tag == .linux) _ = @import("platform/malloc.zig");
+    _ = @import("platform/mem.zig"); // memcpy など。Zig のものは 1 バイトずつで、Mesa・mpv にまで使われてしまう
 }
 
 pub fn main() !u8 {

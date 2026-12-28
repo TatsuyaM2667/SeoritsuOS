@@ -216,7 +216,7 @@ pub fn hasMotion() bool {
 }
 
 pub fn release() void {
-    if (live.prog != 0) c.glDeleteProgram(live.prog);
+    if (live.prog != 0) gfx.deleteProgram(live.prog);
     if (live.vao != 0) c.glDeleteVertexArrays(1, &live.vao);
     if (live.bufs[0] != 0) c.glDeleteBuffers(2, &live.bufs);
     for (live.texs) |t| if (t != 0) c.glDeleteTextures(1, &t);
@@ -253,12 +253,12 @@ const ident = [16]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
 
 fn setMat(prog: c.GLuint, mt: Mat, model: [16]f32) void {
     c.glBindTexture(c.GL_TEXTURE_2D, mt.tex);
-    c.glUniformMatrix4fv(c.glGetUniformLocation(prog, "u_model"), 1, c.GL_FALSE, &model);
-    c.glUniform1i(c.glGetUniformLocation(prog, "u_has_tex"), @intFromBool(mt.tex != 0));
-    c.glUniform4f(c.glGetUniformLocation(prog, "u_dif"), mt.dif[0], mt.dif[1], mt.dif[2], mt.dif[3]);
-    c.glUniform3f(c.glGetUniformLocation(prog, "u_amb"), mt.amb[0], mt.amb[1], mt.amb[2]);
-    c.glUniform1f(c.glGetUniformLocation(prog, "u_emit"), mt.emit);
-    c.glUniform1f(c.glGetUniformLocation(prog, "u_twinkle"), mt.twinkle);
+    c.glUniformMatrix4fv(gfx.uloc(prog, "u_model"), 1, c.GL_FALSE, &model);
+    c.glUniform1i(gfx.uloc(prog, "u_has_tex"), @intFromBool(mt.tex != 0));
+    c.glUniform4f(gfx.uloc(prog, "u_dif"), mt.dif[0], mt.dif[1], mt.dif[2], mt.dif[3]);
+    c.glUniform3f(gfx.uloc(prog, "u_amb"), mt.amb[0], mt.amb[1], mt.amb[2]);
+    c.glUniform1f(gfx.uloc(prog, "u_emit"), mt.emit);
+    c.glUniform1f(gfx.uloc(prog, "u_twinkle"), mt.twinkle);
 }
 
 /// 動く部分を、いまの描き先(壁紙のサーフェス)に重ねる。depth: 止まっている部分の深度(山などの後ろに隠すため)
@@ -274,13 +274,13 @@ pub fn drawMotion(t: f32, w: c_int, h: c_int, depth: c.GLuint, vp: ?[16]f32) voi
     c.glEnable(c.GL_BLEND);
     c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
     const cam = vp orelse live.vp;
-    c.glUniformMatrix4fv(c.glGetUniformLocation(p, "u_vp"), 1, c.GL_FALSE, &cam);
-    c.glUniform1i(c.glGetUniformLocation(p, "u_tex"), 0);
-    c.glUniform1i(c.glGetUniformLocation(p, "u_depth"), 1);
-    c.glUniform1i(c.glGetUniformLocation(p, "u_black"), 0);
-    c.glUniform1i(c.glGetUniformLocation(p, "u_occl"), @intFromBool(depth != 0));
-    c.glUniform2f(c.glGetUniformLocation(p, "u_size"), @floatFromInt(w), @floatFromInt(h));
-    c.glUniform1f(c.glGetUniformLocation(p, "u_time"), t);
+    c.glUniformMatrix4fv(gfx.uloc(p, "u_vp"), 1, c.GL_FALSE, &cam);
+    c.glUniform1i(gfx.uloc(p, "u_tex"), 0);
+    c.glUniform1i(gfx.uloc(p, "u_depth"), 1);
+    c.glUniform1i(gfx.uloc(p, "u_black"), 0);
+    c.glUniform1i(gfx.uloc(p, "u_occl"), @intFromBool(depth != 0));
+    c.glUniform2f(gfx.uloc(p, "u_size"), @floatFromInt(w), @floatFromInt(h));
+    c.glUniform1f(gfx.uloc(p, "u_time"), t);
     c.glActiveTexture(c.GL_TEXTURE1);
     c.glBindTexture(c.GL_TEXTURE_2D, depth);
     c.glActiveTexture(c.GL_TEXTURE0);
@@ -464,7 +464,7 @@ const Stage = struct {
     /// keep: 動く部分のもの(シェーダーとテクスチャ)は keepMoving に渡したので残す
     fn free(s: *Stage, keep: bool) void {
         for (s.texs, 0..) |t, ti| if (t != 0 and !(keep and s.movingTex(ti))) c.glDeleteTextures(1, &t);
-        if (s.prog != 0 and !(keep and s.n_moving > 0)) c.glDeleteProgram(s.prog);
+        if (s.prog != 0 and !(keep and s.n_moving > 0)) gfx.deleteProgram(s.prog);
         if (s.vao != 0) c.glDeleteVertexArrays(1, &s.vao);
         if (s.bufs[0] != 0) c.glDeleteBuffers(2, &s.bufs);
         a.free(s.mats);
@@ -485,9 +485,9 @@ const Stage = struct {
         c.glEnable(c.GL_BLEND);
         c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
         c.glUseProgram(s.prog);
-        c.glUniformMatrix4fv(c.glGetUniformLocation(s.prog, "u_vp"), 1, c.GL_FALSE, vp);
-        c.glUniform1i(c.glGetUniformLocation(s.prog, "u_tex"), 0);
-        c.glUniform1i(c.glGetUniformLocation(s.prog, "u_occl"), 0);
+        c.glUniformMatrix4fv(gfx.uloc(s.prog, "u_vp"), 1, c.GL_FALSE, vp);
+        c.glUniform1i(gfx.uloc(s.prog, "u_tex"), 0);
+        c.glUniform1i(gfx.uloc(s.prog, "u_occl"), 0);
         c.glActiveTexture(c.GL_TEXTURE0);
     }
 
@@ -496,7 +496,7 @@ const Stage = struct {
         c.glClearColor(0, 0, 0, 1);
         c.glClearDepthf(1);
         c.glClear(c.GL_COLOR_BUFFER_BIT | c.GL_DEPTH_BUFFER_BIT);
-        c.glUniform1i(c.glGetUniformLocation(s.prog, "u_black"), @intFromBool(black));
+        c.glUniform1i(gfx.uloc(s.prog, "u_black"), @intFromBool(black));
         for (s.mats, s.moving) |mt, mv| {
             if (mv or mt.dif[3] <= 0.001) continue;
             setMat(s.prog, mt, ident);
@@ -674,7 +674,7 @@ pub fn render(path_in: []const u8, w: c_int, h: c_int, vp: [16]f32, depth: *c.GL
         c.glDrawBuffers(1, &none);
         if (c.glCheckFramebufferStatus(c.GL_FRAMEBUFFER) == c.GL_FRAMEBUFFER_COMPLETE) {
             c.glClear(c.GL_DEPTH_BUFFER_BIT);
-            c.glUniform1i(c.glGetUniformLocation(s.prog, "u_black"), 0);
+            c.glUniform1i(gfx.uloc(s.prog, "u_black"), 0);
             for (s.mats, s.moving) |mt, mv| {
                 if (mv or mt.dif[3] <= 0.001) continue;
                 var opaque_mt = mt;

@@ -842,7 +842,7 @@ fn freeAll() void {
         g.* = .{ .n = g.n };
     }
     for ([_]*c.GLuint{ &prog_land, &prog_sea, &prog_line, &prog_light, &prog_wall, &prog_plume, &prog_road, &prog_road_dot }) |p| {
-        if (p.* != 0) c.glDeleteProgram(p.*);
+        if (p.* != 0) gfx.deleteProgram(p.*);
         p.* = 0;
     }
     city.freeFb();

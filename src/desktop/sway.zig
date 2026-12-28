@@ -5,7 +5,7 @@ const ach = @import("ame-character");
 const Mat = ach.rot.Mat;
 const ident = ach.rot.ident;
 const dir3 = ach.rot.dir3;
-const rotFromTo = ach.rot.rotFromTo;
+const cross = ach.rot.cross;
 const dot = ach.rot.dot;
 const norm = ach.rot.norm;
 pub const Collider = ach.spring.Collider;
@@ -96,28 +96,32 @@ pub const Bone = struct {
         const fresh = ph.t < 0 or dt < 0 or dt > 0.25; // 初めて・時間が飛んだ: 行き先へ置き直す
         ph.t = t;
         if (dt == 0) return ph.tip;
+        const k = Decay.at(dt);
         const dw = dir3(up, base);
         var own = ident();
         if (body.gaps.len > 0) {
             const form = add3(head, dw, ph.len);
             // 途中の骨は曲がる角度に限りを付ける(髪の先だけが鋭く折れないように)。根元は脚を高く上げたときのために広く
-            const out = ach.spring.cone(head, pushOut(head, form, ph.len, body), form, if (ph.parent == null) 1.7 else 0.6, ph.len);
-            if (dist3(out, form) > 1e-5 * ph.len) own = rotFromTo(dw, norm(.{ out[0] - head[0], out[1] - head[1], out[2] - head[2] }));
+            const raw = pushOut(head, form, ph.len, body);
+            if (!std.meta.eql(raw, form)) {
+                const out = if (ph.parent == null) cone(1.7, head, raw, form, ph.len) else cone(0.6, head, raw, form, ph.len);
+                if (dist3(out, form) > 1e-5 * ph.len) own = rotFromTo(dw, norm(.{ out[0] - head[0], out[1] - head[1], out[2] - head[2] }));
+            }
         }
-        ph.own = if (fresh) own else blendRot(ph.own, own, 1 - @exp(-dt * PUSH_RATE));
-        ph.push = mul(ph.own, up);
+        ph.own = if (fresh) own else blendRot(ph.own, own, k.push);
+        ph.push = if (isIdent(ph.own)) up else mul(ph.own, up);
         const to = add3(head, dir3(ph.push, base), ph.len);
         if (fresh) {
             ph.tip = to;
             ph.vel = .{ 0, 0, 0 };
             return to;
         }
-        for (0..3) |k| settle(&ph.tip[k], &ph.vel[k], to[k], SWAY_W, dt);
+        for (0..3) |x| settleBy(&ph.tip[x], &ph.vel[x], to[x], SWAY_W, dt, k.sway);
         const free = ph.tip;
-        ph.tip = ach.spring.cone(head, free, to, SWAY_MAX, ph.len);
+        ph.tip = cone(SWAY_MAX, head, free, to, ph.len);
         // 角度で止めたら、速さは行き先を通り過ぎない大きさに直す(勢いを残すと、体が止まったときに反対側まで飛ぶ)
-        if (dist3(ph.tip, free) > 1e-4 * ph.len) for (0..3) |k| {
-            ph.vel[k] = (to[k] - ph.tip[k]) * SWAY_W;
+        if (dist3(ph.tip, free) > 1e-4 * ph.len) for (0..3) |x| {
+            ph.vel[x] = (to[x] - ph.tip[x]) * SWAY_W;
         };
         return ph.tip;
     }
@@ -131,11 +135,81 @@ const PUSH_RATE: f32 = 6;
 /// 親の骨が押されたぶんを、子へ伝える割合。1 だと、根元が少し背中に触れただけで長い髪が先まで横へ突き出る
 pub const PUSH_KEEP: f32 = 0.8;
 
+/// コマの間隔から決まる係数。1 コマの間は、どの骨も同じ
+const Decay = struct {
+    dt: f32 = 0,
+    sway: f32 = 1,
+    push: f32 = 0,
+    threadlocal var last = Decay{};
+    fn at(dt: f32) Decay {
+        if (last.dt != dt) last = .{ .dt = dt, .sway = @exp(-SWAY_W * dt), .push = 1 - @exp(-dt * PUSH_RATE) };
+        return last;
+    }
+};
+
+/// p を、head から target へ向かう軸の、角度 max の円錐の中へ(ach.spring.cone と同じ。角度が決まっているので cos・sin はビルド時に済む)
+fn cone(comptime max: f32, head: [3]f32, p: [3]f32, target: [3]f32, len: f32) [3]f32 {
+    const cs = comptime @cos(max);
+    const sn = comptime @sin(max);
+    const d = norm(.{ p[0] - head[0], p[1] - head[1], p[2] - head[2] });
+    const td = norm(.{ target[0] - head[0], target[1] - head[1], target[2] - head[2] });
+    if (dot(d, td) >= cs) return ach.spring.keepLen(head, p, len);
+    const ax = cross(td, d);
+    const al = @sqrt(dot(ax, ax));
+    if (al < 1e-6) return add3(head, td, len);
+    const perp = cross(.{ ax[0] / al, ax[1] / al, ax[2] / al }, td);
+    return .{ head[0] + (td[0] * cs + perp[0] * sn) * len, head[1] + (td[1] * cs + perp[1] * sn) * len, head[2] + (td[2] * cs + perp[2] * sn) * len };
+}
+
+/// 向き a を向き b へ回す、いちばん小さい回転(どちらも長さ 1)。内積が cos、外積の長さが sin なので、角度に直さない
+pub fn rotFromTo(a: [3]f32, b: [3]f32) Mat {
+    const ax = cross(a, b);
+    const l = @sqrt(dot(ax, ax));
+    if (l < 1e-6) return ident(); // 同じ向き(真逆は揺れでは起きない)
+    return rodrigues(.{ ax[0] / l, ax[1] / l, ax[2] / l }, std.math.clamp(dot(a, b), -1, 1), l);
+}
+
+/// rotFromTo の w 倍だけ回す
+pub fn rotPart(a: [3]f32, b: [3]f32, w: f32) Mat {
+    const ax = cross(a, b);
+    const l = @sqrt(dot(ax, ax));
+    if (l < 1e-6) return ident();
+    const ang = std.math.atan2(l, dot(a, b)) * w;
+    return rodrigues(.{ ax[0] / l, ax[1] / l, ax[2] / l }, @cos(ang), @sin(ang));
+}
+
+fn rodrigues(a: [3]f32, cs: f32, sn: f32) Mat {
+    const k = 1 - cs;
+    return .{
+        cs + a[0] * a[0] * k,        a[1] * a[0] * k + a[2] * sn, a[2] * a[0] * k - a[1] * sn, 0,
+        a[0] * a[1] * k - a[2] * sn, cs + a[1] * a[1] * k,        a[2] * a[1] * k + a[0] * sn, 0,
+        a[0] * a[2] * k + a[1] * sn, a[1] * a[2] * k - a[0] * sn, cs + a[2] * a[2] * k,        0,
+        0,                           0,                           0,                           1,
+    };
+}
+
+/// 回っていないか(回転の部分だけを見る)
+pub fn isIdent(m: Mat) bool {
+    return m[0] == 1 and m[5] == 1 and m[10] == 1 and m[1] == 0 and m[2] == 0 and m[4] == 0 and m[6] == 0 and m[8] == 0 and m[9] == 0;
+}
+
+/// 平行移動を右から掛ける(mul(a, translate(p)) と同じ)
+pub fn shifted(a: Mat, p: [3]f32) Mat {
+    const V = @Vector(4, f32);
+    var r = a;
+    r[12..16].* = @as(V, a[0..4].*) * @as(V, @splat(p[0])) + @as(V, a[4..8].*) * @as(V, @splat(p[1])) + @as(V, a[8..12].*) * @as(V, @splat(p[2])) + @as(V, a[12..16].*);
+    return r;
+}
+
 /// 行き過ぎないばね(臨界減衰)。w: 大きいほど速い。式どおりに解くので、コマの間隔が揺れても同じ動きになる
 pub fn settle(v: *f32, speed: *f32, to: f32, w: f32, dt: f32) void {
+    settleBy(v, speed, to, w, dt, @exp(-w * dt));
+}
+
+/// e: exp(-w * dt)
+fn settleBy(v: *f32, speed: *f32, to: f32, w: f32, dt: f32, e: f32) void {
     const x = v.* - to;
     const j = (speed.* + w * x) * dt;
-    const e = @exp(-w * dt);
     speed.* = (speed.* - w * j) * e;
     v.* = to + (x + j) * e;
 }
@@ -159,6 +233,7 @@ fn pushOut(head: [3]f32, tip0: [3]f32, len: f32, body: Body) [3]f32 {
     for (0..2) |_| { // 2 本の脚の間など、一方から出ると他方に入ることがあるので 2 回
         var moved = false;
         for (body.packs, body.gap_packs, 0..) |k, g, b| {
+            if (@reduce(.Max, @max(g[0], g[1])) <= 0) continue; // どれにも当たらない組
             var next: usize = 0; // この組で次に見る所(当たり判定 × 所)。押されたら先端が動くので、残りを調べ直す
             again: while (true) {
                 var m: [COL_AT.len]u8 = undefined;
@@ -240,6 +315,11 @@ pub fn matQuat(m: Mat) [4]f32 {
 /// 2 つの回転を w の割合で混ぜる(歩き出し・止まるときに、自前の歩きとモーションをつなぐ)
 pub fn blendRot(a: Mat, b: Mat, w: f32) Mat {
     if (w >= 0.999) return b;
+    if (isIdent(b)) {
+        if (isIdent(a)) return b;
+        // 目に見えないほど小さくなった回転は、終わったことにする(掛け算を続けても 0 にはならない)
+        if (@abs(a[1]) + @abs(a[2]) + @abs(a[4]) + @abs(a[6]) + @abs(a[8]) + @abs(a[9]) < 1e-5 and a[0] > 0 and a[5] > 0 and a[10] > 0) return b;
+    }
     const qa = matQuat(a);
     var qb = matQuat(b);
     if (qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3] < 0) for (&qb) |*v| {
@@ -254,6 +334,41 @@ pub fn blendRot(a: Mat, b: Mat, w: f32) Mat {
     l = @sqrt(@max(l, 1e-12));
     for (&q) |*v| v.* /= l;
     return ach.vmd.quatMat(q);
+}
+
+test "角度に直さない回転・平行移動・円錐は、元の式と同じ" {
+    var rng = std.Random.DefaultPrng.init(3);
+    const r = rng.random();
+    const V = struct {
+        fn dir(q: std.Random) [3]f32 {
+            return norm(.{ q.float(f32) - 0.5, q.float(f32) - 0.5, q.float(f32) - 0.5 });
+        }
+    };
+    for (0..2000) |_| {
+        const a = V.dir(r);
+        const b = V.dir(r);
+        const w = r.float(f32);
+        if (dot(a, b) < -0.99) continue; // 真逆の近くは、どちらの式も軸が決まらない
+        const old = ach.rot.rotFromTo(a, b);
+        for (rotFromTo(a, b), old) |x, y| try std.testing.expectApproxEqAbs(y, x, 2e-4);
+        const d = dir3(rotFromTo(a, b), a);
+        for (d, b) |x, y| try std.testing.expectApproxEqAbs(y, x, 1e-5);
+        for (rotPart(a, b, w), ach.rot.scaleRot(old, w)) |x, y| try std.testing.expectApproxEqAbs(y, x, 2e-3);
+        var t = ident();
+        t[12..15].* = b;
+        const m = mul(old, blk: {
+            var q = ident();
+            q[12..15].* = a;
+            break :blk q;
+        });
+        for (shifted(m, b), mul(m, t)) |x, y| try std.testing.expectEqual(y, x);
+        const h = V.dir(r);
+        const p = add3(h, a, 1.3);
+        const q = add3(h, b, 0.8);
+        for (cone(0.6, h, p, q, 0.8), ach.spring.cone(h, p, q, 0.6, 0.8)) |x, y| try std.testing.expectApproxEqAbs(y, x, 1e-5);
+    }
+    // 回っていないものどうしは、そのまま
+    try std.testing.expect(isIdent(blendRot(ident(), ident(), 0.3)));
 }
 
 /// 試験用: 当たり判定と距離を並べ直す

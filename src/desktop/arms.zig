@@ -244,15 +244,23 @@ pub const Map = struct {
     w: V = .{ 1, 0, 0 },
     len: f32 = 0,
     r: [NB][NA]f32 = .{.{0} ** NA} ** NB,
+    /// いちばん遠い表面(これより外の点は、角度を求めなくても当たらない)
+    far: f32 = std.math.inf(f32),
 
     const At = struct { h: f32, ang: f32, rho: f32, n: V };
     fn at(s: *const Map, p: V) ?At {
+        return s.within(p, std.math.inf(f32));
+    }
+
+    /// 軸から max までの所にあるときだけ
+    fn within(s: *const Map, p: V, max: f32) ?At {
         const d = sub(p, s.o);
         const h = dot(d, s.ax) / s.len;
         if (h < 0 or h >= 1) return null;
         const x = dot(d, s.u);
         const y = dot(d, s.w);
         const rho = @max(@sqrt(x * x + y * y), 1e-6);
+        if (rho >= max) return null;
         return .{ .h = h * NB, .ang = (std.math.atan2(y, x) / std.math.tau + 0.5) * NA, .rho = rho, .n = .{ (s.u[0] * x + s.w[0] * y) / rho, (s.u[1] * x + s.w[1] * y) / rho, (s.u[2] * x + s.w[2] * y) / rho } };
     }
 
@@ -285,6 +293,11 @@ pub const Map = struct {
                 }
             };
         }
+        s.far = 0;
+        for (s.r) |row| for (row) |v| {
+            s.far = @max(s.far, v);
+        };
+        s.far *= 1.0001; // surf の補間の丸めぶん
         return s;
     }
 
@@ -307,7 +320,7 @@ pub const Map = struct {
     /// 体の芯に近い・反対側へ抜けている点は、反対側へ押さずに、前と腕の側へ出す
     pub fn hit(s: *const Map, p: V, r: f32, side: f32) ?Hit {
         if (s.len <= 0) return null;
-        const q = s.at(p) orelse return null;
+        const q = s.within(p, s.far + r) orelse return null;
         const f = s.surf(q);
         if (f <= 0) return null;
         const d = f + r - q.rho;

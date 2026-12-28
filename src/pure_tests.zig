@@ -24,6 +24,7 @@ test {
     _ = @import("ai/mcp.zig");
     _ = @import("platform/sys.zig");
     if (@import("builtin").os.tag == .linux) _ = @import("platform/malloc.zig");
+    _ = @import("platform/mem.zig");
     _ = @import("frame/island.zig");
     _ = @import("frame/data.zig");
     _ = @import("media/audio.zig");

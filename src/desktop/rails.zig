@@ -90,7 +90,7 @@ pub fn draw(mid: [4]f32, edge: [4]f32, view: [2]f32, acc: Color, alpha: f32) voi
     }
     const loc = struct {
         fn f(name: [*:0]const u8) c.GLint {
-            return c.glGetUniformLocation(prog, name);
+            return gfx.uloc(prog, name);
         }
     }.f;
     const ops = theme.opsOn();

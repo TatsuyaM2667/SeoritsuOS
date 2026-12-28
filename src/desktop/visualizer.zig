@@ -142,7 +142,7 @@ pub fn draw(app: *App, back: bool, vp: [16]f32, eye: [3]f32, at: [3]f32, unit: f
     cur = progOf(v.shown).*;
     const loc = struct {
         fn f(name: [*:0]const u8) c.GLint {
-            return c.glGetUniformLocation(cur, name);
+            return gfx.uloc(cur, name);
         }
     }.f;
     const m = &v.music;

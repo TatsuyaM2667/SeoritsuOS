@@ -200,6 +200,8 @@ pub const Surface = struct {
         var blur: c.GLuint = 0;
         if (app.outputFor(self)) |o| {
             out_size = .{ @floatFromInt(o.width), @floatFromInt(o.height) };
+            // 壁紙の面はガラスを描かないので、ぼかしは要らない
+            if (if (o.wall) |w| w.surf != self else true) o.backdrop.ensureBlur(&app.gpu);
             blur = o.backdrop.blurred;
         }
         const cv = &app.canvas;

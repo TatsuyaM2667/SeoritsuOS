@@ -508,6 +508,7 @@ pub const Wallpaper = struct {
     pub fn advanceForLock(self: *Wallpaper, dt: f32) void {
         const s = self.surf;
         _ = self.frame(s, dt, false, null);
+        self.out.backdrop.ensureBlur(&self.app.gpu); // ロック画面のガラスがこのコマで使う
     }
 
     /// 最初の絵が出そろったか(動画なら、最初のコマを描いて配色も作った)。起動アニメがこれを待ってから始まる
@@ -647,6 +648,7 @@ pub const Wallpaper = struct {
         {
             self.sddm_pending = false;
             const bd = &self.out.backdrop;
+            bd.ensureBlur(&app.gpu);
             @import("sddmshare.zig").saveFramebuffer(bd.blurred_fbo, bd.blurred_w, bd.blurred_h, theme.accent(app), false);
             @import("sddmshare.zig").saveWallpaper(bd.scene.fbo, bd.scene.w, bd.scene.h, @tagName(self.mode));
         }

@@ -1124,8 +1124,12 @@ pub const Backdrop = struct {
     blurred_fbo: c.GLuint = 0,
     blurred_w: c_int = 0,
     blurred_h: c_int = 0,
+    /// 壁紙を描き直してから、まだぼかしを作っていない(段数は passes)
+    stale: bool = false,
+    passes: u32 = 1,
 
-    /// 壁紙を (pw, ph) の解像度で描き、その後ブラー段を作る。
+    /// 壁紙を (pw, ph) の解像度で描く。ぼかしは、使う面が描くときに作る(ensureBlur)。
+    /// 動く壁紙では毎コマここを通るのに、ガラスの面が描き直すのはたまになので
     pub fn render(self: *Backdrop, gpu: *Gpu, pw: c_int, ph: c_int, p: WallParams, passes: u32) void {
         self.scene.ensure(pw, ph);
         c.glDisable(c.GL_BLEND);
@@ -1134,31 +1138,42 @@ pub const Backdrop = struct {
         c.glViewport(0, 0, self.scene.w, self.scene.h);
         c.glUseProgram(gpu.wall);
         const P = gpu.wall;
-        c.glUniform2f(c.glGetUniformLocation(P, "u_res"), @floatFromInt(self.scene.w), @floatFromInt(self.scene.h));
-        c.glUniform1f(c.glGetUniformLocation(P, "u_time"), p.time);
-        c.glUniform1i(c.glGetUniformLocation(P, "u_mode"), p.mode);
-        c.glUniform1i(c.glGetUniformLocation(P, "u_prev_mode"), p.prev_mode);
-        c.glUniform1f(c.glGetUniformLocation(P, "u_mix"), p.mix);
-        c.glUniform2f(c.glGetUniformLocation(P, "u_img_size"), p.img_w, p.img_h);
-        c.glUniform2f(c.glGetUniformLocation(P, "u_prev_size"), p.prev_w, p.prev_h);
-        c.glUniform3f(c.glGetUniformLocation(P, "u_ca"), p.ca.r, p.ca.g, p.ca.b);
-        c.glUniform3f(c.glGetUniformLocation(P, "u_cb"), p.cb.r, p.cb.g, p.cb.b);
-        c.glUniform3f(c.glGetUniformLocation(P, "u_cc"), p.cc.r, p.cc.g, p.cc.b);
-        c.glUniform1i(c.glGetUniformLocation(P, "u_trans"), p.trans);
-        c.glUniform2f(c.glGetUniformLocation(P, "u_origin"), p.origin[0], p.origin[1]);
-        c.glUniform1f(c.glGetUniformLocation(P, "u_tod"), p.tod);
-        c.glUniform1f(c.glGetUniformLocation(P, "u_fold"), p.fold);
-        c.glUniform1f(c.glGetUniformLocation(P, "u_glow"), p.glow);
-        c.glUniform1f(c.glGetUniformLocation(P, "u_ops"), if (p.ops) 1 else 0);
+        c.glUniform2f(uloc(P, "u_res"), @floatFromInt(self.scene.w), @floatFromInt(self.scene.h));
+        c.glUniform1f(uloc(P, "u_time"), p.time);
+        c.glUniform1i(uloc(P, "u_mode"), p.mode);
+        c.glUniform1i(uloc(P, "u_prev_mode"), p.prev_mode);
+        c.glUniform1f(uloc(P, "u_mix"), p.mix);
+        c.glUniform2f(uloc(P, "u_img_size"), p.img_w, p.img_h);
+        c.glUniform2f(uloc(P, "u_prev_size"), p.prev_w, p.prev_h);
+        c.glUniform3f(uloc(P, "u_ca"), p.ca.r, p.ca.g, p.ca.b);
+        c.glUniform3f(uloc(P, "u_cb"), p.cb.r, p.cb.g, p.cb.b);
+        c.glUniform3f(uloc(P, "u_cc"), p.cc.r, p.cc.g, p.cc.b);
+        c.glUniform1i(uloc(P, "u_trans"), p.trans);
+        c.glUniform2f(uloc(P, "u_origin"), p.origin[0], p.origin[1]);
+        c.glUniform1f(uloc(P, "u_tod"), p.tod);
+        c.glUniform1f(uloc(P, "u_fold"), p.fold);
+        c.glUniform1f(uloc(P, "u_glow"), p.glow);
+        c.glUniform1f(uloc(P, "u_ops"), if (p.ops) 1 else 0);
         c.glActiveTexture(c.GL_TEXTURE3);
         c.glBindTexture(c.GL_TEXTURE_2D, if (p.img != 0) p.img else gpu.black_tex);
         c.glActiveTexture(c.GL_TEXTURE4);
         c.glBindTexture(c.GL_TEXTURE_2D, if (p.prev != 0) p.prev else gpu.black_tex);
         c.glActiveTexture(c.GL_TEXTURE0);
         c.glDrawArrays(c.GL_TRIANGLES, 0, 3);
+        c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
+        self.stale = true;
+        self.passes = passes;
+    }
 
+    /// ぼかしを今の壁紙に合わせる(壁紙が変わっていなければ何もしない)。GL の current はどの面でもよい
+    pub fn ensureBlur(self: *Backdrop, gpu: *Gpu) void {
+        if (!self.stale) return;
+        self.stale = false;
+        c.glDisable(c.GL_BLEND);
+        c.glBindVertexArray(gpu.empty_vao);
+        c.glActiveTexture(c.GL_TEXTURE0);
         // dual Kawase: 縮小しながらぼかし、少し拡大して戻す。段数でブラーの強さを調整。
-        const n = std.math.clamp(passes, 1, 4);
+        const n = std.math.clamp(self.passes, 1, 4);
         var src: *Target = &self.scene;
         var i: usize = 0;
         while (i < n) : (i += 1) {
@@ -1186,7 +1201,7 @@ pub const Backdrop = struct {
         c.glBindFramebuffer(c.GL_FRAMEBUFFER, dst.fbo);
         c.glViewport(0, 0, dst.w, dst.h);
         c.glUseProgram(prog);
-        c.glUniform2f(c.glGetUniformLocation(prog, "u_half"), 0.5 / @as(f32, @floatFromInt(src.w)), 0.5 / @as(f32, @floatFromInt(src.h)));
+        c.glUniform2f(uloc(prog, "u_half"), 0.5 / @as(f32, @floatFromInt(src.w)), 0.5 / @as(f32, @floatFromInt(src.h)));
         c.glBindTexture(c.GL_TEXTURE_2D, src.tex);
         c.glDrawArrays(c.GL_TRIANGLES, 0, 3);
     }
@@ -1217,17 +1232,33 @@ pub const Backdrop = struct {
         const fw: f32 = @floatFromInt(w);
         const fh: f32 = @floatFromInt(h);
         const aspect = fw / @max(fh, 1);
-        c.glUniform1i(c.glGetUniformLocation(p, "u_tex"), 0);
-        c.glUniform2f(c.glGetUniformLocation(p, "u_size"), fw, fh);
-        c.glUniformMatrix3fv(c.glGetUniformLocation(p, "u_rot"), 1, c.GL_FALSE, &v.rot);
-        c.glUniform3f(c.glGetUniformLocation(p, "u_off"), v.off[0], v.off[1], v.off[2]);
-        c.glUniform2f(c.glGetUniformLocation(p, "u_tan"), v.tan * aspect, v.tan);
+        c.glUniform1i(uloc(p, "u_tex"), 0);
+        c.glUniform2f(uloc(p, "u_size"), fw, fh);
+        c.glUniformMatrix3fv(uloc(p, "u_rot"), 1, c.GL_FALSE, &v.rot);
+        c.glUniform3f(uloc(p, "u_off"), v.off[0], v.off[1], v.off[2]);
+        c.glUniform2f(uloc(p, "u_tan"), v.tan * aspect, v.tan);
         // 絵は、ふだんのカメラに写る範囲の 1.3 倍の広さの景色(少し大きく写るので、向きを変えても端が出にくい)
-        c.glUniform2f(c.glGetUniformLocation(p, "u_span"), 2.6 * std.math.atan(v.rest_tan * aspect), 2.6 * std.math.atan(v.rest_tan));
-        c.glUniform1f(c.glGetUniformLocation(p, "u_mix"), v.mix);
+        c.glUniform2f(uloc(p, "u_span"), 2.6 * std.math.atan(v.rest_tan * aspect), 2.6 * std.math.atan(v.rest_tan));
+        c.glUniform1f(uloc(p, "u_mix"), v.mix);
         c.glDrawArrays(c.GL_TRIANGLES, 0, 3);
     }
 };
+
+const LocKey = struct { prog: c.GLuint, name: usize };
+var locs: std.AutoHashMapUnmanaged(LocKey, c.GLint) = .{};
+
+/// glGetUniformLocation の答えを覚えておく(毎コマ何十回も聞くと、そのたびに GL のスレッドの仕事を待つ)。
+/// name は文字列リテラルだけ(番地で見分ける)。プログラムを消すときは deleteProgram を使う(番号が使い回されるので)
+pub fn uloc(prog: c.GLuint, name: [*:0]const u8) c.GLint {
+    const e = locs.getOrPut(std.heap.c_allocator, .{ .prog = prog, .name = @intFromPtr(name) }) catch return c.glGetUniformLocation(prog, name);
+    if (!e.found_existing) e.value_ptr.* = c.glGetUniformLocation(prog, name);
+    return e.value_ptr.*;
+}
+
+pub fn deleteProgram(prog: c.GLuint) void {
+    locs.clearRetainingCapacity();
+    c.glDeleteProgram(prog);
+}
 
 /// RGBA8 画像を GL テクスチャにする(ミップマップ付きで縮小表示もきれいに)。
 /// 外から来た絵(曲のジャケット・通知・ニュースなど)を読む。大きすぎるもの(6400 万画素 = 256MB より上。8K の絵は 3300 万)は読まない。
@@ -1457,17 +1488,17 @@ pub const Canvas = struct {
         c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
         c.glUseProgram(g.liquid);
         const P = g.liquid;
-        c.glUniform4f(c.glGetUniformLocation(P, "u_rect"), (px - ext) / fbw * 2 - 1, (py - ext) / fbh * 2 - 1, (px + ext) / fbw * 2 - 1, (py + ext) / fbh * 2 - 1);
-        c.glUniform2f(c.glGetUniformLocation(P, "u_c"), px, py);
-        c.glUniform1f(c.glGetUniformLocation(P, "u_r"), rr);
-        c.glUniform1f(c.glGetUniformLocation(P, "u_amp"), am);
-        c.glUniform1f(c.glGetUniformLocation(P, "u_t"), self.time);
-        c.glUniform1f(c.glGetUniformLocation(P, "u_rot"), rot);
-        c.glUniform1f(c.glGetUniformLocation(P, "u_px"), s);
-        c.glUniform1f(c.glGetUniformLocation(P, "u_a"), a);
-        c.glUniform3f(c.glGetUniformLocation(P, "u_ca"), ca.r, ca.g, ca.b);
-        c.glUniform3f(c.glGetUniformLocation(P, "u_cb"), cb.r, cb.g, cb.b);
-        c.glUniform1fv(c.glGetUniformLocation(P, "u_v"), 48, vals.ptr);
+        c.glUniform4f(uloc(P, "u_rect"), (px - ext) / fbw * 2 - 1, (py - ext) / fbh * 2 - 1, (px + ext) / fbw * 2 - 1, (py + ext) / fbh * 2 - 1);
+        c.glUniform2f(uloc(P, "u_c"), px, py);
+        c.glUniform1f(uloc(P, "u_r"), rr);
+        c.glUniform1f(uloc(P, "u_amp"), am);
+        c.glUniform1f(uloc(P, "u_t"), self.time);
+        c.glUniform1f(uloc(P, "u_rot"), rot);
+        c.glUniform1f(uloc(P, "u_px"), s);
+        c.glUniform1f(uloc(P, "u_a"), a);
+        c.glUniform3f(uloc(P, "u_ca"), ca.r, ca.g, ca.b);
+        c.glUniform3f(uloc(P, "u_cb"), cb.r, cb.g, cb.b);
+        c.glUniform1fv(uloc(P, "u_v"), 48, vals.ptr);
         c.glBindVertexArray(g.empty_vao);
         c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
         c.glBindVertexArray(0);
@@ -1485,29 +1516,29 @@ pub const Canvas = struct {
         c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
         c.glUseProgram(P);
         c.glBindVertexArray(g.empty_vao);
-        c.glUniform2f(c.glGetUniformLocation(P, "u_size"), self.size[0], self.size[1]);
-        c.glUniform1f(c.glGetUniformLocation(P, "u_scale"), self.scale);
-        c.glUniform2f(c.glGetUniformLocation(P, "u_output"), self.output[0], self.output[1]);
-        c.glUniform2f(c.glGetUniformLocation(P, "u_origin"), self.origin[0], self.origin[1]);
-        c.glUniform1f(c.glGetUniformLocation(P, "u_time"), self.time);
-        c.glUniform4f(c.glGetUniformLocation(P, "u_hole"), sh.hole[0], sh.hole[1], sh.hole[2], sh.hole[3]);
-        c.glUniform1f(c.glGetUniformLocation(P, "u_hole_r"), sh.hole_r);
-        c.glUniform4fv(c.glGetUniformLocation(P, "u_box"), @intCast(sh.n), @ptrCast(&sh.boxes));
-        c.glUniform2fv(c.glGetUniformLocation(P, "u_boxp"), @intCast(sh.n), @ptrCast(&sh.params));
-        c.glUniform1i(c.glGetUniformLocation(P, "u_n"), @intCast(sh.n));
-        c.glUniform4f(c.glGetUniformLocation(P, "u_tint"), sh.tint.r, sh.tint.g, sh.tint.b, sh.tint.a);
-        c.glUniform4f(c.glGetUniformLocation(P, "u_rim"), sh.rim.r, sh.rim.g, sh.rim.b, sh.rim.a);
-        c.glUniform4f(c.glGetUniformLocation(P, "u_sheen"), sh.sheen.r, sh.sheen.g, sh.sheen.b, sh.sheen.a);
-        c.glUniform1f(c.glGetUniformLocation(P, "u_shadow"), sh.shadow);
-        c.glUniform1f(c.glGetUniformLocation(P, "u_sparkle"), sh.sparkle);
-        c.glUniform1f(c.glGetUniformLocation(P, "u_frost"), sh.frost);
-        c.glUniform4fv(c.glGetUniformLocation(P, "u_win"), @intCast(sh.nw), @ptrCast(&sh.wins));
-        c.glUniform1i(c.glGetUniformLocation(P, "u_nw"), @intCast(sh.nw));
-        c.glUniform1f(c.glGetUniformLocation(P, "u_alpha"), sh.alpha);
-        c.glUniform1i(c.glGetUniformLocation(P, "u_clear"), 5);
+        c.glUniform2f(uloc(P, "u_size"), self.size[0], self.size[1]);
+        c.glUniform1f(uloc(P, "u_scale"), self.scale);
+        c.glUniform2f(uloc(P, "u_output"), self.output[0], self.output[1]);
+        c.glUniform2f(uloc(P, "u_origin"), self.origin[0], self.origin[1]);
+        c.glUniform1f(uloc(P, "u_time"), self.time);
+        c.glUniform4f(uloc(P, "u_hole"), sh.hole[0], sh.hole[1], sh.hole[2], sh.hole[3]);
+        c.glUniform1f(uloc(P, "u_hole_r"), sh.hole_r);
+        c.glUniform4fv(uloc(P, "u_box"), @intCast(sh.n), @ptrCast(&sh.boxes));
+        c.glUniform2fv(uloc(P, "u_boxp"), @intCast(sh.n), @ptrCast(&sh.params));
+        c.glUniform1i(uloc(P, "u_n"), @intCast(sh.n));
+        c.glUniform4f(uloc(P, "u_tint"), sh.tint.r, sh.tint.g, sh.tint.b, sh.tint.a);
+        c.glUniform4f(uloc(P, "u_rim"), sh.rim.r, sh.rim.g, sh.rim.b, sh.rim.a);
+        c.glUniform4f(uloc(P, "u_sheen"), sh.sheen.r, sh.sheen.g, sh.sheen.b, sh.sheen.a);
+        c.glUniform1f(uloc(P, "u_shadow"), sh.shadow);
+        c.glUniform1f(uloc(P, "u_sparkle"), sh.sparkle);
+        c.glUniform1f(uloc(P, "u_frost"), sh.frost);
+        c.glUniform4fv(uloc(P, "u_win"), @intCast(sh.nw), @ptrCast(&sh.wins));
+        c.glUniform1i(uloc(P, "u_nw"), @intCast(sh.nw));
+        c.glUniform1f(uloc(P, "u_alpha"), sh.alpha);
+        c.glUniform1i(uloc(P, "u_clear"), 5);
         c.glActiveTexture(c.GL_TEXTURE5);
         c.glBindTexture(c.GL_TEXTURE_2D, self.clear_tex);
-        c.glUniform1i(c.glGetUniformLocation(P, "u_blur"), 1);
+        c.glUniform1i(uloc(P, "u_blur"), 1);
         c.glActiveTexture(c.GL_TEXTURE1);
         c.glBindTexture(c.GL_TEXTURE_2D, self.blur_tex);
         c.glActiveTexture(c.GL_TEXTURE0);

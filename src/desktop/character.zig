@@ -38,7 +38,8 @@ const add3 = sway.add3;
 const nearOn = sway.nearOn;
 const blendRot = sway.blendRot;
 const dir3T = ach.rot.dir3T;
-const rotFromTo = ach.rot.rotFromTo;
+const shifted = sway.shifted;
+const rotFromTo = sway.rotFromTo;
 const scaleRot = ach.rot.scaleRot;
 const loop = @import("../platform/loop.zig");
 const cfgmod = lib.config;
@@ -600,6 +601,8 @@ const State = struct {
     turn: struct { facing: f32 = 0, yaw: f32 = 0, pitch: f32 = 0, tilt: f32 = 0, shift: f32 = 0, gait: f32 = 0 } = .{},
     /// 前のコマの体の位置と向き(揺れ物を運ぶのに使う)
     body_was: ?Mat = null,
+    /// このコマの、体の位置と向き(pose が決める。揺れ物の計算が骨ごとに使う)
+    world: Mat = ident(),
     // 伴侶と水紋の頂点
     fx: std.ArrayListUnmanaged(f32) = .{},
     fx_vao: c.GLuint = 0,
@@ -949,8 +952,8 @@ fn unload(app: *App) void {
         ca.free(st.face_buf);
         c.glDeleteBuffers(1, &st.ebo);
         c.glDeleteTextures(1, &st.bone_tex);
-        c.glDeleteProgram(st.prog);
-        c.glDeleteProgram(st.comp);
+        gfx.deleteProgram(st.prog);
+        gfx.deleteProgram(st.comp);
         ca.free(st.global);
         ca.free(st.done);
         ca.free(st.aglobal);
@@ -977,7 +980,7 @@ fn unload(app: *App) void {
         ca.destroy(l);
     }
     if (st.prop_prog != 0) {
-        c.glDeleteProgram(st.prop_prog);
+        gfx.deleteProgram(st.prop_prog);
         c.glDeleteVertexArrays(1, &st.prop_vao);
         c.glDeleteBuffers(1, &st.prop_vbo);
     }
@@ -1423,11 +1426,12 @@ fn basePose(t: f32) Pose {
     return p;
 }
 
-fn localRot(i: usize, t: f32) Mat {
+/// null: 回らない(ほとんどの骨。掛け算を省く)
+fn localRot(i: usize, t: f32) ?Mat {
     if (motionLive()) if (st.motion) |*mt| if (i < mt.rot.len) return if (i < st.cloth_w.len and st.cloth_w[i] >= 0) mul(mt.rot[i], clothFollow(i, t)) else mt.rot[i];
     const own = procRot(i, t);
-    const base = if (gaitUses(i)) |g| blendRot(own, g.rot[i], st.gait_w) else own;
-    if (i < st.over.len and st.over[i].w > 0) return blendRot(base, st.over[i].r, st.over[i].w);
+    const base = if (gaitUses(i)) |g| blendRot(own orelse ident(), g.rot[i], st.gait_w) else own;
+    if (i < st.over.len and st.over[i].w > 0) return blendRot(base orelse ident(), st.over[i].r, st.over[i].w);
     return base;
 }
 
@@ -1442,15 +1446,15 @@ fn gaitUses(i: usize) ?*Motion {
 fn clothFollow(i: usize, t: f32) Mat {
     var a: [2]f32 = .{ st.pose.leg[0][0], st.pose.leg[1][0] };
     if (motionLive()) if (st.loaded) |l| for (&a, st.bn.legs) |*v, leg| {
-        const d = dir3(boneRot(&l.model, leg orelse return ident(), t), .{ 0, -1, 0 });
+        const d = dir3(boneRot(&l.model, leg orelse return ident(), t) orelse ident(), .{ 0, -1, 0 });
         v.* = std.math.clamp(std.math.atan2(-d[2], @max(-d[1], 0.05)), -1.2, 1.5); // MMD の前は −Z
     };
     const f = a[1] * (1 - st.cloth_t[i]) + a[0] * st.cloth_t[i]; // [左, 右]
     return rot(if (f > 0) f * st.cloth_w[i] else f * (1 - st.cloth_w[i]), 0, 0);
 }
 
-/// 自前の姿勢(歩く・立つ・しぐさ)の骨の回転
-fn procRot(i: usize, t: f32) Mat {
+/// 自前の姿勢(歩く・立つ・しぐさ)の骨の回転。null: この骨は動かさない
+fn procRot(i: usize, t: f32) ?Mat {
     const p = &st.pose;
     const b = st.bn;
     if (b.center == i) return rot(p.body[0], p.body[1], p.body[2]);
@@ -1483,7 +1487,7 @@ fn procRot(i: usize, t: f32) Mat {
         if (b.knees[k] == i) return rot(-p.knee[k], 0, 0);
         if (b.ankles[k] == i) return rot(p.ankle[k], 0, 0);
     }
-    return ident();
+    return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -2247,7 +2251,7 @@ fn freePhys() void {
 /// 揺らす骨の、このコマの回転(親から見た)。g: 親の変換に、この骨の根元への移動を掛けたもの
 fn physRot(m: *const pmx.Model, i: usize, pi: usize, g: Mat, t: f32) Mat {
     const ph = &st.phys[pi];
-    const W = mul(translate(st.walk_x, st.walk_y, st.walk_z), rot(0, st.facing, 0));
+    const W = st.world;
     const hw = xform(W, .{ g[12], g[13], g[14] });
     const head = [3]f32{ hw[0], hw[1], hw[2] };
     // 揺れ物を無しにしたときの向き(親の揺れは含めず、親が体に押されて曲がったぶんだけ足す)
@@ -2259,8 +2263,8 @@ fn physRot(m: *const pmx.Model, i: usize, pi: usize, g: Mat, t: f32) Mat {
     const ag = animGlobal(m, i, t);
     // 重力: 骨の傾き(向きの回転は除く)を、垂れる割合だけ戻す。ダンスのモーションが髪まで動かすときは、その形のまま
     const keyed = if (st.motion) |*mt| motionLive() and i < mt.track.len and mt.track[i] >= 0 else false;
-    const sag = if (ph.hang > 0 and !keyed) scaleRot(rotFromTo(dir3(ag, .{ 0, 1, 0 }), .{ 0, 1, 0 }), ph.hang) else ident();
-    const tip = ph.step(head, dir3(W, dir3(sag, dir3(ag, ph.rest))), up, t, body);
+    const lie = dir3(ag, ph.rest);
+    const tip = ph.step(head, dir3(W, if (ph.hang > 0 and !keyed) dir3(sway.rotPart(ag[4..7].*, .{ 0, 1, 0 }, ph.hang), lie) else lie), up, t, body);
     // 揺れた向き → 親から見た回転(休んだ向きから、今の向きへ)
     const now_m = dir3T(W, .{ tip[0] - head[0], tip[1] - head[1], tip[2] - head[2] });
     return rotFromTo(ph.rest, norm(dir3T(g, now_m)));
@@ -2287,11 +2291,14 @@ fn colBone(m: *const pmx.Model, bi: usize, t: f32) usize {
 }
 
 /// 回転の付与(MMD の「回転付与」): 付与元の回転を重みのぶんだけ受け継ぐ。無ければ、この骨自身の回転
-fn boneRot(m: *const pmx.Model, i: usize, t: f32) Mat {
-    const b = m.bone_list[i];
+/// null なら回らない
+fn boneRot(m: *const pmx.Model, i: usize, t: f32) ?Mat {
+    const b = &m.bone_list[i];
     if (b.flags & 0x0100 != 0 and b.inherit >= 0 and b.inherit < m.bone_list.len and b.inherit != @as(i32, @intCast(i))) {
-        const src = localRot(@intCast(b.inherit), t);
-        return mul(scaleRot(src, b.inherit_w), localRot(i, t));
+        if (localRot(@intCast(b.inherit), t)) |src| {
+            const r = scaleRot(src, b.inherit_w);
+            return if (localRot(i, t)) |own| mul(r, own) else r;
+        }
     }
     return localRot(i, t);
 }
@@ -2299,16 +2306,16 @@ fn boneRot(m: *const pmx.Model, i: usize, t: f32) Mat {
 /// 揺れ物を無しにしたときの骨の変換(boneGlobal と同じ。揺らす骨も、しぐさの回転のまま)
 fn animGlobal(m: *const pmx.Model, i: usize, t: f32) Mat {
     if (st.adone[i]) return st.aglobal[i];
-    const b = m.bone_list[i];
+    const b = &m.bone_list[i];
     const off = centerOff(i, t);
     const parent: ?usize = if (b.parent >= 0 and @as(usize, @intCast(b.parent)) < m.bone_list.len and @as(usize, @intCast(b.parent)) != i) @intCast(b.parent) else null;
     st.adone[i] = true;
     st.aglobal[i] = ident();
     const g = if (parent) |p| blk: {
         const pb = m.bone_list[p].pos;
-        break :blk mul(animGlobal(m, p, t), translate(b.pos[0] - pb[0] + off[0], b.pos[1] - pb[1] + off[1], b.pos[2] - pb[2] + off[2]));
+        break :blk shifted(animGlobal(m, p, t), .{ b.pos[0] - pb[0] + off[0], b.pos[1] - pb[1] + off[1], b.pos[2] - pb[2] + off[2] });
     } else translate(b.pos[0] + off[0], b.pos[1] + off[1], b.pos[2] + off[2]);
-    st.aglobal[i] = mul(g, boneRot(m, i, t));
+    st.aglobal[i] = if (boneRot(m, i, t)) |r| mul(g, r) else g;
     return st.aglobal[i];
 }
 
@@ -2341,7 +2348,7 @@ fn procOff(i: usize, t: f32) [3]f32 {
 
 fn boneGlobal(m: *const pmx.Model, i: usize, t: f32) Mat {
     if (st.done[i]) return st.global[i];
-    const b = m.bone_list[i];
+    const b = &m.bone_list[i];
     const off = centerOff(i, t);
     const parent: ?usize = if (b.parent >= 0 and @as(usize, @intCast(b.parent)) < m.bone_list.len and @as(usize, @intCast(b.parent)) != i) @intCast(b.parent) else null;
     // 親を先に(順番が逆でも、輪になっていても止まるように、先に印を付ける)
@@ -2349,10 +2356,11 @@ fn boneGlobal(m: *const pmx.Model, i: usize, t: f32) Mat {
     st.global[i] = ident();
     const g = if (parent) |p| blk: {
         const pb = m.bone_list[p].pos;
-        break :blk mul(boneGlobal(m, p, t), translate(b.pos[0] - pb[0] + off[0], b.pos[1] - pb[1] + off[1], b.pos[2] - pb[2] + off[2]));
+        break :blk shifted(boneGlobal(m, p, t), .{ b.pos[0] - pb[0] + off[0], b.pos[1] - pb[1] + off[1], b.pos[2] - pb[2] + off[2] });
     } else translate(b.pos[0] + off[0], b.pos[1] + off[1], b.pos[2] + off[2]);
     const on = if (st.app) |app| app.cfg.char_sway else false; // 揺れ物は設定でオンにしたときだけ
-    st.global[i] = mul(g, if (on and i < st.phys_of.len and st.phys_of[i] >= 0) physRot(m, i, @intCast(st.phys_of[i]), g, t) else boneRot(m, i, t));
+    const r = if (on and i < st.phys_of.len and st.phys_of[i] >= 0) physRot(m, i, @intCast(st.phys_of[i]), g, t) else boneRot(m, i, t);
+    st.global[i] = if (r) |x| mul(g, x) else g;
     return st.global[i];
 }
 
@@ -2849,7 +2857,7 @@ fn penReach(m: *const pmx.Model, t: f32) void {
 /// 今の姿勢の、休んだ姿勢からの変換(回転と移動だけ)
 fn skinMat(m: *const pmx.Model, i: usize) Mat {
     const p = m.bone_list[i].pos;
-    return mul(st.global[i], translate(-p[0], -p[1], -p[2]));
+    return shifted(st.global[i], .{ -p[0], -p[1], -p[2] });
 }
 
 /// 回転と移動だけの変換の逆を点にかける
@@ -2861,6 +2869,7 @@ fn invRigid(s: Mat, p: [3]f32) [3]f32 {
 }
 
 fn pose(m: *const pmx.Model, t: f32) void {
+    st.world = mul(translate(st.walk_x, st.walk_y, st.walk_z), rot(0, st.facing, 0));
     if (motionLive()) sampleMotion(m, t) else {
         @memset(st.over, .{ .r = ident(), .w = 0 });
         st.aim = .{ null, null };
@@ -2871,7 +2880,7 @@ fn pose(m: *const pmx.Model, t: f32) void {
         placeArms(m, t);
     }
     // 体が歩く・回るぶんは、揺れ物もおおかた一緒に運ぶ(全部を慣性にすると、向きを変えるたびに大きく振られる)
-    const body = mul(translate(st.walk_x, st.walk_y, st.walk_z), rot(0, st.facing, 0));
+    const body = st.world;
     if (st.body_was) |was| for (st.phys) |*p| {
         const q = xform(body, invRigid(was, p.tip));
         p.tip = lerp3(p.tip, q[0..3].*, 0.85);
@@ -2879,9 +2888,8 @@ fn pose(m: *const pmx.Model, t: f32) void {
     st.body_was = body;
     @memset(st.done, false);
     @memset(st.adone, false);
-    for (m.bone_list, 0..) |b, i| {
-        const sk = mul(boneGlobal(m, i, t), translate(-b.pos[0], -b.pos[1], -b.pos[2]));
-        @memcpy(st.skin[i * 16 ..][0..16], &sk);
+    for (m.bone_list, 0..) |*b, i| {
+        st.skin[i * 16 ..][0..16].* = shifted(boneGlobal(m, i, t), .{ -b.pos[0], -b.pos[1], -b.pos[2] });
     }
     if (m.bone_list.len == 0) @memcpy(st.skin[0..16], &ident());
     c.glBindTexture(c.GL_TEXTURE_2D, st.bone_tex);
@@ -3477,6 +3485,13 @@ fn lookAngles(vp: Mat, model: Mat, pw: c_int, ph: c_int, p: [2]f32) [2]f32 {
 }
 
 /// モデルを (今の) フレームバッファ 0 に重ねて描く。キャラクターを囲む矩形だけの MSAA に描いてから重ねる
+/// 材質の、描くときに効く設定(本体: 色・環境光・テクスチャ、輪郭線: 色と太さ)
+const Look = struct { a: [4]f32, b: [3]f32, tex: c.GLuint = 0 };
+
+fn drawRange(first: usize, end: usize) void {
+    c.glDrawElements(c.GL_TRIANGLES, @intCast(end - first), c.GL_UNSIGNED_INT, @ptrFromInt(first * 4));
+}
+
 fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, model: Mat, alpha: f32) void {
     const l = st.loaded orelse return;
     const m = &l.model;
@@ -3597,22 +3612,22 @@ fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, mode
     if (cyl) |pl| drum.draw(true, vp, cam.eye, pl, theme.accent(app), .{ @floatFromInt(fw), @floatFromInt(fh) });
     c.glUseProgram(st.prog);
     const P = st.prog;
-    c.glUniformMatrix4fv(c.glGetUniformLocation(P, "u_vp"), 1, c.GL_FALSE, &vp);
-    c.glUniformMatrix4fv(c.glGetUniformLocation(P, "u_model"), 1, c.GL_FALSE, &model);
-    c.glUniform1f(c.glGetUniformLocation(P, "u_blink"), if (lids) 0 else @max(bw * (1 - smile), st.eyes));
-    c.glUniform1f(c.glGetUniformLocation(P, "u_soft"), if (lids) 0 else 1 - smile);
-    c.glUniform1f(c.glGetUniformLocation(P, "u_smile"), smile);
-    c.glUniform3f(c.glGetUniformLocation(P, "u_light"), -0.35, 0.75, -0.6);
-    c.glUniform3f(c.glGetUniformLocation(P, "u_eye"), cam.eye[0], cam.eye[1], cam.eye[2]);
-    c.glUniform1i(c.glGetUniformLocation(P, "u_bones"), 1);
-    c.glUniform1i(c.glGetUniformLocation(P, "u_tex"), 0);
+    c.glUniformMatrix4fv(gfx.uloc(P, "u_vp"), 1, c.GL_FALSE, &vp);
+    c.glUniformMatrix4fv(gfx.uloc(P, "u_model"), 1, c.GL_FALSE, &model);
+    c.glUniform1f(gfx.uloc(P, "u_blink"), if (lids) 0 else @max(bw * (1 - smile), st.eyes));
+    c.glUniform1f(gfx.uloc(P, "u_soft"), if (lids) 0 else 1 - smile);
+    c.glUniform1f(gfx.uloc(P, "u_smile"), smile);
+    c.glUniform3f(gfx.uloc(P, "u_light"), -0.35, 0.75, -0.6);
+    c.glUniform3f(gfx.uloc(P, "u_eye"), cam.eye[0], cam.eye[1], cam.eye[2]);
+    c.glUniform1i(gfx.uloc(P, "u_bones"), 1);
+    c.glUniform1i(gfx.uloc(P, "u_tex"), 0);
     // ステージの上(壁紙に描くときだけ): ステージの深度で隠す
     const occl = occl_now and stage_depth != 0;
-    c.glUniform1i(c.glGetUniformLocation(P, "u_occl"), @intFromBool(occl));
+    c.glUniform1i(gfx.uloc(P, "u_occl"), @intFromBool(occl));
     if (occl) {
-        c.glUniform4f(c.glGetUniformLocation(P, "u_sub"), x0, y0, x1, y1);
-        c.glUniform2f(c.glGetUniformLocation(P, "u_size"), @floatFromInt(fw), @floatFromInt(fh));
-        c.glUniform1i(c.glGetUniformLocation(P, "u_sdepth"), 3);
+        c.glUniform4f(gfx.uloc(P, "u_sub"), x0, y0, x1, y1);
+        c.glUniform2f(gfx.uloc(P, "u_size"), @floatFromInt(fw), @floatFromInt(fh));
+        c.glUniform1i(gfx.uloc(P, "u_sdepth"), 3);
         c.glActiveTexture(c.GL_TEXTURE3);
         c.glBindTexture(c.GL_TEXTURE_2D, stage_depth);
     }
@@ -3620,11 +3635,11 @@ fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, mode
     c.glBindTexture(c.GL_TEXTURE_2D, st.bone_tex);
     c.glActiveTexture(c.GL_TEXTURE0);
     c.glBindVertexArray(st.vao);
-    const u_outline = c.glGetUniformLocation(P, "u_outline");
-    const u_has_tex = c.glGetUniformLocation(P, "u_has_tex");
-    const u_diffuse = c.glGetUniformLocation(P, "u_diffuse");
-    const u_ambient = c.glGetUniformLocation(P, "u_ambient");
-    const u_edge = c.glGetUniformLocation(P, "u_edge");
+    const u_outline = gfx.uloc(P, "u_outline");
+    const u_has_tex = gfx.uloc(P, "u_has_tex");
+    const u_diffuse = gfx.uloc(P, "u_diffuse");
+    const u_ambient = gfx.uloc(P, "u_ambient");
+    const u_edge = gfx.uloc(P, "u_edge");
     for (0..2) |pass| {
         // 1 回目: 本体(両面)。2 回目: 輪郭線(膨らませた裏面だけ。X を反転しているので表裏の向きも逆)
         if (pass == 1) {
@@ -3632,21 +3647,40 @@ fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, mode
             c.glFrontFace(c.GL_CCW);
             c.glCullFace(c.GL_BACK);
         }
+        if (pass == 0) c.glUniform1f(u_outline, 0);
+        // 隣り合う材質の設定が同じなら、まとめて 1 回で描く(面の順番は変わらない)
+        var look: ?Look = null;
+        var first: usize = 0;
+        var end: usize = 0;
         var off: usize = 0;
-        for (m.materials) |mt| {
+        for (m.materials) |*mt| {
             const cnt = mt.index_count;
             defer off += cnt;
             if (cnt == 0 or mt.diffuse[3] <= 0.001 or off + cnt > m.indices.len) continue;
             if (pass == 1 and (mt.flags & 0x10 == 0 or mt.edge_size <= 0 or mt.edge_color[3] <= 0)) continue;
-            c.glUniform1f(u_outline, if (pass == 1) mt.edge_size * 0.012 else 0);
-            c.glUniform4f(u_edge, mt.edge_color[0], mt.edge_color[1], mt.edge_color[2], mt.edge_color[3]);
-            c.glUniform4f(u_diffuse, mt.diffuse[0], mt.diffuse[1], mt.diffuse[2], mt.diffuse[3]);
-            c.glUniform3f(u_ambient, mt.ambient[0], mt.ambient[1], mt.ambient[2]);
-            const tex: c.GLuint = if (mt.texture >= 0 and @as(usize, @intCast(mt.texture)) < st.textures.len) st.textures[@intCast(mt.texture)] else 0;
-            c.glUniform1i(u_has_tex, if (tex != 0) 1 else 0);
-            c.glBindTexture(c.GL_TEXTURE_2D, tex);
-            c.glDrawElements(c.GL_TRIANGLES, @intCast(cnt), c.GL_UNSIGNED_INT, @ptrFromInt(off * 4));
+            const l1: Look = if (pass == 1) .{ .a = mt.edge_color, .b = .{ mt.edge_size * 0.012, 0, 0 } } else .{
+                .a = mt.diffuse,
+                .b = mt.ambient,
+                .tex = if (mt.texture >= 0 and @as(usize, @intCast(mt.texture)) < st.textures.len) st.textures[@intCast(mt.texture)] else 0,
+            };
+            if (look) |was| if (off == end and std.meta.eql(was, l1)) {
+                end += cnt;
+                continue;
+            } else drawRange(first, end);
+            if (pass == 1) {
+                c.glUniform1f(u_outline, l1.b[0]);
+                c.glUniform4f(u_edge, l1.a[0], l1.a[1], l1.a[2], l1.a[3]);
+            } else {
+                c.glUniform4f(u_diffuse, l1.a[0], l1.a[1], l1.a[2], l1.a[3]);
+                c.glUniform3f(u_ambient, l1.b[0], l1.b[1], l1.b[2]);
+                c.glUniform1i(u_has_tex, if (l1.tex != 0) 1 else 0);
+                c.glBindTexture(c.GL_TEXTURE_2D, l1.tex);
+            }
+            look = l1;
+            first = off;
+            end = off + cnt;
         }
+        if (look != null) drawRange(first, end);
     }
     c.glDisable(c.GL_CULL_FACE);
     if (desk_props) drawProps(1, vp, model, cam.eye);
@@ -3662,9 +3696,9 @@ fn render(app: *App, key: *const anyopaque, pw: c_int, ph: c_int, cam: Cam, mode
     c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
     c.glViewport(0, 0, pw, ph);
     c.glUseProgram(st.comp);
-    c.glUniform4f(c.glGetUniformLocation(st.comp, "u_rect"), x0, y0, x1, y1);
-    c.glUniform1i(c.glGetUniformLocation(st.comp, "u_tex"), 0);
-    c.glUniform1f(c.glGetUniformLocation(st.comp, "u_alpha"), alpha);
+    c.glUniform4f(gfx.uloc(st.comp, "u_rect"), x0, y0, x1, y1);
+    c.glUniform1i(gfx.uloc(st.comp, "u_tex"), 0);
+    c.glUniform1f(gfx.uloc(st.comp, "u_alpha"), alpha);
     c.glBindTexture(c.GL_TEXTURE_2D, f.tex);
     c.glBindVertexArray(app.gpu.empty_vao);
     c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
@@ -4906,12 +4940,12 @@ fn drawProps(which: u2, vp: Mat, model: Mat, eye: [3]f32) void {
         c.glBindBuffer(c.GL_ARRAY_BUFFER, st.prop_vbo);
         c.glBufferData(c.GL_ARRAY_BUFFER, @intCast(st.props.verts.items.len * 4), st.props.verts.items.ptr, c.GL_STREAM_DRAW);
     }
-    c.glUniformMatrix4fv(c.glGetUniformLocation(P, "u_vp"), 1, c.GL_FALSE, &vp);
-    c.glUniformMatrix4fv(c.glGetUniformLocation(P, "u_model"), 1, c.GL_FALSE, &model);
-    c.glUniform3f(c.glGetUniformLocation(P, "u_light"), -0.35, 0.75, -0.6);
-    c.glUniform3f(c.glGetUniformLocation(P, "u_eye"), eye[0], eye[1], eye[2]);
-    const u_col = c.glGetUniformLocation(P, "u_col");
-    const u_emit = c.glGetUniformLocation(P, "u_emit");
+    c.glUniformMatrix4fv(gfx.uloc(P, "u_vp"), 1, c.GL_FALSE, &vp);
+    c.glUniformMatrix4fv(gfx.uloc(P, "u_model"), 1, c.GL_FALSE, &model);
+    c.glUniform3f(gfx.uloc(P, "u_light"), -0.35, 0.75, -0.6);
+    c.glUniform3f(gfx.uloc(P, "u_eye"), eye[0], eye[1], eye[2]);
+    const u_col = gfx.uloc(P, "u_col");
+    const u_emit = gfx.uloc(P, "u_emit");
     const acc = if (st.app) |app| theme.accent(app) else anim.Color.hex(0x8ab4ff);
     const r = st.props.ranges;
     if (which == 0) {
@@ -5161,23 +5195,23 @@ fn drawFx(which: u1, vp: Mat, eye: [3]f32) void {
         c.glBufferData(c.GL_ARRAY_BUFFER, @intCast(st.fx.items.len * 4), st.fx.items.ptr, c.GL_STREAM_DRAW);
     }
     const im = ident();
-    c.glUniformMatrix4fv(c.glGetUniformLocation(P, "u_vp"), 1, c.GL_FALSE, &vp);
-    c.glUniformMatrix4fv(c.glGetUniformLocation(P, "u_model"), 1, c.GL_FALSE, &im);
-    c.glUniform3f(c.glGetUniformLocation(P, "u_light"), -0.35, 0.75, -0.6);
-    c.glUniform3f(c.glGetUniformLocation(P, "u_eye"), eye[0], eye[1], eye[2]);
+    c.glUniformMatrix4fv(gfx.uloc(P, "u_vp"), 1, c.GL_FALSE, &vp);
+    c.glUniformMatrix4fv(gfx.uloc(P, "u_model"), 1, c.GL_FALSE, &im);
+    c.glUniform3f(gfx.uloc(P, "u_light"), -0.35, 0.75, -0.6);
+    c.glUniform3f(gfx.uloc(P, "u_eye"), eye[0], eye[1], eye[2]);
     const acc = if (st.app) |app| theme.accent(app) else anim.Color.hex(0x8ab4ff);
     c.glDepthMask(c.GL_FALSE);
     if (which == 0) {
-        c.glUniform4f(c.glGetUniformLocation(P, "u_col"), 0.55 + acc.r * 0.3, 0.75 + acc.g * 0.2, 0.95, 0.25);
-        c.glUniform1f(c.glGetUniformLocation(P, "u_emit"), 0.6);
+        c.glUniform4f(gfx.uloc(P, "u_col"), 0.55 + acc.r * 0.3, 0.75 + acc.g * 0.2, 0.95, 0.25);
+        c.glUniform1f(gfx.uloc(P, "u_emit"), 0.6);
     } else {
         // 明滅: 作業中は経過につれて少しずつ速く
         const now = loop.nowMs();
         var rate: f32 = 1.2;
         if (st.desk != null and st.task.active) rate += @min(@as(f32, @floatFromInt(now -| st.task.start_ms)) / 60_000.0, 3);
         const glow = 0.65 + 0.35 * @sin(st.time * rate * std.math.tau * 0.5);
-        c.glUniform4f(c.glGetUniformLocation(P, "u_col"), 0.6 + acc.r * 0.4, 0.75 + acc.g * 0.25, 1.0, 0.7 * glow);
-        c.glUniform1f(c.glGetUniformLocation(P, "u_emit"), 1.4 * glow);
+        c.glUniform4f(gfx.uloc(P, "u_col"), 0.6 + acc.r * 0.4, 0.75 + acc.g * 0.25, 1.0, 0.7 * glow);
+        c.glUniform1f(gfx.uloc(P, "u_emit"), 1.4 * glow);
     }
     c.glDrawArrays(c.GL_TRIANGLES, r[0], r[1]);
     c.glDepthMask(c.GL_TRUE);
