@@ -16,6 +16,7 @@ const IFACE_PLAYER = "org.mpris.MediaPlayer2.Player";
 const PATH = "/org/mpris/MediaPlayer2";
 const PREFIX = "org.mpris.MediaPlayer2.";
 const MAX = 8;
+const NAME_MAX = 255;
 
 const DBusError = extern struct { name: ?[*:0]const u8 = null, message: ?[*:0]const u8 = null, dummy: c_uint = 0, padding1: ?*anyopaque = null };
 
@@ -37,7 +38,9 @@ fn Buf(comptime n: usize) type {
 }
 
 const Player = struct {
-    name: Buf(96) = .{}, // org.mpris.MediaPlayer2.firefox.instance_1_23
+    /// org.mpris.MediaPlayer2.firefox.instance_1_23。D-Bus の名前の上限まで持つ: WebKit のアプリは 120 文字を超え、
+    /// 切り詰めると、終わった知らせと名前が合わずに枠が空かない(枠が埋まると新しいプレイヤーを認識しなくなった)
+    name: Buf(NAME_MAX) = .{},
     owner: Buf(48) = .{}, // :1.42(信号の送り主はこちら)
     status: enum { stopped, playing, paused } = .stopped,
     title: Buf(160) = .{},
@@ -171,21 +174,32 @@ pub const Mpris = struct {
 
     fn addPlayer(self: *Mpris, name: []const u8) ?usize {
         for (&self.players, 0..) |*p, i| if (p.used and std.mem.eql(u8, p.name.get(), name)) return i;
-        for (&self.players, 0..) |*p, i| if (!p.used) {
-            self.gen +%= 1;
-            p.* = .{ .used = true, .changed_ms = loop.nowMs(), .gen = self.gen };
-            p.name.set(name);
-            self.refreshOwner(p);
-            self.getAll(p);
-            return i;
-        };
-        return null;
+        const i = freeSlot(&self.players) orelse return null;
+        const p = &self.players[i];
+        if (self.cur == i) self.cur = null;
+        if (self.pos_player == p) self.pos_serial = 0; // 前のプレイヤーへの問い合わせの返事を当てない
+        self.gen +%= 1;
+        p.* = .{ .used = true, .changed_ms = loop.nowMs(), .gen = self.gen };
+        p.name.set(name);
+        self.refreshOwner(p);
+        self.getAll(p);
+        return i;
+    }
+
+    /// 空いている枠。無ければ、再生していないうちで一番長く動きの無いもの(全部が再生中なら null)
+    fn freeSlot(players: []const Player) ?usize {
+        var old: ?usize = null;
+        for (players, 0..) |*p, i| {
+            if (!p.used) return i;
+            if (p.status != .playing and (old == null or p.changed_ms < players[old.?].changed_ms)) old = i;
+        }
+        return old;
     }
 
     fn refreshOwner(self: *Mpris, p: *Player) void {
         const msg = c.dbus_message_new_method_call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner") orelse return;
         defer c.dbus_message_unref(msg);
-        var nz: [97]u8 = undefined;
+        var nz: [NAME_MAX + 1]u8 = undefined;
         const name = std.fmt.bufPrintZ(&nz, "{s}", .{p.name.get()}) catch return;
         var np: [*c]const u8 = name.ptr;
         _ = c.dbus_message_append_args(msg, c.DBUS_TYPE_STRING, &np, c.DBUS_TYPE_INVALID);
@@ -194,7 +208,7 @@ pub const Mpris = struct {
 
     /// プレイヤーの全プロパティを読む(GetAll)
     fn getAll(self: *Mpris, p: *Player) void {
-        var nz: [97]u8 = undefined;
+        var nz: [NAME_MAX + 1]u8 = undefined;
         const dest = std.fmt.bufPrintZ(&nz, "{s}", .{p.name.get()}) catch return;
         const msg = c.dbus_message_new_method_call(dest.ptr, PATH, "org.freedesktop.DBus.Properties", "GetAll") orelse return;
         defer c.dbus_message_unref(msg);
@@ -415,7 +429,7 @@ pub const Mpris = struct {
     fn call(self: *Mpris, member: [*:0]const u8) void {
         const conn = self.conn orelse return;
         const p = self.current() orelse return;
-        var nz: [97]u8 = undefined;
+        var nz: [NAME_MAX + 1]u8 = undefined;
         const dest = std.fmt.bufPrintZ(&nz, "{s}", .{p.name.get()}) catch return;
         const msg = c.dbus_message_new_method_call(dest.ptr, PATH, IFACE_PLAYER, member) orelse return;
         defer c.dbus_message_unref(msg);
@@ -439,7 +453,7 @@ pub const Mpris = struct {
         const conn = self.conn orelse return;
         const p = self.current() orelse return;
         if (p.trackid.len == 0) return;
-        var nz: [97]u8 = undefined;
+        var nz: [NAME_MAX + 1]u8 = undefined;
         const dest = std.fmt.bufPrintZ(&nz, "{s}", .{p.name.get()}) catch return;
         const msg = c.dbus_message_new_method_call(dest.ptr, PATH, IFACE_PLAYER, "SetPosition") orelse return;
         defer c.dbus_message_unref(msg);
@@ -459,7 +473,7 @@ pub const Mpris = struct {
     pub fn queryPosition(self: *Mpris, p_opt: ?*Player) void {
         const conn = self.conn orelse return;
         const p = p_opt orelse (self.current() orelse return);
-        var nz: [97]u8 = undefined;
+        var nz: [NAME_MAX + 1]u8 = undefined;
         const dest = std.fmt.bufPrintZ(&nz, "{s}", .{p.name.get()}) catch return;
         const msg = c.dbus_message_new_method_call(dest.ptr, PATH, "org.freedesktop.DBus.Properties", "Get") orelse return;
         defer c.dbus_message_unref(msg);
@@ -501,7 +515,7 @@ pub const Mpris = struct {
     fn setProp(self: *Mpris, prop: [*:0]const u8, sig: [*:0]const u8, value: *const anyopaque, dtype: c_int) void {
         const conn = self.conn orelse return;
         const p = self.current() orelse return;
-        var nz: [97]u8 = undefined;
+        var nz: [NAME_MAX + 1]u8 = undefined;
         const dest = std.fmt.bufPrintZ(&nz, "{s}", .{p.name.get()}) catch return;
         const msg = c.dbus_message_new_method_call(dest.ptr, PATH, "org.freedesktop.DBus.Properties", "Set") orelse return;
         defer c.dbus_message_unref(msg);

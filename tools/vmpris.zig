@@ -70,7 +70,9 @@ pub fn main() u8 {
         std.debug.print("vmpris: 名前を取れません\n", .{});
         return 1;
     }
-    while (c.dbus_connection_read_write(conn, -1) != 0) {
+    // 名前を取る間に届いた問い合わせが、もう中に溜まっていることがあるので、待つ前に先に取り出す
+    var alive = true;
+    while (alive) : (alive = c.dbus_connection_read_write(conn, -1) != 0) {
         while (c.dbus_connection_pop_message(conn)) |m| {
             defer c.dbus_message_unref(m);
             if (c.dbus_message_get_type(m) != c.DBUS_MESSAGE_TYPE_METHOD_CALL) continue;
@@ -91,6 +93,7 @@ pub fn main() u8 {
             // 操作(再生/一時停止など)は空の返事だけ
             _ = c.dbus_connection_send(conn, r, null);
         }
+        c.dbus_connection_flush(conn);
     }
     return 0;
 }
