@@ -32,7 +32,7 @@
 | `ame-airpods head` / `battery` / `find` | AirPods の頭の動き・電池・接続中のもの(AAP、Linux) | → 1 行 1 つの JSON(head は止めるまで流し続ける) |
 | `ame-smooth [番号…]` / `buffer <数>\|off` | 音のスレッドを rtkit で優先処理に / `clock.min-quantum` を変える・戻す。いつ動かすかは `src/media/soundwatch.zig`(常駐する `ame-uzume guard` の `bt`・`lost`・`speaker`・`streams <数>` の行を受けて決める。ヘッドホンが切れた知らせと、おやすみタイマーも) | 終了コード 0 できた / 1 できないものがあった |
 | `ame-portal [--open]` | フリー Wi-Fi などのログイン画面(キャプティブポータル)の検出。必ず 204 を返す所へ平文の HTTP で 1 回聞く。見分け方は `src/lib/portal.zig`。いつ動かすか・通知・確かめ直しは `src/desktop/wifilogin.zig`(回線が変わったときと、ログインを待つ間だけ)。`AME_PORTAL_HOST` で確かめる先を変えて試せる | → `online` / `portal<TAB>URL` / `offline`。終了コード 0 / 1 / 2 |
-| `ame-headset watch <番地>` / `profile <番地>` | ヘッドホン・イヤホンの設定。Nothing / CMF(RFCOMM。`src/lib/nothing.zig`)と AirPods(AAP。`src/lib/aap.zig`)に話しかけ、音の側は `pw-dump -m` を読む(`src/lib/btaudio.zig`)。変えたら読み直し、違えば 1 回だけ送り直し、だめならそう伝える(途中で通信が切れたら送り直さない。その機種に無い空間オーディオは送らない)。WirePlumber を再起動するときは、先にヘッドホンを切り、終わってからつなぐ(つないだまま再起動すると通話用だけが残る)。ダッシュボードの「ヘッドホン」タブ(`src/frame/headset.zig`、3D の模型は `headphones3d.zig`)を開いている間と、変えている途中だけ動く。`AME_HEADSET_SOCK` で偽の機器(Unix ソケット)につないで試せる | 1 行 1 つの命令(`anc 7`・`codec 2`・`conf 96000`・`relink` など) → 1 行 1 つの JSON(今の状態の全部)。標準入力が閉じると終わる |
+| `ame-headset watch <番地>` / `profile <番地>` | ヘッドホン・イヤホンの設定。Nothing / CMF(RFCOMM。`src/lib/nothing.zig`)・Anker Soundcore(RFCOMM。チャンネルは SDP で聞く。`src/lib/soundcore.zig`。LDAC の入・切は全機種、電池・ノイズ制御・低遅延・2 台同時接続は Liberty 4 NC だけ)・AirPods(AAP。`src/lib/aap.zig`)に話しかけ、音の側は `pw-dump -m` を読む(`src/lib/btaudio.zig`)。変えたら読み直し、違えば 1 回だけ送り直し、だめならそう伝える(途中で通信が切れたら送り直さない。その機種に無い空間オーディオは送らない)。WirePlumber を再起動するときは、先にヘッドホンを切り、終わってからつなぐ(つないだまま再起動すると通話用だけが残る)。ダッシュボードの「ヘッドホン」タブ(`src/frame/headset.zig`、3D の模型は `headphones3d.zig`)を開いている間と、変えている途中だけ動く。`AME_HEADSET_SOCK` で偽の機器(Unix ソケット)につないで試せる | 1 行 1 つの命令(`anc 7`・`codec 2`・`conf 96000`・`relink` など) → 1 行 1 つの JSON(今の状態の全部)。標準入力が閉じると終わる |
 | `ame-handtrack [-d カメラ]` | カメラに映った手の形と位置・関節 21 点(ame-hand で推論) | → 1 行 1 つの JSON(status / frame。止めるまで流し続ける) |
 | `ame-keyring` / `ame-keyring list` | 鍵束(org.freedesktop.secrets)。Zed などが API キー・パスワードをしまう(gnome-keyring の代わり) | D-Bus の Secret Service / 名前と属性の一覧 |
 | `amaterasu` / `amaterasu set 40`(`+5`・`-5`)/ `restore` | 画面の明るさ(sysfs、書けなければ logind の SetBrightness。brightnessctl の代わり)。set した値を覚え、ログインで戻す | → 0〜100 の数 |
@@ -85,7 +85,7 @@ src/
   wm/        River 0.4 以降で使う内蔵のウィンドウマネージャ
   hand/ face/  手の操作(認識は ame-handtrack を動かす)・顔の認証(カメラ)
   platform/  OS ごとの違い(Linux / FreeBSD)・イベントループ
-  lib/       画面にも OS にも依存しない部品(lrc・ai・mcp・agentfmt・appid・config・weather・aap・nothing・btaudio・secretstore・portal・http・run)
+  lib/       画面にも OS にも依存しない部品(lrc・ai・mcp・agentfmt・appid・config・weather・aap・nothing・soundcore・btaudio・secretstore・portal・http・run)
   cmd/       Zig の小さな道具(ame-lyrics・ame-ai・ame-agent・ame-config・ame-weather・ame-airpods・ame-headset・ame-handtrack・ame-keyring・
              amaterasu・ame-tajikara・ame-yatagarasu・ame-rec・ame-pvkit・ame-iwato・ame-clip(ame-copy / ame-paste)。sysbus.zig は D-Bus の共通の包み)
 anim/        Odin: ばね・あいまい検索・主色抽出・FFT・画像の縮小(C ABI。wasm32 にも同じものをビルド)

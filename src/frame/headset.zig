@@ -33,7 +33,7 @@ const Profile = struct { index: u32, codec: []const u8 };
 
 /// ame-headset が出す 1 行
 const Info = struct {
-    kind: enum { nothing, airpods, other } = .other,
+    kind: enum { nothing, soundcore, airpods, other } = .other,
     link: enum { none, connecting, up, down } = .none,
     battery: [4]Battery = .{.{}} ** 4,
     anc: ?u8 = null,
@@ -343,7 +343,11 @@ fn hiresNext(in: *const Info) ?Act {
     if (callOnly(in)) return .{ .cmd = .relink };
     if (in.kind == .airpods) return null;
     if (in.ldac) |on| if (on == 0) return .{ .cmd = .ldac, .v = 1 };
-    const idx = ldacProfile(in) orelse return if (in.blocked) .{ .cmd = .conf, .v = HIRES_RATE } else null;
+    const idx = ldacProfile(in) orelse {
+        // LDAC を入れたのに現れない: PC の設定がまだなら書き(つなぎ直しもする)、済んでいればつなぎ直す(選べる形式は、つないだときに決まる)
+        if (in.blocked or (in.ldac == 1 and in.conf_rate != HIRES_RATE)) return .{ .cmd = .conf, .v = HIRES_RATE };
+        return if (in.ldac == 1) .{ .cmd = .relink } else null;
+    };
     if (in.conf_rate != HIRES_RATE) return .{ .cmd = .conf, .v = HIRES_RATE };
     if (in.active != idx) return .{ .cmd = .codec, .v = idx };
     return null;
@@ -356,7 +360,7 @@ fn hiresStep(st: *State) void {
     if (in.err) return hiresEnd(st, ""); // 理由は ame-headset の知らせに出ている
     const late = loop.nowMs() -| st.hires_ms > 60_000;
     // 再起動の途中(話せない・音の機器がまだ無い)は待つ
-    if (in.busy or in.switching or (in.profiles.len == 0 and !callOnly(in)) or (in.kind == .nothing and in.link != .up))
+    if (in.busy or in.switching or (in.profiles.len == 0 and !callOnly(in)) or (in.kind == .nothing and in.link != .up) or (in.kind == .soundcore and in.link == .connecting))
         return if (late) hiresEnd(st, "時間がかかりすぎたので、やめました。つなぎ直してから、もう一度試してください") else {};
     const next = hiresNext(in) orelse return hiresEnd(st, if (ldacProfile(in) == null) "LDAC が現れません。いちど切断して、つなぎ直してください" else "");
     if (st.hires_last) |l| if (std.meta.eql(l, next))
@@ -389,6 +393,11 @@ test "ハイレゾにする手順は、LDAC の入 → PC の設定 → 切り�
     in.codec = "LDAC";
     in.rate = 96000;
     try T.expect(hiresNext(&in) == null and isHires(&in));
+    // LDAC を入れても選べるものに現れないうちは、PC の設定 → つなぎ直し
+    in = .{ .kind = .soundcore, .ldac = 1, .profiles = &aac, .active = 1, .codec = "AAC", .rate = 48000 };
+    try T.expectEqual(Act{ .cmd = .conf, .v = 96000 }, hiresNext(&in).?);
+    in.conf_rate = 96000;
+    try T.expectEqual(Act{ .cmd = .relink }, hiresNext(&in).?);
     // LDAC が無い機種と AirPods では、何もしない
     in = .{ .kind = .other, .profiles = &aac };
     try T.expect(hiresNext(&in) == null);
@@ -554,7 +563,7 @@ fn left(u: *Ui, in: *const Info) void {
     };
     if (in.kind == .other) {
         u.section("この機種について", "");
-        u.wrapped("ノイズ制御などの操作には対応していません(対応: Nothing / CMF、AirPods)。右の音質は変えられます。", 4);
+        u.wrapped("ノイズ制御などの操作には対応していません(対応: Nothing / CMF、Soundcore Liberty 4 NC、AirPods)。右の音質は変えられます。", 4);
     }
     var b: [48]u8 = undefined;
     const rest = soundwatch.sleepLeft();
@@ -575,7 +584,7 @@ fn noise(u: *Ui, in: *const Info, up: bool) void {
     const thru = "\u{F07C5}";
     const off = "\u{F0425}";
     u.section("ノイズ制御", "");
-    if (in.kind == .airpods) return u.grid(&.{
+    if (in.kind != .nothing) return u.grid(&.{
         .{ .icon = off, .label = "切", .on = a == 1, .act = .{ .cmd = .anc, .v = 1 } },
         .{ .icon = thru, .label = "外音", .on = a == 3, .act = .{ .cmd = .anc, .v = 3 } },
         .{ .icon = "\u{F0068}", .label = "適応型", .on = a == 4, .act = .{ .cmd = .anc, .v = 4 } },
@@ -631,7 +640,7 @@ fn right(u: *Ui, in: *const Info) void {
     if (in.ldac != null or in.dual != null or in.latency != null or in.conversation != null or in.adaptive_volume != null or in.one_bud != null) {
         u.section("そのほか", "");
         u.toggle("ヘッドホンの LDAC", "切だと LDAC を選べません(出荷時は切)", in.ldac, up and live, .ldac);
-        u.toggle("2 台同時につなぐ", "PC とスマホの両方につないだままにする", in.dual, up, .dual);
+        u.toggle("2 台同時につなぐ", if (in.kind == .soundcore) "LDAC と同時には使えません" else "PC とスマホの両方につないだままにする", in.dual, up, .dual);
         u.toggle("低遅延", "ゲームや動画で、音の遅れを減らす", in.latency, up, .latency);
         u.toggle("会話を検知", "話し始めると音を下げ、外の声を通す", in.conversation, up, .conversation);
         u.toggle("音量を自動で調整", "まわりの音に合わせる", in.adaptive_volume, up, .adaptive_volume);
@@ -772,7 +781,7 @@ fn center(u: *Ui, in: *const Info, h: f32) void {
     }) catch "";
     const good = isHires(in);
     u.txt(cx, u.y + 16, 15, if (in.call) theme.danger(app).lighten(0.18) else theme.text(app), actual, .{ .bold = true, .alignment = .center, .max_w = u.w - 16 });
-    const note = if (in.call or in.codec.len == 0) "" else if (good) "\u{F0E1E} ハイレゾで鳴らせます" else if (in.kind == .airpods) "AirPods が受け取れるのは AAC(48 kHz)までです" else if (in.kind == .nothing and in.ldac == null) "" else if (hiresNext(in) == null) "この機種はハイレゾに対応していません" else "ハイレゾではありません";
+    const note = if (in.call or in.codec.len == 0) "" else if (good) "\u{F0E1E} ハイレゾで鳴らせます" else if (in.kind == .airpods) "AirPods が受け取れるのは AAC(48 kHz)までです" else if (hiresNext(in) != null) "ハイレゾではありません" else if (in.kind == .other) "この機種はハイレゾに対応していません" else "";
     u.txt(cx, u.y + 35, 11, if (good) acc.lighten(0.25) else u.sub(), note, .{ .alignment = .center, .max_w = u.w - 16 });
     u.y += 48;
 
@@ -908,9 +917,9 @@ pub fn draw(f: *Frame, cv: *gfx.Canvas, w: f32, h: f32, dt: f32) bool {
     if (layout(f, cv, w, h, dt, st.mouse).moving) animating = true;
     const in = info(st);
     const a = in.anc orelse 0;
-    const air = in.kind == .airpods;
+    const air = in.kind == .airpods or in.kind == .soundcore; // ノイズ制御の番号が同じ
     const r = st.model_rect;
-    const buds = if (st.cur) |*d| air or in.battery[1].level != null or in.battery[2].level != null or std.ascii.indexOfIgnoreCase(d.name(), "buds") != null or std.ascii.indexOfIgnoreCase(d.name(), "airpods") != null else false;
+    const buds = if (st.cur) |*d| in.kind == .airpods or in.battery[1].level != null or in.battery[2].level != null or std.ascii.indexOfIgnoreCase(d.name(), "buds") != null or std.ascii.indexOfIgnoreCase(d.name(), "airpods") != null else false;
     if (model3d.draw(&st.model, cv, r[0], r[1], r[2], r[3], dt, .{
         .buds = buds,
         .nc = if (air) a == 2 or a == 4 else a >= 1 and a <= 4,

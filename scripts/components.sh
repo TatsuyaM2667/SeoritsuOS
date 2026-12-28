@@ -20,7 +20,7 @@ ame-yatagarasu|||ssl|URL の中身を取ってくる小さなコマンド(curl �
 ame-clip|ext-data-control-v1||wayland|Wayland のクリップボードに入れる・出す小さなコマンド ame-copy / ame-paste(wl-copy・wl-paste の代わり)
 ame-rec|ext-foreign-toplevel-list-v1 ext-image-capture-source-v1 ext-image-copy-capture-v1|ffmpeg|wayland|画面を動画に録る小さなコマンド(wf-recorder の代わり)
 ame-iwato|ext-session-lock-v1|libpam|wayland-xkb|画面をロックする小さなコマンド(swaylock の代わり。名前は天岩戸から)
-ame-headset|nothing btaudio aap run|pipewire wireplumber bluetoothctl||ヘッドホン・イヤホンの設定(ノイズ制御・イコライザ・LDAC などのコーデック・電池)を読む・変える小さなコマンド(Nothing / CMF・AirPods。Linux)
+ame-headset|nothing soundcore btaudio aap run|pipewire wireplumber bluetoothctl||ヘッドホン・イヤホンの設定(ノイズ制御・イコライザ・LDAC などのコーデック・電池)を読む・変える小さなコマンド(Nothing / CMF・Soundcore Liberty 4 NC・AirPods。Linux)
 ame-smooth|run|pipewire rtkit|dbus|動いている PipeWire を、音が途切れにくいように整える小さなコマンド(優先処理・処理の長さの下限。再起動しない。Linux)
 ame-portal|portal|||今の回線が、ブラウザでのログインを求めているか(フリー Wi-Fi など)を確かめる小さなコマンド
 ame-cal|ical http|curl|dbus|カレンダー(CalDAV。Google・iCloud・Nextcloud・ics)の予定を取ってくる・書き込む小さなコマンド

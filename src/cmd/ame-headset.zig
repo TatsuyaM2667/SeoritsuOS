@@ -6,6 +6,7 @@
 // 標準入力の命令(状態の JSON に値が載っているものだけが使える):
 //   anc N / eq N / spatial 0〜4 / ldac 0|1 / latency 0|1 / dual 0|1    … Nothing・CMF(値は src/lib/nothing.zig)
 //   anc 1〜4 / conversation 0|1 / adaptive-volume 0|1 / one-bud 0|1     … AirPods
+//   anc 1〜4 / ldac 0|1 / latency 0|1 / dual 0|1                        … Anker Soundcore(ldac のほかは Liberty 4 NC だけ)
 //   codec <プロファイルの番号> / quality -1|0|1|2                          … 音の側(PipeWire)。すぐ効く
 //   conf <周波数>   LDAC などを候補に入れ、送る周波数を決める(~/.config に ame-shell 用のファイルを書き、WirePlumber を再起動)
 //   unconf          conf・quality が書いたファイルを消して元に戻す
@@ -17,6 +18,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const lib = @import("ame_lib");
 const nt = lib.nothing;
+const sc = lib.soundcore;
 const aap = lib.aap;
 const btaudio = lib.btaudio;
 const posix = std.posix;
@@ -30,7 +32,7 @@ const WP_FILE = "wireplumber/wireplumber.conf.d/99-zz-ame-headset.conf";
 const PW_FILE = "pipewire/pipewire.conf.d/99-ame-headset.conf";
 const PREV = "# 前の値: ";
 
-const Kind = enum { nothing, airpods, other };
+const Kind = enum { nothing, soundcore, airpods, other };
 const Field = enum { anc, eq, spatial, ldac, latency, dual, conversation, adaptive_volume, one_bud };
 
 var quit = std.atomic.Value(bool).init(false);
@@ -101,7 +103,29 @@ fn open(kind: Kind, bd: [6]u8, channel: u8) ?posix.fd_t {
     return fd;
 }
 
-const Query = struct { cmd: u16, payload: [3]u8 = undefined, len: u8 = 0 };
+/// 操作の口のチャンネルを機器に聞く。つながっている機器なら、すぐ答える(長くても 2 秒ずつで諦める)
+fn sdpChannel(bd: [6]u8, uuid: []const u8) ?u8 {
+    var qb: [32]u8 = undefined;
+    const q = sc.sdpRequest(&qb, uuid) orelse return null;
+    const fd = posix.socket(AF_BLUETOOTH, posix.SOCK.SEQPACKET | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, BTPROTO_L2CAP) catch return null;
+    defer posix.close(fd);
+    var sa = std.mem.zeroes(SockaddrL2);
+    sa.family = AF_BLUETOOTH;
+    sa.psm = std.mem.nativeToLittle(u16, 1);
+    sa.bdaddr = bd;
+    posix.connect(fd, @ptrCast(&sa), @sizeOf(SockaddrL2)) catch |e| if (e != error.WouldBlock) return null;
+    var pfd = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
+    if ((posix.poll(&pfd, 2000) catch 0) == 0) return null;
+    posix.getsockoptError(fd) catch return null;
+    _ = posix.send(fd, q, posix.MSG.NOSIGNAL) catch return null;
+    pfd[0].events = posix.POLL.IN;
+    if ((posix.poll(&pfd, 2000) catch 0) == 0) return null;
+    var b: [1100]u8 = undefined;
+    const n = posix.recv(fd, &b, 0) catch return null;
+    return sc.sdpChannel(b[0..n]);
+}
+
+const Query = struct { cmd: u16, payload: [8]u8 = undefined, len: u8 = 0 };
 
 const Verify = struct { field: Field, want: u8, tries: u8, at: i64, asked: bool = false };
 
@@ -134,6 +158,10 @@ const Watch = struct {
     inflight_until: i64 = 0,
     verify: ?Verify = null,
     st: nt.State = .{},
+    // Soundcore だけのもの: 操作の口の UUID・読み取り・ノイズ制御の今の値
+    sc_uuid: [36]u8 = sc.UUID_SPP.*,
+    sc_parser: sc.Parser = .{},
+    modes: ?sc.Modes = null,
     conversation: ?u8 = null,
     adaptive_volume: ?u8 = null,
     one_bud: ?u8 = null,
@@ -175,6 +203,8 @@ const Watch = struct {
     }
 
     fn startConnect(self: *Watch) void {
+        if (self.kind == .soundcore and posix.getenv("AME_HEADSET_SOCK") == null)
+            self.channels[0] = sdpChannel(self.bd, &self.sc_uuid) orelse return self.failConnect();
         self.fd = open(self.kind, self.bd, self.channels[self.chan]) orelse return self.failConnect();
         self.phase = .connecting;
         self.deadline = now() + 8000;
@@ -191,6 +221,7 @@ const Watch = struct {
         if (self.fd >= 0) posix.close(self.fd);
         self.fd = -1;
         self.parser = .{};
+        self.sc_parser = .{};
         self.qn = 0;
         self.inflight = null;
         self.st.ldac = null; // 再起動のあとの値で確かめ直す
@@ -224,12 +255,13 @@ const Watch = struct {
         } else {
             self.phase = .hello;
             self.deadline = now() + 1500;
-            if (!self.sendCmd(nt.get.protocol, &.{})) return self.failConnect();
+            if (!self.sendCmd(if (self.kind == .soundcore) sc.get.state else nt.get.protocol, &.{})) return self.failConnect();
         }
     }
 
     fn sendCmd(self: *Watch, cmd: u16, payload: []const u8) bool {
         var b: [32]u8 = undefined;
+        if (self.kind == .soundcore) return self.sendRaw(sc.build(&b, cmd, payload));
         self.seq +%= 1;
         return self.sendRaw(nt.build(&b, cmd, self.seq, payload));
     }
@@ -242,6 +274,7 @@ const Watch = struct {
             if (!self.sendRaw(&aap.SET_FEATURES) or !self.sendRaw(&aap.REQUEST_NOTIFICATIONS)) self.failConnect();
             return;
         }
+        if (self.kind == .soundcore) return self.ask(sc.get.ldac, &.{}); // ほかは、つながったときの返事に入っている
         const g = nt.get;
         // 機種を最初に読む(ほかの返事の読み方が機種で変わる)
         for ([_]u16{ g.model, g.battery, g.anc, g.eq, g.eq_cmf, g.spatial, g.ldac, g.latency, g.dual, g.firmware }) |q| self.ask(q, &.{});
@@ -272,6 +305,7 @@ const Watch = struct {
         const n = posix.recv(self.fd, &b, 0) catch |e| return if (e != error.WouldBlock) self.failConnect();
         if (n == 0) return self.failConnect();
         if (self.kind == .airpods) return self.airpodsPacket(b[0..n]);
+        if (self.kind == .soundcore) return self.soundcoreData(b[0..n]);
         var off: usize = 0;
         while (off < n) {
             off += self.parser.feed(b[off..n]);
@@ -279,6 +313,19 @@ const Watch = struct {
                 if (self.phase == .hello and f.cmd | 0x8000 == nt.get.protocol) self.becameUp();
                 if (self.inflight != null and f.cmd | 0x8000 == self.inflight.?) self.inflight = null;
                 if (self.st.apply(f)) self.dirty = true;
+            }
+        }
+        self.checkVerify();
+    }
+
+    fn soundcoreData(self: *Watch, d: []const u8) void {
+        var off: usize = 0;
+        while (off < d.len) {
+            off += self.sc_parser.feed(d[off..]);
+            while (self.sc_parser.next()) |f| {
+                if (self.phase == .hello and f.cmd == sc.get.state) self.becameUp();
+                if (self.inflight == f.cmd) self.inflight = null;
+                if (sc.apply(&self.st, &self.modes, f)) self.dirty = true;
             }
         }
         self.checkVerify();
@@ -308,9 +355,11 @@ const Watch = struct {
         if (self.cur(f) == null) return self.say(true, "この機器にはない設定です", .{});
         if (f == .spatial and std.mem.indexOfScalar(u8, self.st.model.spatial, v) == null) return self.say(true, "この機種にはない空間オーディオです", .{});
         const slow = f == .ldac;
-        self.verify = .{ .field = f, .want = v, .tries = if (slow) 0 else if (self.kind == .airpods) 3 else 1, .at = now() + @as(i64, if (slow) 25_000 else 600) };
+        // Soundcore の LDAC は、再起動せずに変わることもあるので、25 秒まで 2.5 秒ごとに読み直す(送り直しはしない)
+        const reread = slow and self.kind == .soundcore;
+        self.verify = .{ .field = f, .want = v, .tries = if (reread) 10 else if (slow) 0 else if (self.kind == .airpods) 3 else 1, .at = now() + @as(i64, if (reread) 1500 else if (slow) 25_000 else 600) };
         self.sendSet(0);
-        if (slow) self.say(false, "ヘッドホンが再起動します。10 秒ほど切れます…", .{}) else self.say(false, "", .{});
+        if (reread) self.say(false, "ヘッドホンの LDAC を変えています。しばらく切れることがあります…", .{}) else if (slow) self.say(false, "ヘッドホンが再起動します。10 秒ほど切れます…", .{}) else self.say(false, "", .{});
     }
 
     /// attempt: 何回目の送り直しか
@@ -328,6 +377,20 @@ const Watch = struct {
             if (v.field == .anc and v.want == 1 and attempt > 0) _ = self.sendRaw(&aap.control(.allow_off, 1));
             const val = if (v.field == .anc) v.want else if (v.want == 1) @as(u8, 1) else 2;
             if (!self.sendRaw(&aap.control(id, val))) self.failConnect();
+            return;
+        }
+        if (self.kind == .soundcore) {
+            const on: u8 = @intFromBool(v.want == 1);
+            switch (v.field) {
+                .ldac => self.ask(sc.set.ldac, &.{on}),
+                .latency => self.ask(sc.set.gaming, &.{on}),
+                .dual => self.ask(sc.set.dual, &.{on}),
+                .anc => {
+                    var out: [2]sc.Modes = undefined;
+                    for (sc.ancSteps(self.modes orelse return, v.want, &out)) |*m| self.ask(sc.set.modes, m);
+                },
+                else => {},
+            }
             return;
         }
         const s = nt.set;
@@ -348,6 +411,7 @@ const Watch = struct {
         self.verify = null;
         if (v.field != .ldac) return self.say(false, "", .{});
         self.say(false, "ヘッドホンの LDAC を{s}にしました", .{if (v.want == 1) "入" else "切"});
+        if (self.kind == .soundcore) self.ask(sc.get.state, &.{}); // LDAC を入れると、2 台同時接続が切れる
         // 再起動のあと、音楽用のつながりまで戻るのを見届ける
         if (!self.audio.music()) self.wait = .{ .what = .card, .until = now() + 15_000, .relink_at = now() + 6000 };
     }
@@ -356,6 +420,18 @@ const Watch = struct {
     fn verifyTick(self: *Watch) void {
         const v = &(self.verify orelse return);
         const vp = &self.verify.?;
+        if (self.kind == .soundcore and v.field == .ldac and v.tries > 0) {
+            if (self.phase == .up) self.ask(sc.get.ldac, &.{});
+            vp.tries -= 1;
+            vp.at = now() + 2500;
+            return;
+        }
+        if (!v.asked and self.kind == .soundcore) {
+            self.ask(sc.get.state, &.{});
+            vp.asked = true;
+            vp.at = now() + 500;
+            return;
+        }
         if (!v.asked and v.field != .ldac and self.kind == .nothing) {
             self.ask(switch (v.field) {
                 .anc => nt.get.anc,
@@ -560,7 +636,7 @@ const Watch = struct {
             for (btaudio.RATES) |r| if (r == v) return self.setConf(r);
         } else {
             const Range = struct { n: []const u8, f: Field, lo: i64, hi: i64 };
-            const air = self.kind == .airpods;
+            const air = self.kind == .airpods or self.kind == .soundcore;
             for ([_]Range{
                 .{ .n = "anc", .f = .anc, .lo = 1, .hi = if (air) 4 else 7 },
                 .{ .n = "eq", .f = .eq, .lo = 0, .hi = 7 },
@@ -713,6 +789,7 @@ fn identify(w: *Watch) void {
     const info = run(&.{ "bluetoothctl", "info", w.mac }) orelse return;
     defer gpa.free(info);
     w.kind = classify(info);
+    if (soundcoreUuid(info)) |u| w.sc_uuid = u;
     if (std.mem.indexOf(u8, info, "eadphone") != null) w.channels = .{ 28, 15 };
     w.st.battery[0].level = batteryPercent(info);
 }
@@ -720,13 +797,21 @@ fn identify(w: *Watch) void {
 fn classify(info: []const u8) Kind {
     if (std.ascii.indexOfIgnoreCase(info, AAP_UUID) != null) return .airpods;
     if (std.ascii.indexOfIgnoreCase(info, NOTHING_UUID) != null) return .nothing;
+    if (soundcoreUuid(info) != null) return .soundcore;
     var it = std.mem.splitScalar(u8, info, '\n');
     while (it.next()) |raw| {
         const l = std.mem.trim(u8, raw, " \t\r");
         if (!std.mem.startsWith(u8, l, "Name: ")) continue;
         for ([_][]const u8{ "CMF ", "Nothing ", "Ear (" }) |p| if (std.mem.startsWith(u8, l["Name: ".len..], p)) return .nothing;
+        if (std.ascii.startsWithIgnoreCase(l["Name: ".len..], "soundcore ")) return .soundcore;
     }
     return .other;
+}
+
+/// 機器が出している操作の口の UUID(後ろの 5 けたは機種で違う)
+fn soundcoreUuid(info: []const u8) ?[36]u8 {
+    const i = std.ascii.indexOfIgnoreCase(info, sc.UUID_PREFIX) orelse return null;
+    return if (i + 36 <= info.len) info[i..][0..36].* else null;
 }
 
 /// 「Battery Percentage: 0x37 (55)」
@@ -865,6 +950,10 @@ test "種類と電池を bluetoothctl info から読む" {
     try std.testing.expectEqual(Kind.nothing, classify("Device X\n\tName: CMF Headphone Pro\n\tAlias: x\n"));
     try std.testing.expectEqual(Kind.airpods, classify("\tName: x\n\tUUID: Vendor specific (74ec2172-0bad-4d01-8f77-997b2be0722a)\n"));
     try std.testing.expectEqual(Kind.other, classify("\tName: WH-1000XM5\n"));
+    const l4 = "\tName: soundcore Liberty 4 NC\n\tUUID: Vendor specific           (0cf12d31-fac3-4553-bd80-d6832e7b3947)\n";
+    try std.testing.expectEqual(Kind.soundcore, classify(l4));
+    try std.testing.expectEqualStrings("0cf12d31-fac3-4553-bd80-d6832e7b3947", &soundcoreUuid(l4).?);
+    try std.testing.expectEqual(Kind.soundcore, classify("\tName: soundcore Liberty 4 NC\n"));
     try std.testing.expectEqual(@as(?u8, 55), batteryPercent("\tBattery Percentage: 0x37 (55)\n"));
     try std.testing.expectEqual(@as(?u8, null), batteryPercent("\tName: x\n"));
 }

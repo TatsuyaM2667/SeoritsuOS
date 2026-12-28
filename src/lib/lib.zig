@@ -9,6 +9,7 @@ pub const config = @import("config.zig");
 pub const weather = @import("weather.zig");
 pub const aap = @import("aap.zig");
 pub const nothing = @import("nothing.zig");
+pub const soundcore = @import("soundcore.zig");
 pub const btaudio = @import("btaudio.zig");
 pub const secretstore = @import("secretstore.zig");
 pub const paths = @import("paths.zig");
@@ -56,6 +57,7 @@ test {
     _ = weather;
     _ = aap;
     _ = nothing;
+    _ = soundcore;
     _ = btaudio;
     _ = secretstore;
     _ = paths;
