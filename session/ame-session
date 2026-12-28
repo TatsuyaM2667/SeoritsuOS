@@ -45,6 +45,8 @@ export QT_QPA_PLATFORM="wayland;xcb"
 export SDL_VIDEODRIVER="wayland,x11"
 export _JAVA_AWT_WM_NONREPARENTING=1
 export ELECTRON_OZONE_PLATFORM_HINT=auto
+# GTK のアプリと Firefox の「ファイルを選ぶ画面」も、ポータル(ランチャーの「>既定のアプリ」で選んだもの)に出させる
+export GTK_USE_PORTAL="${GTK_USE_PORTAL:-1}"
 # ユーザーの環境変数(~/.config/ame-shell/environment。例は share/ame-shell/examples/environment)
 _ame_env="${XDG_CONFIG_HOME:-$HOME/.config}/ame-shell/environment"
 [ -r "$_ame_env" ] && . "$_ame_env"

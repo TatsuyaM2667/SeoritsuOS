@@ -32,6 +32,7 @@ const character = @import("character.zig");
 const visualizer = @import("visualizer.zig");
 const video = @import("video.zig");
 const scene = @import("scene.zig");
+const defaults = @import("defaults.zig");
 const lib = @import("ame_lib");
 
 const SW: u32 = 720;
@@ -55,6 +56,8 @@ pub const Entry = struct {
     icon: []const u8 = "",
     /// StartupWMClass(ウィンドウの app_id / WM_CLASS が .desktop の名前と違うアプリ用。Electron・JetBrains など)
     wm_class: []const u8 = "",
+    /// 開けるファイルの種類(MimeType。「a;b;」)
+    mime: []const u8 = "",
     terminal: bool = false,
     uses: u32 = 0,
     /// 最後に起動した時刻(UNIX 秒)。よく使う順(frecency)の計算に使う
@@ -132,7 +135,7 @@ fn danceMeta(dir: []const u8) ?*DanceMeta {
     return if (m.title != null or m.px != null) m else null;
 }
 
-const Action = enum { ai_chat, wallpaper, character, dance, visualizer, clipboard, update, lock, face_enroll, hand_poses, hand_windows, hand_poses_only, logout, sleep, reboot, poweroff };
+const Action = enum { ai_chat, wallpaper, character, dance, visualizer, clipboard, defaults, update, lock, face_enroll, hand_poses, hand_windows, hand_poses_only, logout, sleep, reboot, poweroff };
 const actions = [_]struct { a: Action, icon: []const u8, name: []const u8, desc: []const u8, keys: []const u8 }{
     .{ .a = .ai_chat, .icon = "\u{F0674}", .name = "AI チャット", .desc = "右から出るパネルで AI と話す(OpenAI・Claude・Gemini・DeepSeek・OpenRouter など。Super+C)", .keys = "ai chat gpt claude gemini mistral deepseek openrouter kimi chatto" },
     .{ .a = .wallpaper, .icon = "\u{F0E09}", .name = "壁紙", .desc = "壁紙を選ぶ", .keys = "wallpaper kabegami" },
@@ -140,6 +143,7 @@ const actions = [_]struct { a: Action, icon: []const u8, name: []const u8, desc:
     .{ .a = .visualizer, .icon = "\u{F147D}", .name = "ビジュアライザー", .desc = "曲に合わせてキャラクターのまわりが光る(Enter で次の種類へ)", .keys = "visualizer bijuaraiza- ongaku music hikari spectrum" },
     .{ .a = .dance, .icon = "\u{F075A}", .name = "ダンス", .desc = "曲に合わせてキャラクターを踊らせる(VMD と曲の入ったフォルダを選ぶ。>ダンス)", .keys = "dance dansu odoru vmd mmd motion music" },
     .{ .a = .clipboard, .icon = "\u{F014D}", .name = "クリップボードの履歴", .desc = "前にコピーした文字を選んで、もう一度コピーする(>クリップ)", .keys = "clipboard history kurippu rireki copy" },
+    .{ .a = .defaults, .icon = "\u{F003B}", .name = "既定のアプリ", .desc = "ブラウザ・音楽・画像などを開くアプリと、ファイルを選ぶ画面を決める(>既定のアプリ)", .keys = "default apps kitei deforuto application mime browser" },
     .{ .a = .update, .icon = "\u{F06B0}", .name = "アップデート", .desc = "パッケージと ame-shell を更新する(ame-update)", .keys = "update upgrade appudeto koushin" },
     .{ .a = .lock, .icon = "\u{F033E}", .name = "ロック", .desc = "画面をロックする", .keys = "lock rokku" },
     .{ .a = .face_enroll, .icon = "\u{F0C7B}", .name = "顔を登録", .desc = "パスワードで本人を確かめてから、顔認証用にカメラで顔を登録する", .keys = "face kao touroku faceid ninshou" },
@@ -152,7 +156,10 @@ const actions = [_]struct { a: Action, icon: []const u8, name: []const u8, desc:
     .{ .a = .poweroff, .icon = "\u{F0425}", .name = "電源オフ", .desc = "コンピュータの電源を切る", .keys = "shutdown poweroff" },
 };
 
-const Kind = enum { app, action, command, wallpaper, clip, dance, dance_song, dance_camera, dance_pv, share };
+/// use = 既定のアプリの用途(defaults.Use の番号。その次の番号は「ファイルを選ぶ画面」)、use_app = その用途の候補のアプリ、chooser = ファイルを選ぶ画面の候補
+const Kind = enum { app, action, command, wallpaper, clip, dance, dance_song, dance_camera, dance_pv, share, use, use_app, chooser };
+const USES = std.enums.values(defaults.Use);
+const DEFAULTS_Q = "既定のアプリ";
 const Result = struct { kind: Kind, idx: u32, score: i32 };
 
 const share_hint = "アプリに見せる画面を選んでください(Esc で断る)";
@@ -183,6 +190,12 @@ pub const Launcher = struct {
     share_ms: u64 = 0,
     share_buf: [4096]u8 = undefined,
     share_lines: std.BoundedArray([]const u8, 64) = .{},
+    /// 既定のアプリの画面: 読んだ設定(search のたびに読み直す)と、いま選んでいる用途
+    def_arena: std.heap.ArenaAllocator,
+    def_data: []const u8 = "",
+    def_choosers: []const []const u8 = &.{},
+    def_chooser: ?[]const u8 = null,
+    def_use: usize = 0,
     // アニメーション
     open_s: Spring = Spring.init(0, 0.38, 0.78),
     sel_y: Spring = Spring.init(0, 0.22, 0.82),
@@ -202,6 +215,7 @@ pub const Launcher = struct {
         self.* = .{
             .app = app,
             .arena = std.heap.ArenaAllocator.init(app.alloc),
+            .def_arena = std.heap.ArenaAllocator.init(app.alloc),
             .entries = std.ArrayList(Entry).init(app.alloc),
             .walls = std.ArrayList(Wall).init(app.alloc),
             .photos = std.ArrayList(Wall).init(app.alloc),
@@ -601,6 +615,60 @@ pub const Launcher = struct {
         return std.mem.startsWith(u8, rest, "クリップ") or std.mem.startsWith(u8, rest, "clip");
     }
 
+    /// 「>既定のアプリ」の後ろの語。この画面でなければ null
+    fn defaultsQuery(q: []const u8) ?[]const u8 {
+        if (q.len == 0 or q[0] != '>') return null;
+        const rest = std.mem.trimLeft(u8, q[1..], " ");
+        if (!std.mem.startsWith(u8, rest, DEFAULTS_Q)) return null;
+        return std.mem.trim(u8, rest[DEFAULTS_Q.len..], " ");
+    }
+
+    fn useLabel(i: usize) []const u8 {
+        return if (i < USES.len) USES[i].label() else defaults.CHOOSER_LABEL;
+    }
+
+    /// 既定のアプリ: 用途の一覧。用途の名前まで入っていれば、その候補(いまのものを上に)
+    fn searchDefaults(self: *Launcher, rest: []const u8) void {
+        _ = self.def_arena.reset(.retain_capacity);
+        const a = self.def_arena.allocator();
+        self.def_data = defaults.load(a);
+        self.def_choosers = defaults.choosers(a);
+        self.def_chooser = defaults.chooser(a, self.def_choosers);
+        const use: usize = for (0..USES.len + 1) |i| {
+            if (std.mem.startsWith(u8, rest, useLabel(i))) break i;
+        } else {
+            for (0..USES.len + 1) |i| if (rest.len == 0 or anim.fuzzy(rest, useLabel(i)) >= 0)
+                self.results.append(.{ .kind = .use, .idx = @intCast(i), .score = 0 }) catch {};
+            return;
+        };
+        self.def_use = use;
+        const filt = std.mem.trim(u8, rest[useLabel(use).len..], " ");
+        if (use == USES.len) {
+            for (self.def_choosers, 0..) |id, i| if (filt.len == 0 or anim.fuzzy(filt, defaults.chooserName(id)) >= 0)
+                self.results.append(.{ .kind = .chooser, .idx = @intCast(i), .score = @intFromBool(self.isChooser(id)) }) catch {};
+            return;
+        }
+        const cur = defaults.current(self.def_data, USES[use]) orelse "";
+        for (self.entries.items, 0..) |e, i| if (lib.mimeapps.has(e.mime, USES[use].main()) and (filt.len == 0 or anim.fuzzy(filt, e.display()) >= 0))
+            self.results.append(.{ .kind = .use_app, .idx = @intCast(i), .score = @intFromBool(std.mem.eql(u8, e.id, cur)) }) catch {};
+    }
+
+    fn isChooser(self: *const Launcher, id: []const u8) bool {
+        return if (self.def_chooser) |x| std.mem.eql(u8, x, id) else false;
+    }
+
+    fn entryById(self: *Launcher, id: []const u8) ?*Entry {
+        for (self.entries.items) |*e| if (std.mem.eql(u8, e.id, id)) return e;
+        return null;
+    }
+
+    /// 用途 use に選んであるアプリを起動する(ame-ctl default-app)。選んでいない・入っていなければ false
+    pub fn launchDefault(self: *Launcher, use: defaults.Use) bool {
+        var ar = std.heap.ArenaAllocator.init(self.app.alloc);
+        defer ar.deinit();
+        return self.launchById(defaults.current(defaults.load(ar.allocator()), use) orelse return false);
+    }
+
     fn isWallQuery(q: []const u8) bool {
         if (q.len == 0 or q[0] != '>') return false;
         const rest = std.mem.trimLeft(u8, q[1..], " ");
@@ -652,6 +720,8 @@ pub const Launcher = struct {
                 // ダンスの名前か「PV」で絞り込んだときだけ(全部に出すと一覧が倍になる)
                 if (filt.len > 0 and (sc >= 0 or anim.fuzzy(filt, "PV") >= 0)) self.results.append(.{ .kind = .dance_pv, .idx = @intCast(i), .score = @max(sc - 1, 0) }) catch {};
             }
+        } else if (defaultsQuery(q)) |rest| {
+            self.searchDefaults(rest);
         } else if (isClipQuery(q)) {
             const sp = std.mem.indexOfScalar(u8, q, ' ');
             const filt = if (sp) |i| std.mem.trim(u8, q[i..], " ") else "";
@@ -705,7 +775,7 @@ pub const Launcher = struct {
             l: *Launcher,
             fn lt(ctx: @This(), a: Result, b: Result) bool {
                 if (a.score != b.score) return a.score > b.score;
-                if (a.kind == .app and b.kind == .app)
+                if (a.kind == b.kind and (a.kind == .app or a.kind == .use_app))
                     return std.ascii.lessThanIgnoreCase(ctx.l.entries.items[a.idx].display(), ctx.l.entries.items[b.idx].display());
                 return a.idx < b.idx;
             }
@@ -895,6 +965,10 @@ pub const Launcher = struct {
                     self.setQuery(">ダンス ");
                     return;
                 }
+                if (a == .defaults) {
+                    self.setQuery(">" ++ DEFAULTS_Q ++ " ");
+                    return;
+                }
                 if (a == .clipboard) {
                     // 履歴の一覧へ(検索欄を「>クリップ 」に)
                     self.setQuery(">クリップ ");
@@ -944,8 +1018,25 @@ pub const Launcher = struct {
                     .poweroff => @import("intro.zig").leave(self.app, .poweroff),
                     // 端末で ame-update を実行(root のパスワードを聞かれることがあるので端末の中で)
                     .update => sys.spawnDetached("ame-terminal --title ame-update -e sh -c 'ame-update; echo; printf \"Enter で閉じます \"; read x'"),
-                    .wallpaper, .character, .dance, .visualizer, .clipboard => {},
+                    .wallpaper, .character, .dance, .visualizer, .clipboard, .defaults => {},
                 }
+                return;
+            },
+            .use => {
+                self.setQuery(std.fmt.bufPrint(&buf, ">{s} {s} ", .{ DEFAULTS_Q, useLabel(r.idx) }) catch return);
+                return;
+            },
+            .use_app, .chooser => {
+                const a = self.def_arena.allocator();
+                const res = if (r.kind == .chooser)
+                    defaults.chooseChooser(a, self.def_choosers[r.idx], self.app.shareDir())
+                else
+                    defaults.choose(a, USES[self.def_use], self.entries.items[r.idx].id, self.entries.items[r.idx].mime);
+                res catch |e| {
+                    std.log.warn("既定のアプリを書き込めません: {s}", .{@errorName(e)});
+                    self.app.notifs.post("SeoritsuOS", "既定のアプリを変えられませんでした", "~/.config に書き込めるか確かめてください", 0);
+                };
+                self.setQuery(">" ++ DEFAULTS_Q ++ " "); // 一覧へ戻って、変わったことを見せる
                 return;
             },
             .clip => self.app.cliphist.copy(r.idx),
@@ -1125,6 +1216,34 @@ pub const Launcher = struct {
                 _ = cv.text(ix + 54, ry + 46, 12.5, sub, desc, .{ .max_w = w - 100 });
             },
             .wallpaper => {},
+            .use => {
+                const cur: ?[]const u8 = if (res.idx < USES.len) defaults.current(self.def_data, USES[res.idx]) else self.def_chooser;
+                const e = if (res.idx < USES.len) self.entryById(cur orelse "") else null;
+                if (e) |en| self.drawIcon(cv, en, ix, iy, 38) else {
+                    cv.rect(ix, iy, 38, 38, 11, acc.alpha(0.18));
+                    _ = cv.text(ix + 19, iy + 27, 20, txt, if (res.idx < USES.len) "\u{F003B}" else "\u{F0256}", .{ .alignment = .center });
+                }
+                _ = cv.text(ix + 54, ry + 26, 16, txt, useLabel(res.idx), .{ .bold = true });
+                const now = if (e) |en| en.display() else if (cur) |id| (if (res.idx < USES.len) id else defaults.chooserName(id)) else "選んでいません(自動で決まります)";
+                _ = cv.text(ix + 54, ry + 46, 12.5, sub, now, .{ .max_w = w - 130 });
+                _ = cv.text(x + w - 28, ry + 35, 18, sub, "\u{F0142}", .{ .alignment = .center });
+            },
+            .use_app, .chooser => {
+                const on = res.score > 0;
+                if (res.kind == .use_app) {
+                    const e = &self.entries.items[res.idx];
+                    self.drawIcon(cv, e, ix, iy, 38);
+                    _ = cv.text(ix + 54, ry + 26, 16, txt, e.display(), .{ .bold = true, .max_w = w - 130 });
+                } else {
+                    cv.rect(ix, iy, 38, 38, 11, acc.alpha(0.18));
+                    _ = cv.text(ix + 19, iy + 27, 20, txt, "\u{F0256}", .{ .alignment = .center });
+                    _ = cv.text(ix + 54, ry + 26, 16, txt, defaults.chooserName(self.def_choosers[res.idx]), .{ .bold = true, .max_w = w - 130 });
+                }
+                var ub: [96]u8 = undefined;
+                const what = std.fmt.bufPrint(&ub, "Enter で{s}の既定にする", .{useLabel(self.def_use)}) catch "";
+                _ = cv.text(ix + 54, ry + 46, 12.5, sub, if (on) "いまの既定" else what, .{ .max_w = w - 130 });
+                if (on) _ = cv.text(x + w - 28, ry + 35, 18, acc, "\u{F012C}", .{ .alignment = .center });
+            },
             .share => {
                 const l = self.share_lines.get(res.idx);
                 const at = std.mem.indexOf(u8, l, ": ");
@@ -1634,7 +1753,7 @@ fn parseDesktop(a: std.mem.Allocator, id: []const u8, data: []const u8) ?Entry {
         const k = std.mem.trim(u8, line[0..eq], " ");
         const v = std.mem.trim(u8, line[eq + 1 ..], " ");
         const dup = a.dupe(u8, v) catch continue;
-        if (std.mem.eql(u8, k, "Name")) e.name = dup else if (std.mem.eql(u8, k, "Name[ja]")) e.name_ja = dup else if (std.mem.eql(u8, k, "GenericName") and e.generic.len == 0) e.generic = dup else if (std.mem.eql(u8, k, "GenericName[ja]")) e.generic = dup else if (std.mem.eql(u8, k, "Comment") and e.comment.len == 0) e.comment = dup else if (std.mem.eql(u8, k, "Comment[ja]")) e.comment = dup else if (std.mem.eql(u8, k, "Keywords")) e.keywords = dup else if (std.mem.eql(u8, k, "Exec")) e.exec = dup else if (std.mem.eql(u8, k, "Icon")) e.icon = dup else if (std.mem.eql(u8, k, "StartupWMClass")) e.wm_class = dup else if (std.mem.eql(u8, k, "Terminal")) e.terminal = std.mem.eql(u8, v, "true") else if (std.mem.eql(u8, k, "Type")) is_app = std.mem.eql(u8, v, "Application") else if (std.mem.eql(u8, k, "NoDisplay") or std.mem.eql(u8, k, "Hidden")) {
+        if (std.mem.eql(u8, k, "Name")) e.name = dup else if (std.mem.eql(u8, k, "Name[ja]")) e.name_ja = dup else if (std.mem.eql(u8, k, "GenericName") and e.generic.len == 0) e.generic = dup else if (std.mem.eql(u8, k, "GenericName[ja]")) e.generic = dup else if (std.mem.eql(u8, k, "Comment") and e.comment.len == 0) e.comment = dup else if (std.mem.eql(u8, k, "Comment[ja]")) e.comment = dup else if (std.mem.eql(u8, k, "Keywords")) e.keywords = dup else if (std.mem.eql(u8, k, "Exec")) e.exec = dup else if (std.mem.eql(u8, k, "MimeType")) e.mime = dup else if (std.mem.eql(u8, k, "Icon")) e.icon = dup else if (std.mem.eql(u8, k, "StartupWMClass")) e.wm_class = dup else if (std.mem.eql(u8, k, "Terminal")) e.terminal = std.mem.eql(u8, v, "true") else if (std.mem.eql(u8, k, "Type")) is_app = std.mem.eql(u8, v, "Application") else if (std.mem.eql(u8, k, "NoDisplay") or std.mem.eql(u8, k, "Hidden")) {
             if (std.mem.eql(u8, v, "true")) return null;
         }
     }

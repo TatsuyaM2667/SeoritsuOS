@@ -384,7 +384,8 @@ PATH=$PWD/zig-out/bin:$PATH AME_SESSION_NESTED=1 session/ame-session --river5
 | Super+Escape | セッション(ロック・ログアウト・再起動・電源オフ。危険な操作は 2 回押し)|
 | Super+L | ロック |
 | Super+Shift+W | 壁紙ピッカー |
-| Super+E | ファイルマネージャ(ame-filemanager。無ければ Thunar、それも無ければフォルダを開く既定のアプリ)|
+| Super+B | ブラウザ(「既定のアプリ」で選んだもの。選んでいなければ firefox)|
+| Super+E | ファイルマネージャ(「既定のアプリ」で選んだもの。選んでいなければ ame-filemanager。無ければ Thunar、それも無ければフォルダを開く既定のアプリ)|
 | Super+Q / Super+F / Super+Space | 閉じる / 全画面 / フロート |
 | Super+M | 最小化(縦バーのワークスペース番号の下へ吸い込まれてアイコンになる。押すとそのワークスペースで元に戻る。アプリの最小化ボタン・縦バーのウィンドウ名のクリックでも) |
 | Super+J・K / Super+Shift+J・K | フォーカス / 入れ替え(並び順)|
@@ -452,7 +453,9 @@ cp /usr/local/share/ame-shell/examples/autostart ~/.config/ame-shell/autostart  
 
 **Flatpak**: `ame-session` が `XDG_DATA_DIRS` に `~/.local/share/flatpak/exports/share` と `/var/lib/flatpak/exports/share` を足すので、Flatpak のアプリもランチャーにアイコンつきで出ます。
 
-**ポータル**(ファイルを開く画面・画面共有): `ame-session` が `XDG_CONFIG_DIRS` の先頭に置く `share/ame-shell/xdg` に `xdg-desktop-portal/river-portals.conf` を入れています(既定は gtk、Screenshot と ScreenCast は wlr)。自分の `~/.config/xdg-desktop-portal/river-portals.conf` があればそちらが優先されます。
+**ポータル**(ファイルを開く画面・画面共有): `ame-session` が `XDG_CONFIG_DIRS` の先頭に置く `share/ame-shell/xdg` に `xdg-desktop-portal/river-portals.conf` を入れています(ファイルを選ぶ画面は ame-filemanager で、入っていなければ gtk。ほかは gtk、Screenshot と ScreenCast は wlr)。自分の `~/.config/xdg-desktop-portal/river-portals.conf` があればそちらが優先されます。
+
+**既定のアプリ**: ランチャーで「既定のアプリ」(`>既定のアプリ`)を開き、用途(ブラウザ・メール・ファイルマネージャー・音楽・動画・画像・PDF・テキスト・圧縮ファイル)を選ぶと、それを開けるアプリが並びます。選ぶと `~/.config/mimeapps.list` に書くので、`xdg-open` やほかのアプリからも同じものが開きます。いちばん下の「ファイルを選ぶ画面」は、ブラウザのアップロードや「名前を付けて保存」で出る画面で、`~/.config/xdg-desktop-portal/river-portals.conf` に書きます。
 
 **画面共有**(Meet・Discord・ExamGuard のような試験の監視など、ブラウザから画面を見せるもの): 見せる画面・窓は ame-shell が下から出す一覧で選びます(Esc で断る)。「画面全体」を求めるサイトでは、ブラウザで「画面全体」(Entire Screen)を選んでから、一覧で「画面全体を共有」を選びます。Chromium で小さい見本をクリックしても「共有」が押せないときは、Tab キーで見本を選んでください。仕組みは `xdg-desktop-portal-wlr` が `ame-ctl share-pick` を呼ぶもので、設定は `share/ame-shell/xdg/xdg-desktop-portal-wlr/config` です。自分の `~/.config/xdg-desktop-portal-wlr/` があればそちらが優先されます。
 ユーザーの D-Bus はログアウトしても残るため、前のセッションのポータルが画面を出せないまま残ることがあります。River の init はセッションの開始時に自分のポータルを止めて、今の環境で起動し直します。
@@ -515,7 +518,7 @@ ame-ctl watch                            (出来事を 1 行 1 つの JSON で�
 
 - River 0.3 系のセッション(「SeoritsuOS」の River 0.3 版)は Chimera Linux では使えない(リポジトリに river 0.3 が無い)。Chimera では River 0.5 のセッションだけが入る。FreeBSD も同じ(river パッケージが 0.4 以降)。
 - ウィンドウの開閉アニメーションは River 0.5 セッションのみ(River 0.3 には外から窓を動かす手段が無い)。ウィンドウ越しのガラスは未対応。
-- ユーザーの写真を選ぶ画面は xdg-desktop-portal の実装(xdg-desktop-portal-gtk)が出すので、見た目は GTK のもの。
+- ユーザーの写真を選ぶ画面は xdg-desktop-portal の実装(ame-filemanager。無ければ xdg-desktop-portal-gtk)が出す。
 - River 0.3 では、ワークスペースごとのアプリ名は推測(River 0.3 は窓とタグの対応を外に出さない)。
 - ランチャーの日本語入力(IME)とトレイは未対応。
 - FreeBSD: Bluetooth の機器の追加は端末(`doas bluetooth-config scan`)。ログイン画面は SDDM。

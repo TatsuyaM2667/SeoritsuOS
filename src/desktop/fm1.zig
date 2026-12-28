@@ -42,7 +42,8 @@ pub fn handle(conn: *c.DBusConnection, msg: *c.DBusMessage) bool {
     return true;
 }
 
-/// フォルダ(ファイルなら、それの入っているフォルダ)を開く。ame-filemanager → thunar → xdg-open
+/// フォルダ(ファイルなら、それの入っているフォルダ)を開く。既定のアプリに別のものを選んであればそれで、
+/// 無ければ ame-filemanager → thunar → xdg-open
 fn open(uri: []const u8, parent: bool) void {
     var pb: [4096]u8 = undefined;
     const path = pathOf(uri, &pb) orelse return;
@@ -50,6 +51,11 @@ fn open(uri: []const u8, parent: bool) void {
     var zb: [4097]u8 = undefined;
     const z = std.fmt.bufPrintZ(&zb, "{s}", .{dir}) catch return;
     // パスは文に埋め込まず "$1" で渡す
+    var ar = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer ar.deinit();
+    const defaults = @import("defaults.zig");
+    if (defaults.current(defaults.load(ar.allocator()), .files)) |id| if (!std.mem.eql(u8, id, "ame-filemanager.desktop"))
+        return sys.spawnDetachedArgs("exec xdg-open \"$1\"", &.{z.ptr});
     sys.spawnDetachedArgs("PATH=\"$HOME/.local/bin:$PATH\"; command -v ame-filemanager >/dev/null 2>&1 && exec ame-filemanager \"$1\"; command -v thunar >/dev/null 2>&1 && exec thunar \"$1\"; exec xdg-open \"$1\"", &.{z.ptr});
 }
 

@@ -204,6 +204,7 @@ const help =
     \\  watch                  (出来事を JSON の行で流し続ける: workspace・focus・window・notification・media・lock)
     \\  ai toggle|open|close|clear|pick|mcp|api|agent <CLI> <フォルダ> [new|last|<id>]|attach <画像>|send <text>   (AI チャット: 右から生えるパネル)
     \\  session | sidebar | utilities   (caelestia: 各ドロワーの開閉)
+    \\  default-app browser|files|mail|music|video|image|pdf|text|archive   (既定のアプリを起動する。選ぶのは launcher open '>既定のアプリ ')
     \\  close-all
     \\  network | bluetooth     (Wi-Fi / Bluetooth の設定パネル)
     \\  wifi-login              (フリー Wi-Fi などのログイン画面を確かめて、要るならブラウザで開く)
@@ -338,6 +339,9 @@ fn handle(app: *App, line: []const u8, out: []u8) []const u8 {
             const a: WmAction = if (eq(u8, arg, "close")) .close else if (eq(u8, arg, "fullscreen")) .fullscreen else if (eq(u8, arg, "float")) .float else if (eq(u8, arg, "focus-next")) .focus_next else if (eq(u8, arg, "focus-prev")) .focus_prev else if (eq(u8, arg, "swap-next")) .swap_next else if (eq(u8, arg, "swap-prev")) .swap_prev else return "error: window close|fullscreen|float|focus-next|focus-prev|swap-next|swap-prev";
             w.push(a);
         }
+    } else if (eq(u8, cmd, "default-app")) {
+        const use = std.meta.stringToEnum(@import("../desktop/defaults.zig").Use, arg) orelse return "error: default-app browser|mail|files|music|video|image|pdf|text|archive";
+        if (!app.launcher.launchDefault(use)) return "error: not set";
     } else if (eq(u8, cmd, "close-all")) {
         if (app.activeFrame()) |f| f.closeAll();
         app.launcher.close();
