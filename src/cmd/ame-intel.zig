@@ -174,8 +174,8 @@ pub fn main() !void {
         var next: i64 = now + 3600;
         for (&sources) |*s| {
             if (s.due <= now) {
-                _ = arena.reset(.retain_capacity);
                 run(arena.allocator(), s) catch |e| std.log.warn("{s}: {s}", .{ s.name, @errorName(e) });
+                _ = arena.reset(.{ .retain_with_limit = 256 << 10 }); // 次まで待つ間に抱えない
                 s.first = false;
                 s.due = std.time.timestamp() + s.every;
             }

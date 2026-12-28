@@ -317,8 +317,8 @@ pub fn build(b: *std.Build) void {
         });
         w.entry = .disabled;
         w.rdynamic = true;
-        // ホストと共有するリニアメモリは小さく固定(1MiB)。ウィジェットに巨大確保させない。
-        w.initial_memory = 1 << 20;
+        // ホストと共有するリニアメモリは小さく(192KiB から、上限 1MiB)。ウィジェットに巨大確保させない。
+        w.initial_memory = 192 << 10;
         w.max_memory = 1 << 20;
         w.stack_size = 64 << 10;
         w.addObjectFile(anim_wasm);

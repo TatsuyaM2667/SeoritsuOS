@@ -922,8 +922,18 @@ fn upload() bool {
     loadGait(m);
     log.info("揺れ物: 骨 {d}・当たり判定 {d}", .{ st.phys.len, st.colliders.len });
     log.info("{s}: 頂点 {d}・材質 {d}・ボーン {d}・まばたき {s}", .{ m.name, nv, m.materials.len, m.bone_list.len, if (st.has_blink) "あり" else "なし" });
+    // 頂点と面は GPU へ送った。この後に使うのは数(.len)だけなので、中身のページは返す(6 万頂点で約 8MB)
+    inline for (.{ m.pos, m.normal, m.uv, m.bones, m.weights, m.edge, m.indices }) |s| dropPages(std.mem.sliceAsBytes(s));
     st.ready = true;
     return true;
+}
+
+/// もう読まないデータの物理メモリだけを OS に返す(番地と長さは有効なまま。中身は 0 になる)
+fn dropPages(s: []const u8) void {
+    const page = std.mem.page_size;
+    const lo = std.mem.alignForward(usize, @intFromPtr(s.ptr), page);
+    const hi = std.mem.alignBackward(usize, @intFromPtr(s.ptr) + s.len, page);
+    if (hi > lo) std.posix.madvise(@ptrFromInt(lo), hi - lo, std.posix.MADV.DONTNEED) catch {};
 }
 
 fn unload(app: *App) void {

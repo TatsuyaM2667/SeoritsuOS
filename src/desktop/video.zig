@@ -621,13 +621,16 @@ pub fn thumbnail(path: []const u8, buf: []u8) ?[:0]const u8 {
     std.fs.cwd().makePath(dir) catch {};
     const out = std.fmt.bufPrintZ(buf, "{s}/{x:0>16}.png", .{ dir, h.final() }) catch return null;
     if (std.fs.cwd().access(out, .{})) |_| return out else |_| {}
+    // 書きかけをほかのスレッドが読まないよう、別の名前で書いて、できてから名前を変える
+    var tz: [640]u8 = undefined;
+    const tmp = std.fmt.bufPrintZ(&tz, "{s}/{x:0>16}-{d}.part.png", .{ dir, h.final(), std.Thread.getCurrentId() }) catch return null;
+    defer std.fs.cwd().deleteFile(tmp) catch {};
     var pz: [600]u8 = undefined;
     const in = std.fmt.bufPrintZ(&pz, "{s}", .{path}) catch return null;
     // 1 秒目(短い動画・GIF は先頭)のコマを 640 幅で
-    const argv = [_]?[*:0]const u8{ "ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-ss", "1", "-i", in.ptr, "-frames:v", "1", "-vf", "scale=640:-2", out.ptr, null };
-    const argv0 = [_]?[*:0]const u8{ "ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", in.ptr, "-frames:v", "1", "-vf", "scale=640:-2", out.ptr, null };
-    if (runWait(&argv) and std.fs.cwd().access(out, .{}) != error.FileNotFound) return out;
-    if (runWait(&argv0) and std.fs.cwd().access(out, .{}) != error.FileNotFound) return out;
+    const argv = [_]?[*:0]const u8{ "ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-ss", "1", "-i", in.ptr, "-frames:v", "1", "-vf", "scale=640:-2", tmp.ptr, null };
+    const argv0 = [_]?[*:0]const u8{ "ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", in.ptr, "-frames:v", "1", "-vf", "scale=640:-2", tmp.ptr, null };
+    for ([_][]const ?[*:0]const u8{ &argv, &argv0 }) |av| if (runWait(av)) if (std.fs.cwd().rename(tmp, out)) |_| return out else |_| {};
     return null;
 }
 

@@ -77,6 +77,8 @@ pub const Wallpaper = struct {
     /// 動画の最初のコマから配色を作ったか
     /// 動画をタイマーの間隔で描いているか(videoSlowed。onVideo が切り替える)
     video_slow: bool = false,
+    /// 動画のコマだけで描いているか(videoLeads)。タイマーは止めてある
+    video_leads: bool = false,
     video_scheme_done: bool = false,
 
     pub fn create(app: *App, out: *Output) !*Wallpaper {
@@ -150,6 +152,13 @@ pub const Wallpaper = struct {
         return self.mode == .video and p.fps > 35 and !self.app.sys.battery.on_ac and !self.covered;
     }
 
+    /// 動画のコマだけで、キャラクターも足りる速さで描けるか。タイマーも使うと、動画のコマと互い違いになって
+    /// 倍近く描く(電池・30 コマの動画で毎秒 49 回、間隔も不ぞろい)
+    fn videoLeads(self: *Wallpaper) bool {
+        const p = self.player orelse return false;
+        return self.mode == .video and !self.videoSlowed() and !self.opsVisible() and !self.stageMoving() and p.fps + 1 >= self.fps();
+    }
+
     fn stageMoving(self: *Wallpaper) bool {
         return self.stage_key != null and scene.hasMotion() and self.app.cfg.wall_animate and !self.covered;
     }
@@ -190,7 +199,8 @@ pub const Wallpaper = struct {
     }
 
     fn updateTimer(self: *Wallpaper) void {
-        if (self.animated()) {
+        self.video_leads = self.videoLeads();
+        if (self.animated() and !self.video_leads) {
             const ms: u64 = @intFromFloat(1000.0 / self.fps());
             self.timer.arm(ms, ms);
         } else {
@@ -305,8 +315,8 @@ pub const Wallpaper = struct {
             }
             if (redraw) {
                 // 動画の速さが分かった・電源が変わった: 描くきっかけ(タイマーか、動画のコマか)を切り替える
-                if (self.videoSlowed() != self.video_slow) {
-                    self.video_slow = !self.video_slow;
+                if (self.videoSlowed() != self.video_slow or self.videoLeads() != self.video_leads) {
+                    self.video_slow = self.videoSlowed();
                     self.updateTimer();
                 }
                 if (!self.video_slow) self.surf.schedule();
@@ -336,6 +346,7 @@ pub const Wallpaper = struct {
             if (video.Player.createFfmpeg(app.alloc, full, mw, mh)) |np| {
                 std.log.info("壁紙の動画を ffmpeg で再生し直します", .{});
                 self.player = np;
+                self.updateTimer();
                 app.loop.add(np.pipe_r, c.EPOLLIN, self, onVideo) catch {};
                 self.surf.schedule();
                 return;
@@ -348,6 +359,7 @@ pub const Wallpaper = struct {
             self.player = null;
         }
         self.mode = .aurora;
+        self.updateTimer();
         theme.setWallScheme(app, null);
         self.reportFail(path);
         self.surf.schedule();

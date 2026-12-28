@@ -266,6 +266,17 @@ pub const WallPick = struct {
         }
     }
 
+    fn cardTex(self: *WallPick, i: usize) c.GLuint {
+        const l = self.app.launcher;
+        if (self.kind == .avatar) return l.photoTex(i);
+        return switch (self.list()[i].mode) {
+            .image, .video => l.wallTex(i),
+            .aurora => self.liveTex(0),
+            .world => self.liveTex(2),
+            else => self.liveTex(1),
+        };
+    }
+
     /// ライブ壁紙(画像の無いカード)用の小さなテクスチャを作る
     fn liveTex(self: *WallPick, which: usize) c.GLuint {
         if (self.live_tex[which] != 0) return self.live_tex[which];
@@ -367,6 +378,11 @@ pub const WallPick = struct {
         const focus = centers[ia] + (centers[ib] - centers[ia]) * f;
         const shift = W / 2 - focus;
 
+        // 画面のすぐ外の縮小画像も読んでおく(素早く送っても間に合うように)。先に頼んだものほど後に読まれるので、見えているものが優先
+        for (0..n) |i| {
+            const cx = centers[i] + shift;
+            if ((cx < -50 or cx > W + 50) and cx > -W * 0.6 and cx < W * 1.6) _ = self.cardTex(i);
+        }
         // 選択中のカードの光(後ろ)
         for (0..n) |i| {
             const cxp = centers[i] + shift;
@@ -377,11 +393,7 @@ pub const WallPick = struct {
             const ap = self.appear[i].x;
             const y = cy + (1 - ap) * (H * 0.6);
             const wl = &self.list()[i];
-            const tex = if (self.kind == .avatar) app.launcher.photoTex(i) else if (wl.mode == .image or wl.mode == .video) app.launcher.wallTex(i) else self.liveTex(switch (wl.mode) {
-                .aurora => 0,
-                .world => 2,
-                else => 1,
-            });
+            const tex = self.cardTex(i);
             const wd = self.wide[i].x;
             const hv: f32 = if (self.hover == i) 1 else 0;
             // 画像の見せる範囲: 縦横比を保って枠を埋める + 横位置に応じたパララックス

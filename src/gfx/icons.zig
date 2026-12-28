@@ -17,7 +17,8 @@ const std = @import("std");
 const c = @import("../c.zig");
 const anim = @import("anim.zig");
 
-const Best = struct { path: []const u8, score: i32, theme_rank: u8 };
+/// 場所は「フォルダ + 名前 + 拡張子」で組み立てる(ファイルごとに全部の道を持つと、索引だけで 14MB になる)
+const Best = struct { dir: []const u8, score: i32, theme_rank: u8 };
 const Map = std.StringHashMap(Best);
 const Index = struct { svg: Map, png: Map };
 
@@ -68,11 +69,18 @@ fn score(path: []const u8) i32 {
     return 900 - @as(i32, @intCast(@abs(size - 96))) * 2;
 }
 
-fn put(map: *Map, name: []const u8, full: []const u8, rank: u8) void {
-    const sc = score(full);
+/// dir と a は索引と同じだけ生きるもの。file は使い捨てでよい(初めての名前だけ写しを取る)
+fn put(map: *Map, a: std.mem.Allocator, dir: []const u8, file: []const u8, rank: u8) void {
+    var fb: [1024]u8 = undefined;
+    const sc = score(std.fmt.bufPrint(&fb, "{s}/{s}", .{ dir, file }) catch return);
+    const name = file[0 .. file.len - 4];
     const gop = map.getOrPut(name) catch return;
+    if (!gop.found_existing) gop.key_ptr.* = a.dupe(u8, name) catch {
+        map.removeByPtr(gop.key_ptr);
+        return;
+    };
     if (!gop.found_existing or rank < gop.value_ptr.theme_rank or (rank == gop.value_ptr.theme_rank and sc > gop.value_ptr.score)) {
-        gop.value_ptr.* = .{ .path = full, .score = sc, .theme_rank = rank };
+        gop.value_ptr.* = .{ .dir = dir, .score = sc, .theme_rank = rank };
     }
 }
 
@@ -102,9 +110,7 @@ fn addTree(idx: *Index, a: std.mem.Allocator, dir_path: []const u8, rank: u8, de
         if (kind != .file) continue;
         const is_svg = std.mem.endsWith(u8, ent.name, ".svg");
         if (!is_svg and !std.mem.endsWith(u8, ent.name, ".png")) continue;
-        const full = std.fmt.allocPrint(a, "{s}/{s}", .{ dir_path, ent.name }) catch continue;
-        const name = a.dupe(u8, ent.name[0 .. ent.name.len - 4]) catch continue;
-        put(if (is_svg) &idx.svg else &idx.png, name, full, rank);
+        put(if (is_svg) &idx.svg else &idx.png, a, dir_path, ent.name, rank);
     }
 }
 
@@ -205,19 +211,17 @@ pub fn lookupAll(name: []const u8, bufs: *[2][600]u8) Candidates {
     if (std.mem.endsWith(u8, key, ".png") or std.mem.endsWith(u8, key, ".svg") or std.mem.endsWith(u8, key, ".xpm")) key = key[0 .. key.len - 4];
     var s = idx.svg.get(key);
     var p = idx.png.get(key);
-    if (s == null and p == null) {
+    var lb: [256]u8 = undefined;
+    if (s == null and p == null and key.len <= lb.len) {
         // 大文字小文字だけ違う名前(Icon=Foo と foo.png など)
-        var lb: [256]u8 = undefined;
-        if (key.len <= lb.len) {
-            const lower = std.ascii.lowerString(&lb, key);
-            s = idx.svg.get(lower);
-            p = idx.png.get(lower);
-        }
+        key = std.ascii.lowerString(&lb, key);
+        s = idx.svg.get(key);
+        p = idx.png.get(key);
     }
     // テーマの優先度が高い方を先に。同じなら SVG を先に(拡大しても綺麗)
-    const order: [2]?Best = if (s != null and p != null and p.?.theme_rank < s.?.theme_rank) .{ p, s } else .{ s, p };
-    for (order) |b| if (b) |best| {
-        out.paths[out.n] = std.fmt.bufPrintZ(&bufs[out.n], "{s}", .{best.path}) catch continue;
+    const png_first = s != null and p != null and p.?.theme_rank < s.?.theme_rank;
+    for ([2]bool{ png_first, !png_first }) |png| if (if (png) p else s) |best| {
+        out.paths[out.n] = std.fmt.bufPrintZ(&bufs[out.n], "{s}/{s}.{s}", .{ best.dir, key, if (png) "png" else "svg" }) catch continue;
         out.n += 1;
     };
     return out;
@@ -367,4 +371,21 @@ test "image-data to rgba" {
     try std.testing.expect(rawToRgba(.{ 2, 1, 8, 0, 8, 3 }, &.{ 1, 2, 3 }, 4) == null); // 画素が足りない
     try std.testing.expect(rawToRgba(.{ 2, 1, 2, 0, 8, 3 }, &.{ 1, 2, 3, 4, 5, 6 }, 4) == null); // 1 行が短すぎる
     try std.testing.expect(rawToRgba(.{ 0, 1, 8, 0, 8, 3 }, &.{}, 4) == null);
+}
+
+test "索引: 同じ名前は、優先のテーマ → 大きさの合うものを残す" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var m = Map.init(a);
+    var file = "foo.png".*; // 走査の使い捨ての名前(後で書き換わる)
+    put(&m, a, "/i/x/16x16/apps", &file, 1);
+    put(&m, a, "/i/x/96x96/apps", &file, 1);
+    put(&m, a, "/i/x/48x48/apps", &file, 1);
+    put(&m, a, "/i/y/96x96/apps", &file, 2);
+    file[0] = 'z';
+    try std.testing.expectEqualStrings("/i/x/96x96/apps", m.get("foo").?.dir);
+    put(&m, a, "/i/w/16x16/apps", "foo.png", 0);
+    try std.testing.expectEqualStrings("/i/w/16x16/apps", m.get("foo").?.dir);
+    try std.testing.expectEqual(@as(usize, 1), m.count());
 }

@@ -149,7 +149,7 @@ widgets/     WASM ウィジェット(Zig → wasm32)
 ## WASM ウィジェット
 - ABI: `src/widget/widget_abi.zig`(ホストとウィジェットの両方が import)。
 - ウィジェットは自分のメモリにコマンド配列とストアを持ち、ホストはそれを `m3_GetMemory` で直接読み書きする(ゼロコピー)。
-- import は `ame.action(i32, f32)` だけ。WASI 無効、メモリ 1MiB 固定。不正なコマンド種別は無視、文字列は境界チェック。
+- import は `ame.action(i32, f32)` だけ。WASI 無効、メモリは 192KiB から(上限 1MiB)。不正なコマンド種別は無視、文字列は境界チェック。
 - ホットリロード: inotify で `.wasm` の更新を検知 → `ame_state()` の領域を退避 → 再インスタンス化 → サイズが同じなら書き戻す。
 
 ## 設定

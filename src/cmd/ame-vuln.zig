@@ -181,10 +181,11 @@ fn isoDay(b: []u8, ts: i64) []const u8 {
 }
 
 fn scan() void {
-    var ar = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    // 次に調べるまで 6 時間待つだけなので、使い終えたメモリは OS に返す(Chimera の libc は free しても返さず、
+    // 応答の JSON の約 100MB を抱えたままだった)。応答は部品ごとに捨てて、山も低くする
+    var ar = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer ar.deinit();
-    const a = ar.allocator();
-    var pk = installed(a);
+    var pk = installed(ar.allocator());
     const now = std.time.timestamp();
     var b0: [40]u8 = undefined;
     var b1: [40]u8 = undefined;
@@ -192,6 +193,9 @@ fn scan() void {
     const to = isoDay(&b1, now + 86400);
     var changed = false;
     for (comps) |cp| {
+        var one = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer one.deinit();
+        const a = one.allocator();
         const ver = versionOf(a, cp, &pk) orelse continue; // 入っていない
         var found = std.ArrayList(vuln.Item).init(a);
         // 版に当てはまるもの

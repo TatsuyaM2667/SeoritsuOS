@@ -75,6 +75,7 @@ pub const Wall = struct {
     path: []const u8, // 空ならシェーダ壁紙
     mode: cfgmod.WallMode,
     tex: c.GLuint = 0,
+    /// 0: まだ読んでいない / 1: 絵が無い / 2: 読めた / 3: 読んでいるところ
     state: u8 = 0,
     px: ?[*]u8 = null,
 };
@@ -343,14 +344,25 @@ pub const Launcher = struct {
     }
 
     pub fn photoTex(self: *Launcher, i: usize) c.GLuint {
-        const ph = &self.photos.items[i];
-        if (ph.tex == 0 and ph.state == 2) if (ph.px) |px| {
-            ph.tex = gfx.uploadImage(px, THUMB_W, THUMB_H);
-            ph.tex = self.cachePut("t:", ph.path, ph.tex);
+        return self.thumbTex(&self.photos.items[i], i, true);
+    }
+
+    /// 縮小画像。見えたときに初めて読み(1 枚 1MB なので、開く前から全部は持たない)、
+    /// 読めたら GPU へ送って CPU の側の画素は手放す
+    fn thumbTex(self: *Launcher, wl: *Wall, i: usize, photo: bool) c.GLuint {
+        if (wl.state == 0) {
+            if (self.cacheGet("t:", wl.path)) |tex| { // 壁紙と写真の両方にあるもの
+                wl.tex = tex;
+                wl.state = if (tex != 0) 2 else 1;
+            } else if (self.icons.want(.{ .idx = @intCast(i), .name = wl.path, .thumb = true, .photo = photo }, self.gen)) wl.state = 3;
+        }
+        if (wl.tex == 0 and wl.state == 2) if (wl.px) |px| {
+            wl.tex = gfx.uploadImage(px, THUMB_W, THUMB_H);
+            wl.tex = self.cachePut("t:", wl.path, wl.tex);
             std.c.free(px);
-            ph.px = null;
+            wl.px = null;
         };
-        return ph.tex;
+        return wl.tex;
     }
 
     fn historyPath(buf: []u8) ?[]const u8 {
@@ -1239,16 +1251,9 @@ pub const Launcher = struct {
         }
     }
 
-    /// 壁紙のサムネイル(未転送なら GPU へ送り、CPU 側の画素は解放する)
+    /// 壁紙のサムネイル
     pub fn wallTex(self: *Launcher, i: usize) c.GLuint {
-        const wl = &self.walls.items[i];
-        if (wl.tex == 0 and wl.state == 2) if (wl.px) |px| {
-            wl.tex = gfx.uploadImage(px, THUMB_W, THUMB_H);
-            wl.tex = self.cachePut("t:", wl.path, wl.tex);
-            std.c.free(px);
-            wl.px = null;
-        };
-        return wl.tex;
+        return self.thumbTex(&self.walls.items[i], i, false);
     }
 
     /// アプリの一覧(読んでいなければ読む)。ハンドのポーズの設定でアプリを選ぶのに使う
@@ -1648,15 +1653,63 @@ fn parseDesktop(a: std.mem.Allocator, id: []const u8, data: []const u8) ?Entry {
 
 const ICON_PX = 64;
 
-const IconJob = struct { idx: u32, name: []u8, thumb: bool, photo: bool = false };
+const IconJob = struct { idx: u32, name: []const u8, thumb: bool, photo: bool = false };
 const Cached = struct { tex: c.GLuint, gen: u32 };
 const IconResult = struct { idx: u32, gen: u32, thumb: bool, photo: bool = false, px: ?[*]u8 };
 
 const IconWorker = struct {
     mutex: std.Thread.Mutex = .{},
     results: std.ArrayList(IconResult),
+    /// 見えている縮小画像の順番待ち(後から頼まれた、いま見えているものから読む)と、読んでいるスレッドの数
+    thumbs: std.ArrayListUnmanaged(IconJob) = .{},
+    thumbs_gen: u32 = 0,
+    busy: u8 = 0,
     pipe_r: c_int,
     pipe_w: c_int,
+
+    const THUMB_THREADS = 3;
+
+    /// 縮小画像を 1 枚頼む(j.name は写しを取る)。頼めなければ false
+    fn want(self: *IconWorker, j_in: IconJob, gen: u32) bool {
+        const a = std.heap.c_allocator;
+        var j = j_in;
+        j.name = a.dupe(u8, j_in.name) catch return false;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.thumbs_gen != gen) self.dropThumbs();
+        self.thumbs_gen = gen;
+        self.thumbs.append(a, j) catch {
+            a.free(j.name);
+            return false;
+        };
+        if (self.busy < THUMB_THREADS) if (std.Thread.spawn(.{}, runThumbs, .{self})) |t| {
+            t.detach();
+            self.busy += 1;
+        } else |_| {};
+        if (self.busy > 0) return true;
+        self.dropThumbs();
+        return false;
+    }
+
+    /// 一覧を読み直した後の、前の番号のもの(mutex を持って呼ぶ)
+    fn dropThumbs(self: *IconWorker) void {
+        for (self.thumbs.items) |j| std.heap.c_allocator.free(j.name);
+        self.thumbs.clearRetainingCapacity();
+    }
+
+    fn runThumbs(self: *IconWorker) void {
+        while (true) {
+            self.mutex.lock();
+            const j = self.thumbs.popOrNull() orelse {
+                self.busy -= 1;
+                self.mutex.unlock();
+                return;
+            };
+            const gen = self.thumbs_gen;
+            self.mutex.unlock();
+            self.one(j, gen);
+        }
+    }
 
     fn create() !*IconWorker {
         const w = try std.heap.c_allocator.create(IconWorker);
@@ -1667,39 +1720,56 @@ const IconWorker = struct {
     }
 
     fn run(self: *IconWorker, jobs: []IconJob, gen: u32) void {
-        const a = std.heap.c_allocator;
-        for (jobs) |j| {
-            var px: ?[*]u8 = null;
-            if (j.thumb) {
-                var zb: [600]u8 = undefined;
-                if (std.fmt.bufPrintZ(&zb, "{s}", .{j.name})) |p| {
-                    // 動画は ffmpeg で 1 コマ取り出した PNG から(GIF は stb_image で直接読める)
-                    var tb: [600]u8 = undefined;
-                    // ステージ(フォルダ)は、前に描いた絵かフォルダの中の画像から
-                    var sb: [1024]u8 = undefined;
-                    var sz: [1024]u8 = undefined;
-                    const stage_src: ?[:0]const u8 = if (std.fs.cwd().openDir(p, .{})) |d| blk: {
-                        var dd = d;
-                        dd.close();
-                        const s = scene.thumbSource(p, &sb) orelse break :blk null;
-                        break :blk std.fmt.bufPrintZ(&sz, "{s}", .{s}) catch null;
-                    } else |_| null;
-                    const src = if (stage_src) |s| s else if (video.isVideoPath(p) and !std.ascii.endsWithIgnoreCase(p, ".gif")) video.thumbnail(p, &tb) else p;
-                    if (src) |sp| px = icons.decode(sp, THUMB_W, THUMB_H, true);
-                } else |_| {}
-            } else {
-                px = icons.load(j.name, ICON_PX);
-            }
-            a.free(j.name);
-            self.mutex.lock();
-            self.results.append(.{ .idx = j.idx, .gen = gen, .thumb = j.thumb, .photo = j.photo, .px = px }) catch if (px) |p| std.c.free(p);
-            self.mutex.unlock();
-            // まとめて通知されても良い(読む側は全部取り出す)。満杯の EAGAIN は無視。
-            _ = c.write(self.pipe_w, "i", 1);
+        for (jobs) |j| self.one(j, gen);
+        std.heap.c_allocator.free(jobs);
+    }
+
+    /// 1 枚読んで、結果を知らせる(j.name は手放す)
+    fn one(self: *IconWorker, j: IconJob, gen: u32) void {
+        var px: ?[*]u8 = null;
+        if (j.thumb) {
+            var zb: [600]u8 = undefined;
+            if (std.fmt.bufPrintZ(&zb, "{s}", .{j.name})) |p| {
+                // 動画は ffmpeg で 1 コマ取り出した PNG から(GIF は stb_image で直接読める)
+                var tb: [600]u8 = undefined;
+                // ステージ(フォルダ)は、前に描いた絵かフォルダの中の画像から
+                var sb: [1024]u8 = undefined;
+                var sz: [1024]u8 = undefined;
+                const stage_src: ?[:0]const u8 = if (std.fs.cwd().openDir(p, .{})) |d| blk: {
+                    var dd = d;
+                    dd.close();
+                    const s = scene.thumbSource(p, &sb) orelse break :blk null;
+                    break :blk std.fmt.bufPrintZ(&sz, "{s}", .{s}) catch null;
+                } else |_| null;
+                const src = if (stage_src) |s| s else if (needsStill(p)) video.thumbnail(p, &tb) else p;
+                if (src) |sp| px = icons.decode(sp, THUMB_W, THUMB_H, true);
+            } else |_| {}
+        } else {
+            px = icons.load(j.name, ICON_PX);
         }
-        a.free(jobs);
+        std.heap.c_allocator.free(j.name);
+        self.mutex.lock();
+        self.results.append(.{ .idx = j.idx, .gen = gen, .thumb = j.thumb, .photo = j.photo, .px = px }) catch if (px) |p| std.c.free(p);
+        self.mutex.unlock();
+        // まとめて通知されても良い(読む側は全部取り出す)。満杯の EAGAIN は無視。
+        _ = c.write(self.pipe_w, "i", 1);
+    }
+
+    /// 新しい動画のコマの取り出し(ffmpeg で数百 ms)だけは、見える前に済ませておく。あれば何もしない
+    fn runStills(paths: [][]const u8) void {
+        const a = std.heap.c_allocator;
+        var tb: [600]u8 = undefined;
+        for (paths) |p| {
+            _ = video.thumbnail(p, &tb);
+            a.free(p);
+        }
+        a.free(paths);
     }
 };
+
+fn needsStill(p: []const u8) bool {
+    return video.isVideoPath(p) and !std.ascii.endsWithIgnoreCase(p, ".gif");
+}
 
 fn onIconsReady(ctx: *anyopaque, fd: c_int, _: u32) void {
     const self: *Launcher = @ptrCast(@alignCast(ctx));
@@ -1733,10 +1803,9 @@ fn onIconsReady(ctx: *anyopaque, fd: c_int, _: u32) void {
 fn startIconWorkerImpl(self: *Launcher) void {
     self.gen +%= 1;
     const a = std.heap.c_allocator;
-    // アプリのアイコンと、壁紙・写真のサムネイルは別のスレッドで(動画のサムネイルは ffmpeg で数百 ms
-    // かかるので、同じ列に並べるとアイコンがその後ろで待たされる)。読み込み済みのものはキャッシュから
+    // 読み込み済みのものはキャッシュから。壁紙・写真の縮小画像は、見えたときに読む(thumbTex)
     var icon_jobs = std.ArrayList(IconJob).init(a);
-    var thumb_jobs = std.ArrayList(IconJob).init(a);
+    var stills = std.ArrayList([]const u8).init(a);
     for (self.entries.items, 0..) |*e, i| {
         if (e.icon.len == 0) {
             e.icon_state = 1;
@@ -1750,7 +1819,7 @@ fn startIconWorkerImpl(self: *Launcher) void {
         const name = a.dupe(u8, e.icon) catch continue;
         icon_jobs.append(.{ .idx = @intCast(i), .name = name, .thumb = false }) catch a.free(name);
     }
-    for (self.walls.items, 0..) |*wl, i| {
+    for (self.walls.items) |*wl| {
         if (wl.path.len == 0) {
             wl.state = 1;
             continue;
@@ -1760,18 +1829,14 @@ fn startIconWorkerImpl(self: *Launcher) void {
             wl.state = if (tex != 0) 2 else 1;
             continue;
         }
+        if (!needsStill(wl.path)) continue;
         const name = a.dupe(u8, wl.path) catch continue;
-        thumb_jobs.append(.{ .idx = @intCast(i), .name = name, .thumb = true }) catch a.free(name);
+        stills.append(name) catch a.free(name);
     }
-    for (self.photos.items, 0..) |*ph, i| {
-        if (self.cacheGet("t:", ph.path)) |tex| {
-            ph.tex = tex;
-            ph.state = if (tex != 0) 2 else 1;
-            continue;
-        }
-        const name = a.dupe(u8, ph.path) catch continue;
-        thumb_jobs.append(.{ .idx = @intCast(i), .name = name, .thumb = true, .photo = true }) catch a.free(name);
-    }
+    for (self.photos.items) |*ph| if (self.cacheGet("t:", ph.path)) |tex| {
+        ph.tex = tex;
+        ph.state = if (tex != 0) 2 else 1;
+    };
     // 今回の一覧で使われなくなったもの(消えたアプリ・壁紙)を捨てる
     var it = self.tex_cache.iterator();
     var stale: [64][]const u8 = undefined;
@@ -1786,19 +1851,18 @@ fn startIconWorkerImpl(self: *Launcher) void {
         _ = self.tex_cache.remove(k);
         a.free(k);
     }
-    for ([_]*std.ArrayList(IconJob){ &icon_jobs, &thumb_jobs }) |jobs| {
-        if (jobs.items.len == 0) {
-            jobs.deinit();
-            continue;
-        }
-        const owned = jobs.toOwnedSlice() catch continue;
-        const t = std.Thread.spawn(.{}, IconWorker.run, .{ self.icons, owned, self.gen }) catch {
+    if (icon_jobs.items.len > 0) if (icon_jobs.toOwnedSlice()) |owned| {
+        if (std.Thread.spawn(.{}, IconWorker.run, .{ self.icons, owned, self.gen })) |t| t.detach() else |_| {
             for (owned) |j| a.free(j.name);
             a.free(owned);
-            continue;
-        };
-        t.detach();
-    }
+        }
+    } else |_| {};
+    if (stills.items.len > 0) if (stills.toOwnedSlice()) |owned| {
+        if (std.Thread.spawn(.{}, IconWorker.runStills, .{owned})) |t| t.detach() else |_| {
+            for (owned) |p| a.free(p);
+            a.free(owned);
+        }
+    } else |_| {};
 }
 
 /// よく使う順の点数: 起動回数 × 最近使ったかどうかの重み(Firefox の frecency の考え方を簡略化)
