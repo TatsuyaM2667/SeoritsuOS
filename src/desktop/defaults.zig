@@ -132,6 +132,7 @@ pub fn chooseChooser(a: A, id: []const u8, share: []const u8) !void {
     if (!exists(path) and exists(any)) path = any;
     const base = std.fs.cwd().readFileAlloc(a, try std.fs.path.join(a, &.{ share, "xdg", CONF }), MAX) catch "";
     try change(a, path, base, "preferred", &.{FC}, id);
-    // 設定は起動したときにしか読まれない。止めれば、次に使うときに D-Bus が起動し直す(-gtk・-wlr は止めない)
-    sys.spawnDetached("ps -o pid= -o args= -u \"$(id -u)\" | while read -r p e _; do [ \"${e##*/}\" = xdg-desktop-portal ] && kill \"$p\"; done");
+    // 設定は起動したときにしか読まれない。止めれば、次に使うときに D-Bus が起動し直す(-gtk・-wlr は止めない)。
+    // 番号は自分の D-Bus に聞く(名前で探すと、入れ子で動かしたときに外のセッションのものまで止める)
+    sys.spawnDetached("p=$(dbus-send --session --print-reply=literal --dest=org.freedesktop.DBus / org.freedesktop.DBus.GetConnectionUnixProcessID string:org.freedesktop.portal.Desktop 2>/dev/null | awk '{ print $2 }'); [ -n \"$p\" ] && kill \"$p\"");
 }
