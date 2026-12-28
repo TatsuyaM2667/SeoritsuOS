@@ -177,7 +177,7 @@ ame-update --no-pkg   # ame-shell だけ(--no-self でパッケージだけ)
 - ランチャーで `>` →「アップデート」からも実行できます。
 - 動いている ame-shell は、**窓とワークスペースをそのまま**新しい版に入れ替わります(`ame-ctl restart`)。
 - ソースに自分の変更があっても、新しい変更とぶつからなければそのまま更新します。ぶつかるときは止まって、変更のあるファイルを表示します。
-- `Not possible to fast-forward` や「手元のコミットと分岐しています」で止まるのは、2026-11-27 より前に入れた `ame-update` です(リポジトリの履歴を書き直したため)。git clone した場所で 1 度だけ `git stash; git fetch && git reset --hard '@{u}' && sh session/ame-update` を実行してください。手元の変更は `git stash` に残ります。
+- 「最新です」と出るのに新しくならない、または `Not possible to fast-forward` や「手元のコミットと分岐しています」で止まるのは、2026-12-27 より前に入れた `ame-update` です。git clone した場所で 1 度だけ `git stash; git fetch origin && git checkout -B master origin/master && sh session/ame-update` を実行してください。次からは `ame-update` だけで更新できます。手元の変更は `git stash` に残ります。
 - ame のアプリ(ame-filemanager・kuraokami・seoritsu)は GitHub の最新にします。最新がもう入っていれば作り直しません。`ame-update --no-apps` で、アプリには触りません。
 
 ## うまくいかないとき {#trouble}
@@ -187,6 +187,7 @@ ame-update --no-pkg   # ame-shell だけ(--no-self でパッケージだけ)
 | ログインしてもすぐ戻る | `~/.local/state/ame-shell/session.log`。5 秒以内に終わる失敗が 3 回続くと、次はセーフモードで起動(`rm ~/.local/state/ame-shell/crashloop` で解除) |
 | 画面が出ない(FreeBSD) | `docs/freebsd-test.md`、`sh scripts/check-freebsd-pkgs.sh` |
 | 画面共有ができない | 更新したあと、ログインし直す(画面共有の設定はログインのときに読む)。自分の `~/.config/xdg-desktop-portal-wlr/` があると、そちらが使われる |
+| ファイルを選ぶ画面が ame-filemanager にならない | ログインし直す(どの画面を使うかはログインのときに読む)。ランチャーの「既定のアプリ」→「ファイルを選ぶ画面」でも選べる |
 | タッチパッドが動かない(FreeBSD) | `sh scripts/freebsd-touchpad.sh --check` |
 | Bluetooth(FreeBSD) | `sh scripts/freebsd-bluetooth.sh --check` |
 | AirPods が繋がらない(Linux) | `doas sh session/bt-airpods-fix.sh`(BlueZ を BR/EDR 接続に) |

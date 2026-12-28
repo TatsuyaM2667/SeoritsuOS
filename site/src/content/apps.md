@@ -20,6 +20,7 @@ GNOME Files に近い見た目の、半透明のファイルマネージャで�
 - **見る**: スペースでクイックプレビュー。画像・PDF・動画・SVG・テキスト・Office / EPUB の本文・圧縮ファイルの中身・フォントの見本
 - **音楽**: 曲をクリックすると下に再生バー。同じ名前の `.lrc` で歌詞を同期表示
 - **整理**: 9 通りの並べ替え、グループ、言語・フレームワークのバッジ(package.json・Cargo.toml などから判定)、iPad のような色付きのタグ
+- **ファイルを選ぶ画面**: ブラウザのアップロードや「名前を付けて保存」でも、この画面が開きます(xdg-desktop-portal のファイル選択)。Firefox は about:config で `widget.use-xdg-desktop-portal.file-picker` を `1` にします。GTK の画面に戻すときは、ランチャーの「既定のアプリ」→「ファイルを選ぶ画面」
 - **その他**: ゴミ箱(GNOME と共通)、裏で動くコピー・移動と元に戻す(Ctrl+Z)、ストレージの同心円マップ、SFTP(sshfs)、USB ドライブ、Git の状態、まとめて名前変更
 
 ## kuraokami {#kuraokami}

@@ -8,6 +8,7 @@
 | Super+Return / Super+T | 端末(kuraokami。無ければ ghostty、foot) |
 | Super+A / Super+N / Super+U | ダッシュボード / 通知センター / ユーティリティ |
 | Super+C | AI チャット(右から生えるパネル) |
+| Super+B / Super+E | ブラウザ / ファイルマネージャ([既定のアプリ](#/shell#default-apps)で選んだもの。選んでいなければ firefox / ame-filemanager) |
 | Super+Escape | セッション(ロック・ログアウト・再起動・電源オフ。危険な操作は 2 回押し) |
 | Super+L | ロック |
 | Super+Shift+W | 壁紙ピッカー |
@@ -78,7 +79,14 @@ font {
   icon "JetBrainsMono Nerd Font Propo"
 }
 apps { terminal foot }
-notifications { timeout 6000 }
+notifications {
+  timeout 6000
+  wifi-login on             // ブラウザでのログインが要る Wi-Fi を知らせる
+}
+audio {
+  mute-on-disconnect on     // Bluetooth のヘッドホンが切れても、スピーカーから鳴らさない
+  auto-tune on              // 音が途切れにくいように整える
+}
 lock { enabled on }
 ```
 
@@ -88,7 +96,7 @@ lock { enabled on }
 
 ```
 ame-ctl launcher toggle|open [検索語]|close
-ame-ctl dashboard toggle|open|close|dashboard|media|performance|workspaces
+ame-ctl dashboard toggle|open|close|dashboard|media|performance|workspaces|headset
 ame-ctl ai toggle|open|close|clear|pick|mcp|api|send <文>|attach <画像>   (AI チャット)
 ame-ctl ai agent <claude|opencode|gemini|codex|…> <フォルダ> [new|last|<会話の id>]   (コーディング CLI)
 ame-ctl network | bluetooth | wallpaper-picker | session | sidebar | utilities | close-all
@@ -100,6 +108,9 @@ ame-ctl window close|fullscreen|float|focus-next|focus-prev|swap-next|swap-prev 
 ame-ctl lock [now] | reload | widgets reload | stats | restart | quit
 ame-ctl watch                            (出来事を 1 行 1 つの JSON で流し続ける)
 ame-ctl net wifi|saved|radio|ssid|bt|bt-devices   (Wi-Fi・Bluetooth の状態)
+ame-ctl headset [番地]                   (ダッシュボードの「ヘッドホン」タブ)
+ame-ctl wifi-login                       (フリー Wi-Fi などのログイン画面を確かめて、要るなら開く)
+ame-ctl default-app browser|files|mail|music|video|image|pdf|text|archive   (既定のアプリを開く)
 ```
 
 - `ame-ctl restart`: 新しい版に入れ替えます。**窓とワークスペースはそのまま**です(River 0.5 の WM の状態を引き継ぎます)。
@@ -118,6 +129,11 @@ ame-shell と一緒に入る、端末からも使える道具です(詳しくは
 | `ame-config check [ファイル]` | 設定ファイルの間違いを行番号つきで出す |
 | `ame-weather [--json] [場所]` | 今の天気 |
 | `ame-airpods head` / `battery` / `find` | AirPods の頭の動き・電池 |
+| `ame-headset` | ヘッドホン・イヤホンの設定(ノイズ制御・コーデック・LDAC の音質) |
+| `ame-portal [--open]` | 今の回線がブラウザでのログインを求めているかを 1 回確かめる |
+| `ame-smooth` | 動いている PipeWire を、音が途切れにくいように整える |
+| `ame-cal` | Google・iCloud・CalDAV のカレンダーの予定を読む・書く |
+| `ame-fumi` | メールを読む・送る(IMAP / SMTP) |
 | `ame-handtrack` | カメラの手の認識(JSON の行) |
 | `ame-keyring` / `ame-keyring list` | 鍵束(Secret Service)。セッションが自動で起動します |
 | `ame-browser-tune` / `--check` / `--undo` | Firefox 系のブラウザ(Zen・Firefox・LibreWolf・Floorp。Flatpak 版も)がメモリを溜め込まないよう、user.js に設定を入れる。インストーラと ame-update が入れる |
@@ -151,6 +167,8 @@ ame-shell と一緒に入る、端末からも使える道具です(詳しくは
 | `~/.config/ame-shell/output-scale` | 画面の拡大率の指定 |
 | `~/.config/ame-shell/xkb-layout` | キーボード配列(例: `jp`) |
 | `~/.config/ame-shell/river5-extra.sh` | River 0.5 のセッションの開始時に読む追加の設定 |
+| `~/.config/mimeapps.list` | 既定のアプリ(ランチャーの「既定のアプリ」が書く) |
+| `~/.config/xdg-desktop-portal/river-portals.conf` | ファイルを選ぶ画面など、ポータルの選択(あれば ame-shell の既定より優先) |
 | `~/.local/state/ame-shell/session.log` | セッションのログ |
 | `~/.local/state/ame-shell/wallpaper` | 壁紙ピッカーで最後に選んだ壁紙 |
 | `~/.local/state/ame-shell/ai-chat`・`ai-images/` | AI チャットの会話・送った画像 |

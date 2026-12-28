@@ -31,6 +31,12 @@ ame-shell の歌詞さがし・AI との会話・天気・鍵束・明るさ・�
 | `ame-config check [ファイル]` / `path` | 設定ファイルの文法と値を確かめる・場所を出す | → 「ファイル:行: 内容」。終了コード 0 / 1 警告 / 2 読めない |
 | `ame-weather [--json] [場所]` | 今の天気(wttr.in) | → 「12°C 晴れ(場所)」/ JSON。終了コード 0 / 1 分からない / 2 つながらない |
 | `ame-airpods head` / `battery` / `find` | AirPods の頭の動き・電池・接続中のもの(AAP、Linux) | → 1 行 1 つの JSON(head は止めるまで流し続ける) |
+| `ame-headset` | ヘッドホン・イヤホンの設定(ノイズ制御・コーデック・LDAC の音質。Linux) | → 今の状態 / 変えた結果 |
+| `ame-smooth` | 動いている PipeWire を、音が途切れにくいように整える(優先処理・処理の長さの下限。root は要らない) | 終了コード 0 できた / 1 できないものがあった |
+| `ame-portal [--open]` | 今の回線がブラウザでのログインを求めているかを 1 回確かめる | → `online` / `portal` と URL / `offline` |
+| `ame-cal [日数]` / `login` / `sync` / `--json` | Google・iCloud・CalDAV のカレンダーの予定 | → 予定の一覧 / JSON |
+| `ame-hazard` | 世界の自然災害(緊急地震速報・津波・台風など) | → JSON の行(流し続ける) |
+| `ame-track air` / `sea` | 航空機・船の今の位置 | → JSON の行 |
 | `ame-handtrack [-d カメラ]` | カメラに映った手の形と位置・関節 21 点 | → 1 行 1 つの JSON(止めるまで流し続ける) |
 | `ame-keyring` / `ame-keyring list` | 鍵束(`org.freedesktop.secrets`)。Zed などが API キーをしまう(gnome-keyring の代わり) | D-Bus の Secret Service / 一覧 |
 | `amaterasu` / `set 40`(`+5`・`-5`)/ `restore` | 画面の明るさ。set した値を覚え、ログインで戻す(brightnessctl の代わり) | → 0〜100 の数 |
@@ -148,7 +154,7 @@ Zed などのアプリは、API キーを `org.freedesktop.secrets`(Secret Servi
 
 道具は、どれも単独でビルドできるリポジトリにも切り出してあります。正本は ame-shell(全部入り)で、`sh scripts/split-repos.sh` が、道具が使う部品だけを集めて各リポジトリを生成・同期します。
 
-- Zig の道具(`zig build`): [amaterasu](https://github.com/TatsuyaM2667/amaterasu)・[ame-tajikara](https://github.com/TatsuyaM2667/ame-tajikara)・[ame-yatagarasu](https://github.com/TatsuyaM2667/ame-yatagarasu)・[ame-lyrics](https://github.com/TatsuyaM2667/ame-lyrics)・[ame-ai](https://github.com/TatsuyaM2667/ame-ai)・[ame-agent](https://github.com/TatsuyaM2667/ame-agent)・[ame-config](https://github.com/TatsuyaM2667/ame-config)・[ame-weather](https://github.com/TatsuyaM2667/ame-weather)・[ame-airpods](https://github.com/TatsuyaM2667/ame-airpods)・[ame-handtrack](https://github.com/TatsuyaM2667/ame-handtrack)・[ame-keyring](https://github.com/TatsuyaM2667/ame-keyring)
+- Zig の道具(`zig build`): [amaterasu](https://github.com/TatsuyaM2667/amaterasu)・[ame-tajikara](https://github.com/TatsuyaM2667/ame-tajikara)・[ame-yatagarasu](https://github.com/TatsuyaM2667/ame-yatagarasu)・[ame-lyrics](https://github.com/TatsuyaM2667/ame-lyrics)・[ame-ai](https://github.com/TatsuyaM2667/ame-ai)・[ame-agent](https://github.com/TatsuyaM2667/ame-agent)・[ame-config](https://github.com/TatsuyaM2667/ame-config)・[ame-weather](https://github.com/TatsuyaM2667/ame-weather)・[ame-airpods](https://github.com/TatsuyaM2667/ame-airpods)・[ame-handtrack](https://github.com/TatsuyaM2667/ame-handtrack)・[ame-keyring](https://github.com/TatsuyaM2667/ame-keyring)・[ame-headset](https://github.com/TatsuyaM2667/ame-headset)・[ame-smooth](https://github.com/TatsuyaM2667/ame-smooth)・[ame-portal](https://github.com/TatsuyaM2667/ame-portal)・[ame-cal](https://github.com/TatsuyaM2667/ame-cal)・[ame-hazard](https://github.com/TatsuyaM2667/ame-hazard)・[ame-track](https://github.com/TatsuyaM2667/ame-track)
 - Odin の道具(`sh build.sh`・`odin test .`): [ame-uzume](https://github.com/TatsuyaM2667/ame-uzume)・[ame-hamon](https://github.com/TatsuyaM2667/ame-hamon)
 - Wayland の道具(プロトコルの XML を持ち、ビルドで wayland-scanner を通す): [ame-rec](https://github.com/TatsuyaM2667/ame-rec)・[ame-iwato](https://github.com/TatsuyaM2667/ame-iwato)・[ame-clip](https://github.com/TatsuyaM2667/ame-clip)
 - 推論(ame-shell が依存として取ってくる): [ame-senju](https://github.com/TatsuyaM2667/ame-senju)(手)・[ame-kagami](https://github.com/TatsuyaM2667/ame-kagami)(顔)
