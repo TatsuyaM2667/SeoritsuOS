@@ -1,6 +1,6 @@
 # メモリ
 
-<p class="file">対象: src/platform/malloc.zig / src/desktop/memguard.zig / src/desktop/video.zig(sync)/ scripts/zram-setup.sh</p>
+<p class="file">対象: src/platform/malloc.zig / src/platform/mem.zig / src/desktop/memguard.zig / src/desktop/video.zig(sync)/ scripts/zram-setup.sh</p>
 
 ame-shell は描画・動画・文字・GPU のドライバを 1 つのプロセスに入れているので、メモリの使い方がそのまま機械全体の軽さに響きます。このページは、2026 年 11 月に「メモリが高止まりする」「急に固まる」を調べて直したことの記録です。
 
@@ -39,6 +39,16 @@ libc は `mi_collect` も `malloc_trim` も出しておらず、環境変数の�
 | **16 KB(採用)** | **115 MB** | 同じ |
 | 8 KB | 107 MB | 同じ(マッピングの数が増えすぎるので見送り) |
 
+### memcpy と memset も差し替える {#memcpy}
+
+同じ決まりは、悪い方にも働きます。Zig 0.13 は実行ファイルに自前の `memcpy`・`memmove`・`memset`・`memcmp` を付けますが、これは 1 バイトずつのループです。名前が外から見えるので、Mesa・mpv・FFmpeg も libc の速いものではなくこちらを使い、mpv のスレッドのユーザー側の時間の 3 割が `memset` になっていました。
+
+`src/platform/mem.zig` は、同じ名前で速いものを出します(x86_64 だけ)。
+
+- **128 バイトまで**は、前からと後ろからの読み書きを重ねて、ループなしで済ませます。
+- **2 KB 以上**は、CPU が速いと申告していれば `rep movsb` / `rep stosb` に任せます。申告の名前は `ermsb` と `fsrm` の 2 つがあり、Zen 3 では `fsrm` だけが付くので、どちらかがあれば使います。
+- ループには空の `asm volatile` を挟みます。無いと、コンパイラがループを「memcpy の呼び出し」に置き換え、自分を呼び続けることがあります。
+
 ## 動画壁紙の同期オブジェクトが溜まる {#fence}
 
 それでも動画壁紙のとき、私有メモリが **1 分に約 1.3 MB** ずつ増え続けていました(何時間かで数百 MB)。トレーサで「生きている確保」を 40 秒と 160 秒の 2 回取り、増えた呼び出し元だけを並べると、どれも `mpv_render_context_render` の中から Mesa の同じ場所で、1 コマにつき 3 個ずつ増えていました。libmpv の呼び出し元を逆アセンブルすると、引数が `0x9117`(`GL_SYNC_GPU_COMMANDS_COMPLETE`)、つまり **`glFenceSync`** でした。
@@ -53,6 +63,17 @@ if (eql(name, "glClientWaitSync")) return &sync.clientWait; // 消し済みな�
 ```
 
 `glFenceSync` を渡さないだけにすると、mpv は「OpenGL を初期化できない」として動画を諦めてしまうので、包んで数を抑えています。直したあとは、5 分見ても私有メモリは約 117 MB のまま増えなくなりました。
+
+## 使っていないのに持っていたもの {#idle}
+
+2026 年 12 月に、大きい確保の呼び出し元を記録して、持ち主を調べ直しました。スワップへ追い出された分は PSS に出ないので、`smaps` の `Pss` と `SwapPss` を足して見ます。キャラクターと 4K 動画の壁紙を出した状態で、274 MB が 165 MB になりました。
+
+| 持っていたもの | 量 | 対策 |
+|---|---|---|
+| 壁紙と写真の縮小画像(ランチャーを開く前から全部) | 約 120 MB | 見えたときに読む。画面のすぐ外までは先読みするので、素早く送っても空のカードは出ない |
+| アイコンの索引の、全ファイルの道の文字列 | 14 MB | フォルダを共有し、名前だけを 1 つずつ持つ |
+| キャラクターの頂点と面 | 約 8 MB | GPU へ送ったらページを返す |
+| 脆弱性の見張り(`ame-vuln`)の待っている間のメモリ | 98 → 1.2 MB | 待つ前に OS へ返す |
 
 ## メモリが尽きる前に: PSI の見張り {#guard}
 

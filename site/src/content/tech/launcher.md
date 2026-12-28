@@ -140,6 +140,20 @@ fn run(self: *IconWorker, jobs: []IconJob, gen: u32) void {
 - 選んだカードの**画面上の位置**を、壁紙の切り替えのシェーダの起点(`u_origin`)として渡します。カードから新しい壁紙が広がるように見えます([切り替え](#/tech-glass))。
 - 動画の壁紙のサムネイルは、ffmpeg で 1 秒目のコマを `~/.cache/ame-shell/thumbs` に PNG で保存します。ファイル名は「パスと更新時刻のハッシュ」なので、動画を差し替えたら作り直します。
 
+## 既定のアプリ: mimeapps.list とポータル {#defaults}
+
+[既定のアプリを選ぶ画面](#/shell#default-apps)は、2 つの設定ファイルを読み書きします。文法の処理は、画面に依存しない `src/lib/mimeapps.zig`(試験つき)、置き場と書き込みは `src/desktop/defaults.zig` です。
+
+| 選ぶもの | 書く所 | 読むもの |
+|---|---|---|
+| 用途ごとのアプリ | `~/.config/mimeapps.list` | `xdg-open` やほかのアプリ |
+| ファイルを選ぶ画面 | `~/.config/xdg-desktop-portal/river-portals.conf` | xdg-desktop-portal |
+
+- **関係のある種類をまとめて変えます**。「動画」で mpv を選ぶと、mpv が「開ける」と言っている `video/*` を全部 mpv にします。言っていない種類には触りません。
+- **ほかの行は残します**。コメントやほかの節はそのままです。ファイルが読めなかったときは、中身を失わないよう、何も書きません。
+- **リンクは壊しません**。設定ファイルが dotfiles などへのリンクなら、リンクの先を書き換えます。
+- ファイルを選ぶ画面を変えたときは、xdg-desktop-portal だけを止めます。次に使うときに D-Bus が起動し直し、新しい設定を読みます。
+
 ## 研究者向けの補足 {#research}
 
 :::research 順位付けの関数としての見方
